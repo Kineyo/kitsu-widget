@@ -1,0 +1,93 @@
+CC       := gcc
+PKG_DEPS := wayland-client libcurl libsystemd
+
+PKG_CFLAGS := $(shell pkg-config --cflags $(PKG_DEPS))
+PKG_LIBS   := $(shell pkg-config --libs $(PKG_DEPS))
+
+CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
+          -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE \
+          -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS)
+PROTO_CFLAGS := -std=c11 -O2 -Wall -Wno-unused-parameter -Ibuild/proto $(PKG_CFLAGS)
+LDFLAGS := $(PKG_LIBS) -lz -lm -lpthread -ldl -Wl,-E
+
+LUA_VER     := 5.3.6
+LUA_URL     := https://www.lua.org/ftp/lua-$(LUA_VER).tar.gz
+LUA_DIR     := build/lua
+LUA_LIB     := $(LUA_DIR)/liblua.a
+
+PROTO_DIR   := protocols
+PROTO_GEN   := build/proto
+
+PROTO_XMLS  := \
+	xdg-shell \
+	wlr-layer-shell-unstable-v1 \
+	ext-foreign-toplevel-list-v1 \
+	cosmic-toplevel-info-unstable-v1 \
+	cosmic-workspace-unstable-v1 \
+	ext-workspace-v1 \
+	wlr-foreign-toplevel-management-unstable-v1
+
+PROTO_HDRS  := $(patsubst %,$(PROTO_GEN)/%-client-protocol.h,$(PROTO_XMLS))
+PROTO_SRCS  := $(patsubst %,$(PROTO_GEN)/%-protocol.c,$(PROTO_XMLS))
+PROTO_OBJS  := $(patsubst %,build/obj/proto/%-protocol.o,$(PROTO_XMLS))
+
+APP_SRCS := \
+	src/main.c \
+	src/json_mini.c \
+	src/png_loader.c \
+	src/render.c \
+	src/wayland_ui.c \
+	src/sensor_mpris.c \
+	src/sensor_premid.c \
+	src/rag_llm.c \
+	src/lua_bridge.c
+
+APP_OBJS := $(patsubst src/%.c,build/obj/%.o,$(APP_SRCS))
+TARGET   := bin/kitsu-widget
+
+.PHONY: all clean distclean
+
+all: $(TARGET)
+
+$(LUA_LIB):
+	@mkdir -p $(LUA_DIR)
+	@if [ ! -f $(LUA_DIR)/lua.tar.gz ]; then \
+		echo "[LUA] Descargando Lua $(LUA_VER)..."; \
+		curl -sSfL "$(LUA_URL)" -o $(LUA_DIR)/lua.tar.gz; \
+	fi
+	@rm -rf $(LUA_DIR)/lua-$(LUA_VER)
+	@tar xzf $(LUA_DIR)/lua.tar.gz -C $(LUA_DIR)
+	@echo "[LUA] Compilando liblua.a estática..."
+	@$(MAKE) -C $(LUA_DIR)/lua-$(LUA_VER)/src generic \
+		CC="$(CC)" \
+		MYCFLAGS="-O2 -fPIC -DLUA_USE_POSIX -DLUA_USE_DLOPEN" \
+		MYLIBS="-ldl" >/dev/null
+	@cp $(LUA_DIR)/lua-$(LUA_VER)/src/liblua.a $(LUA_LIB)
+	@echo "[LUA] Listo: $(LUA_LIB)"
+
+$(PROTO_GEN)/%-client-protocol.h: $(PROTO_DIR)/%.xml
+	@mkdir -p $(PROTO_GEN)
+	wayland-scanner client-header $< $@
+
+$(PROTO_GEN)/%-protocol.c: $(PROTO_DIR)/%.xml $(PROTO_HDRS)
+	@mkdir -p $(PROTO_GEN)
+	wayland-scanner private-code $< $@
+
+build/obj/proto/%-protocol.o: $(PROTO_GEN)/%-protocol.c $(PROTO_HDRS)
+	@mkdir -p build/obj/proto
+	$(CC) $(PROTO_CFLAGS) -c $< -o $@
+
+build/obj/%.o: src/%.c src/kitsu.h src/font_es.h $(PROTO_HDRS)
+	@mkdir -p build/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TARGET): $(LUA_LIB) $(PROTO_OBJS) $(APP_OBJS)
+	@mkdir -p bin
+	$(CC) $(APP_OBJS) $(PROTO_OBJS) $(LUA_LIB) -o $@ $(LDFLAGS)
+	@echo "[BUILD] Binario listo: $@"
+
+clean:
+	rm -rf build/obj $(PROTO_GEN) $(TARGET)
+
+distclean: clean
+	rm -rf $(LUA_DIR)

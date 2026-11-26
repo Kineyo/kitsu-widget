@@ -1,0 +1,268 @@
+-- ============================================================================
+-- lua/brain.lua  -  Cerebro reactivo de Kitsu (C11 + Wayland + Liquid AI)
+-- Recargable en caliente con SIGHUP.
+-- ============================================================================
+
+local function env_num(name, default_val)
+    local v = os.getenv(name)
+    if v and #v > 0 then
+        local n = tonumber(v)
+        if n and n >= 0 then return n end
+    end
+    return default_val
+end
+
+local DEBOUNCE_MUSIC_MS  = env_num("KITSU_DEBOUNCE_MUSIC_SEC", 12) * 1000
+local DEBOUNCE_WINDOW_MS = env_num("KITSU_DEBOUNCE_WINDOW_SEC", 20) * 1000
+local COOLDOWN_MS        = env_num("KITSU_COOLDOWN_SEC", 180) * 1000
+local BUBBLE_SEC         = env_num("KITSU_BUBBLE_SEC", 7)
+local MEMORY_CAP         = 20
+
+local SYSTEM_PROMPT =
+    "Eres Kitsu, un companero de escritorio amigable y casual. " ..
+    "Responde con UNA sola frase corta en espanol natural (maximo 18 palabras), " ..
+    "sin emojis, sin comillas y sin explicar instrucciones."
+
+local state = {
+    music_playing   = false,
+    thinking        = false,
+    talking_until   = 0,
+    last_comment_ms = 0,
+    active_job_id   = 0,
+    pending         = nil,   -- { kind, title, subtitle, url, due_ms, key }
+    current         = nil,   -- ultima actividad conocida
+    memory_ring     = {},    -- buffer circular de los ultimos 20 titulos
+    memory_idx      = 0,
+}
+
+local function trim(s)
+    if not s then return "" end
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function normalize_key(kind, title, subtitle)
+    local t = trim(title):lower():gsub("%s+", " ")
+    local s = trim(subtitle):lower():gsub("%s+", " ")
+    return (kind or "web") .. "|" .. t .. "|" .. s
+end
+
+local function already_commented(key)
+    for i = 1, #state.memory_ring do
+        if state.memory_ring[i] == key then
+            return true
+        end
+    end
+    return false
+end
+
+local function remember_key(key)
+    state.memory_idx = (state.memory_idx % MEMORY_CAP) + 1
+    state.memory_ring[state.memory_idx] = key
+end
+
+local function base_sprite_state()
+    if state.music_playing then
+        return "music"
+    end
+    return "idle"
+end
+
+local function refresh_sprite(now)
+    if state.thinking then
+        widget.set_state("thinking")
+    elseif state.talking_until > now then
+        widget.set_state("talking")
+    else
+        widget.set_state(base_sprite_state())
+    end
+end
+
+local function classify_window(title, app_id)
+    local lt = (title or ""):lower()
+    local la = (app_id or ""):lower()
+
+    if lt:find("colab") or lt:find("colaboratory") or lt:find("jupyter") then
+        return "colab", "Google Colab"
+    end
+    if lt:find("crunchyroll") or lt:find("animeflv") or lt:find("anilist") or lt:find("anime") then
+        return "anime", "Anime"
+    end
+    if lt:find("netflix") or lt:find("disney") or lt:find("prime video") or lt:find("hbo") or lt:find("max ") then
+        return "series", "Serie/Peli"
+    end
+    if la:find("code") or la:find("codium") or la:find("zed") or la:find("nvim") or la:find("neovim") or
+       lt:find("visual studio code") or lt:find("vscodium") or lt:find("%.c ") or lt:find("%.lua") or lt:find("%.py") then
+        return "code", "Editor"
+    end
+    if la:find("firefox") or la:find("chrom") or la:find("brave") or la:find("vivaldi") or la:find("zen") then
+        if lt:find("youtube music") or lt:find("spotify") then
+            return "music", "Musica Web"
+        end
+        return "web", "Navegador"
+    end
+    return nil, nil
+end
+
+local function schedule_activity(kind, title, subtitle, url, debounce_ms)
+    title = trim(title)
+    subtitle = trim(subtitle)
+    if #title < 2 then return end
+
+    local key = normalize_key(kind, title, subtitle)
+    local cand = {
+        kind     = kind,
+        title    = title,
+        subtitle = subtitle,
+        url      = trim(url),
+        key      = key,
+        due_ms   = widget.now_ms() + debounce_ms,
+    }
+    state.current = cand
+
+    if already_commented(key) then
+        return
+    end
+    state.pending = cand
+end
+
+local function dispatch_ai(cand)
+    local act_label = cand.kind
+    if cand.kind == "music" then act_label = "Musica"
+    elseif cand.kind == "series" then act_label = "Serie"
+    elseif cand.kind == "anime" then act_label = "Anime"
+    elseif cand.kind == "colab" then act_label = "Colab"
+    elseif cand.kind == "code" then act_label = "Codigo"
+    else act_label = "Web" end
+
+    local full_title = cand.title
+    if #cand.subtitle > 0 then
+        full_title = cand.subtitle .. " - " .. cand.title
+    end
+
+    local user_prompt = string.format(
+        "[%s | %s | {{RAG}}]\nHaz un comentario breve, natural y casual sobre esto:",
+        act_label, full_title
+    )
+
+    state.thinking = true
+    state.talking_until = 0
+    widget.set_state("thinking")
+
+    state.active_job_id = widget.request_ai({
+        kind          = cand.kind,
+        title         = cand.title,
+        subtitle      = cand.subtitle,
+        url           = cand.url,
+        system_prompt = SYSTEM_PROMPT,
+        user_prompt   = user_prompt,
+    })
+    remember_key(cand.key)
+end
+
+function on_init()
+    widget.log(string.format(
+        "brain.lua listo (debounce music=%dms, win=%dms, cooldown=%dms)",
+        DEBOUNCE_MUSIC_MS, DEBOUNCE_WINDOW_MS, COOLDOWN_MS
+    ))
+    refresh_sprite(widget.now_ms())
+end
+
+function on_mpris(ev)
+    local playing = (ev.status == "Playing")
+    state.music_playing = playing
+    refresh_sprite(widget.now_ms())
+
+    if playing and ev.title and #ev.title > 0 then
+        local title = trim(ev.title)
+        local artist = trim(ev.artist)
+        if #artist == 0 and title:find(" %- ") then
+            local a, t = title:match("^(.-) %- (.*)$")
+            if a and t then artist = trim(a); title = trim(t) end
+        end
+        schedule_activity("music", title, artist, "", DEBOUNCE_MUSIC_MS)
+    elseif not playing and state.pending and state.pending.kind == "music" then
+        state.pending = nil
+    end
+end
+
+function on_window(ev)
+    local title = trim(ev.title)
+    local app_id = trim(ev.app_id)
+    if #title == 0 then return end
+
+    -- Ignorar nuestra propia superficie por seguridad
+    if app_id == "kitsu-widget" or title == "kitsu-widget" then return end
+
+    local kind, label = classify_window(title, app_id)
+    if kind then
+        schedule_activity(kind, title, label or app_id, "", DEBOUNCE_WINDOW_MS)
+    end
+end
+
+function on_premid(ev)
+    local act = trim(ev.activity):lower()
+    if act == "" then act = "web" end
+    if act == "music" then
+        state.music_playing = true
+        refresh_sprite(widget.now_ms())
+        schedule_activity("music", ev.title, ev.subtitle, ev.url, DEBOUNCE_MUSIC_MS)
+    else
+        schedule_activity(act, ev.title, ev.subtitle ~= "" and ev.subtitle or ev.app, ev.url, DEBOUNCE_WINDOW_MS)
+    end
+end
+
+function on_tick(now)
+    if state.talking_until > 0 and now >= state.talking_until and not state.thinking then
+        state.talking_until = 0
+        refresh_sprite(now)
+    end
+
+    if state.pending and not state.thinking and now >= state.pending.due_ms then
+        local since_last = now - state.last_comment_ms
+        if state.last_comment_ms == 0 or since_last >= COOLDOWN_MS then
+            local cand = state.pending
+            state.pending = nil
+            state.last_comment_ms = now
+            dispatch_ai(cand)
+        end
+    end
+end
+
+function on_ai_result(res)
+    if res.job_id ~= state.active_job_id then
+        return
+    end
+    state.thinking = false
+    local now = widget.now_ms()
+
+    if res.ok and res.text and #res.text > 0 then
+        state.talking_until = now + (BUBBLE_SEC * 1000)
+        widget.set_state("talking")
+        widget.say(res.text, BUBBLE_SEC)
+        widget.log(string.format("Comentario (%dms, rag=%s): %s",
+            res.latency_ms or 0, tostring(res.rag_used), res.text))
+    else
+        widget.log("IA no disponible (" .. tostring(res.error) .. "), degradando silenciosamente.")
+        refresh_sprite(now)
+    end
+end
+
+function on_click(ev)
+    if ev.on_bubble or ev.button == 3 then
+        widget.hide_bubble()
+        state.talking_until = 0
+        refresh_sprite(widget.now_ms())
+        return
+    end
+
+    if ev.button == 1 and not state.thinking then
+        if state.current then
+            state.last_comment_ms = widget.now_ms()
+            dispatch_ai(state.current)
+        else
+            state.talking_until = widget.now_ms() + 4000
+            widget.set_state("talking")
+            widget.say("Kitsu en linea. Pon musica o abre algo para comentarlo.", 4)
+        end
+    end
+end

@@ -1,0 +1,428 @@
+#include "kitsu.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <time.h>
+#include <unistd.h>
+
+uint64_t kitsu_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
+
+const char *kitsu_state_name(kitsu_state_t st) {
+    switch (st) {
+    case STATE_IDLE:     return "idle";
+    case STATE_MUSIC:    return "music";
+    case STATE_THINKING: return "thinking";
+    case STATE_TALKING:  return "talking";
+    default:             return "idle";
+    }
+}
+
+kitsu_state_t kitsu_state_from_name(const char *name) {
+    if (!name) return STATE_IDLE;
+    if (strcmp(name, "music") == 0)    return STATE_MUSIC;
+    if (strcmp(name, "thinking") == 0) return STATE_THINKING;
+    if (strcmp(name, "talking") == 0)  return STATE_TALKING;
+    return STATE_IDLE;
+}
+
+int kitsu_queue_init(kitsu_queue_t *q) {
+    memset(q, 0, sizeof(*q));
+    pthread_mutex_init(&q->mu, NULL);
+    q->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    return (q->efd >= 0) ? 0 : -1;
+}
+
+void kitsu_queue_destroy(kitsu_queue_t *q) {
+    if (q->efd >= 0) {
+        close(q->efd);
+        q->efd = -1;
+    }
+    pthread_mutex_destroy(&q->mu);
+}
+
+bool kitsu_queue_push(kitsu_queue_t *q, const kitsu_event_t *ev) {
+    bool pushed = false;
+    pthread_mutex_lock(&q->mu);
+    if (q->count < KITSU_QUEUE_CAP) {
+        q->items[q->tail] = *ev;
+        q->tail = (q->tail + 1) % KITSU_QUEUE_CAP;
+        q->count++;
+        pushed = true;
+    }
+    pthread_mutex_unlock(&q->mu);
+
+    if (pushed && q->efd >= 0) {
+        uint64_t one = 1;
+        ssize_t w = write(q->efd, &one, sizeof(one));
+        (void)w;
+    }
+    return pushed;
+}
+
+bool kitsu_queue_pop(kitsu_queue_t *q, kitsu_event_t *out) {
+    bool ok = false;
+    pthread_mutex_lock(&q->mu);
+    if (q->count > 0) {
+        *out = q->items[q->head];
+        q->head = (q->head + 1) % KITSU_QUEUE_CAP;
+        q->count--;
+        ok = true;
+    }
+    pthread_mutex_unlock(&q->mu);
+    return ok;
+}
+
+void kitsu_queue_drain_efd(kitsu_queue_t *q) {
+    if (q->efd < 0) return;
+    uint64_t val = 0;
+    ssize_t r = read(q->efd, &val, sizeof(val));
+    (void)r;
+}
+
+size_t json_escape(const char *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return 0;
+    if (!src) {
+        dst[0] = '\0';
+        return 0;
+    }
+    size_t di = 0;
+    for (size_t si = 0; src[si] != '\0' && di + 1 < dst_cap; si++) {
+        unsigned char c = (unsigned char)src[si];
+        if (c == '"' || c == '\\') {
+            if (di + 2 >= dst_cap) break;
+            dst[di++] = '\\';
+            dst[di++] = (char)c;
+        } else if (c == '\n') {
+            if (di + 2 >= dst_cap) break;
+            dst[di++] = '\\';
+            dst[di++] = 'n';
+        } else if (c == '\r') {
+            if (di + 2 >= dst_cap) break;
+            dst[di++] = '\\';
+            dst[di++] = 'r';
+        } else if (c == '\t') {
+            if (di + 2 >= dst_cap) break;
+            dst[di++] = '\\';
+            dst[di++] = 't';
+        } else if (c < 0x20) {
+            if (di + 6 >= dst_cap) break;
+            snprintf(dst + di, dst_cap - di, "\\u%04x", (unsigned)c);
+            di += 6;
+        } else {
+            dst[di++] = (char)c;
+        }
+    }
+    dst[di] = '\0';
+    return di;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static size_t append_utf8(uint32_t cp, char *out, size_t cap, size_t pos) {
+    if (cp < 0x80) {
+        if (pos + 1 < cap) out[pos++] = (char)cp;
+    } else if (cp < 0x800) {
+        if (pos + 2 < cap) {
+            out[pos++] = (char)(0xC0 | (cp >> 6));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp < 0x10000) {
+        if (pos + 3 < cap) {
+            out[pos++] = (char)(0xE0 | (cp >> 12));
+            out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp <= 0x10FFFF) {
+        if (pos + 4 < cap) {
+            out[pos++] = (char)(0xF0 | (cp >> 18));
+            out[pos++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    return pos;
+}
+
+static const char *decode_json_string_at(const char *p, char *out, size_t out_cap) {
+    /* p points right after opening '"' */
+    size_t di = 0;
+    while (*p != '\0') {
+        if (*p == '"') {
+            out[di] = '\0';
+            return p + 1;
+        }
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') break;
+            switch (*p) {
+            case '"':  if (di + 1 < out_cap) out[di++] = '"'; p++; break;
+            case '\\': if (di + 1 < out_cap) out[di++] = '\\'; p++; break;
+            case '/':  if (di + 1 < out_cap) out[di++] = '/'; p++; break;
+            case 'b':  if (di + 1 < out_cap) out[di++] = ' '; p++; break;
+            case 'f':  if (di + 1 < out_cap) out[di++] = ' '; p++; break;
+            case 'n':  if (di + 1 < out_cap) out[di++] = '\n'; p++; break;
+            case 'r':  p++; break;
+            case 't':  if (di + 1 < out_cap) out[di++] = ' '; p++; break;
+            case 'u': {
+                p++;
+                int h0 = hex_val(p[0]), h1 = p[0] ? hex_val(p[1]) : -1;
+                int h2 = (p[0] && p[1]) ? hex_val(p[2]) : -1;
+                int h3 = (p[0] && p[1] && p[2]) ? hex_val(p[3]) : -1;
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    p += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+                        int l0 = hex_val(p[2]), l1 = p[2] ? hex_val(p[3]) : -1;
+                        int l2 = (p[2] && p[3]) ? hex_val(p[4]) : -1;
+                        int l3 = (p[2] && p[3] && p[4]) ? hex_val(p[5]) : -1;
+                        if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
+                            uint32_t lo = (uint32_t)((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                p += 6;
+                            }
+                        }
+                    }
+                    di = append_utf8(cp, out, out_cap, di);
+                }
+                break;
+            }
+            default:
+                if (di + 1 < out_cap) out[di++] = *p;
+                p++;
+                break;
+            }
+        } else {
+            if (di + 1 < out_cap) out[di++] = *p;
+            p++;
+        }
+    }
+    out[di] = '\0';
+    return p;
+}
+
+static const char *skip_json_string(const char *p) {
+    /* p points right after opening '"' */
+    while (*p != '\0') {
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') break;
+            p++;
+        } else if (*p == '"') {
+            return p + 1;
+        } else {
+            p++;
+        }
+    }
+    return p;
+}
+
+static const char *find_json_key(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    size_t klen = strlen(key);
+    const char *p = json;
+    while (*p != '\0') {
+        if (*p == '"') {
+            const char *start = p + 1;
+            const char *end = skip_json_string(start);
+            /* Match exact key if no escapes inside */
+            if (end > start && (size_t)(end - 1 - start) == klen &&
+                strncmp(start, key, klen) == 0) {
+                const char *q = end;
+                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+                if (*q == ':') {
+                    q++;
+                    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+                    return q;
+                }
+            }
+            p = end;
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+
+bool json_extract_string(const char *json, const char *key, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return false;
+    out[0] = '\0';
+    const char *val = find_json_key(json, key);
+    if (!val || *val != '"') return false;
+    decode_json_string_at(val + 1, out, out_cap);
+    return true;
+}
+
+static void clean_llm_reply(char *s) {
+    /* Strip <think>...</think> if present */
+    char *t_start = strstr(s, "<think>");
+    while (t_start) {
+        char *t_end = strstr(t_start, "</think>");
+        if (t_end) {
+            t_end += 8;
+            while (*t_end == ' ' || *t_end == '\n' || *t_end == '\r') t_end++;
+            memmove(t_start, t_end, strlen(t_end) + 1);
+            t_start = strstr(s, "<think>");
+        } else {
+            *t_start = '\0';
+            break;
+        }
+    }
+
+    /* Collapse newlines/tabs to spaces */
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (s[i] == '\n' || s[i] == '\r' || s[i] == '\t') s[i] = ' ';
+    }
+
+    /* Trim leading spaces and quotes */
+    size_t len = strlen(s);
+    size_t start = 0;
+    while (start < len && (s[start] == ' ' || s[start] == '"' || s[start] == '\'')) start++;
+    if (start > 0) memmove(s, s + start, len - start + 1);
+
+    len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '"' || s[len - 1] == '\'')) {
+        s[--len] = '\0';
+    }
+}
+
+bool json_extract_nested_content(const char *json, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return false;
+    out[0] = '\0';
+    if (!json) return false;
+
+    const char *choices = find_json_key(json, "choices");
+    const char *search_from = choices ? choices : json;
+    const char *message = find_json_key(search_from, "message");
+    if (message) {
+        if (json_extract_string(message, "content", out, out_cap)) {
+            clean_llm_reply(out);
+            return out[0] != '\0';
+        }
+    }
+    if (json_extract_string(search_from, "content", out, out_cap)) {
+        clean_llm_reply(out);
+        return out[0] != '\0';
+    }
+    return false;
+}
+
+size_t url_encode(const char *src, char *dst, size_t dst_cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    if (!dst || dst_cap == 0) return 0;
+    if (!src) {
+        dst[0] = '\0';
+        return 0;
+    }
+    size_t di = 0;
+    for (size_t si = 0; src[si] != '\0' && di + 1 < dst_cap; si++) {
+        unsigned char c = (unsigned char)src[si];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            dst[di++] = (char)c;
+        } else if (c == ' ') {
+            if (di + 3 >= dst_cap) break;
+            dst[di++] = '%';
+            dst[di++] = '2';
+            dst[di++] = '0';
+        } else {
+            if (di + 3 >= dst_cap) break;
+            dst[di++] = '%';
+            dst[di++] = hex[(c >> 4) & 0x0F];
+            dst[di++] = hex[c & 0x0F];
+        }
+    }
+    dst[di] = '\0';
+    return di;
+}
+
+void strip_html_tags(const char *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t di = 0;
+    bool in_tag = false;
+    for (size_t si = 0; src[si] != '\0' && di + 1 < dst_cap; si++) {
+        char c = src[si];
+        if (c == '<') {
+            in_tag = true;
+            continue;
+        }
+        if (c == '>') {
+            in_tag = false;
+            if (di > 0 && dst[di - 1] != ' ') dst[di++] = ' ';
+            continue;
+        }
+        if (in_tag) continue;
+
+        if (c == '&') {
+            if (strncmp(src + si, "&amp;", 5) == 0)       { dst[di++] = '&'; si += 4; continue; }
+            if (strncmp(src + si, "&quot;", 6) == 0)      { dst[di++] = '"'; si += 5; continue; }
+            if (strncmp(src + si, "&#39;", 5) == 0)       { dst[di++] = '\''; si += 4; continue; }
+            if (strncmp(src + si, "&lt;", 4) == 0)        { dst[di++] = '<'; si += 3; continue; }
+            if (strncmp(src + si, "&gt;", 4) == 0)        { dst[di++] = '>'; si += 3; continue; }
+            if (strncmp(src + si, "&nbsp;", 6) == 0)      { dst[di++] = ' '; si += 5; continue; }
+        }
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if (c == ' ' && (di == 0 || dst[di - 1] == ' ')) continue;
+        dst[di++] = c;
+    }
+    while (di > 0 && dst[di - 1] == ' ') di--;
+    dst[di] = '\0';
+}
+
+void lrc_strip_timestamps(const char *src, char *dst, size_t dst_cap, int max_lines) {
+    if (!dst || dst_cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+
+    int lines = 0;
+    size_t di = 0;
+    const char *p = src;
+    while (*p != '\0' && lines < max_lines && di + 2 < dst_cap) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+
+        /* Skip [mm:ss.xx] or [tag:val] prefixes */
+        size_t off = 0;
+        while (off < len && p[off] == '[') {
+            const char *close = memchr(p + off, ']', len - off);
+            if (!close) break;
+            off = (size_t)(close - p) + 1;
+        }
+        while (off < len && (p[off] == ' ' || p[off] == '\t')) off++;
+        size_t tlen = (off < len) ? (len - off) : 0;
+        while (tlen > 0 && (p[off + tlen - 1] == '\r' || p[off + tlen - 1] == ' ')) tlen--;
+
+        if (tlen > 0) {
+            if (lines > 0 && di + 3 < dst_cap) {
+                dst[di++] = ' ';
+                dst[di++] = '/';
+                dst[di++] = ' ';
+            }
+            size_t copy_n = tlen;
+            if (di + copy_n >= dst_cap) copy_n = dst_cap - di - 1;
+            memcpy(dst + di, p + off, copy_n);
+            di += copy_n;
+            lines++;
+        }
+
+        if (!eol) break;
+        p = eol + 1;
+    }
+    dst[di] = '\0';
+}
