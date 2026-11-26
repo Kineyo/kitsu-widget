@@ -1,9 +1,11 @@
 #include "kitsu.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -30,6 +32,21 @@ kitsu_state_t kitsu_state_from_name(const char *name) {
     if (strcmp(name, "thinking") == 0) return STATE_THINKING;
     if (strcmp(name, "talking") == 0)  return STATE_TALKING;
     return STATE_IDLE;
+}
+
+const char *kitsu_mode_name(kitsu_mode_t mode) {
+    return (mode == MODE_ASSISTANT) ? "assistant" : "widget";
+}
+
+kitsu_mode_t kitsu_mode_from_name(const char *name) {
+    if (!name || !name[0]) return MODE_WIDGET;
+    if (strcasecmp(name, "assistant") == 0 ||
+        strcasecmp(name, "asistente") == 0 ||
+        strcasecmp(name, "png") == 0 ||
+        strcasecmp(name, "mascot") == 0) {
+        return MODE_ASSISTANT;
+    }
+    return MODE_WIDGET;
 }
 
 int kitsu_queue_init(kitsu_queue_t *q) {
@@ -262,6 +279,18 @@ bool json_extract_string(const char *json, const char *key, char *out, size_t ou
     const char *val = find_json_key(json, key);
     if (!val || *val != '"') return false;
     decode_json_string_at(val + 1, out, out_cap);
+    return true;
+}
+
+bool json_extract_int(const char *json, const char *key, int *out) {
+    if (!out) return false;
+    const char *val = find_json_key(json, key);
+    if (!val) return false;
+    if (*val != '-' && !isdigit((unsigned char)*val)) return false;
+    char *end = NULL;
+    long parsed = strtol(val, &end, 10);
+    if (end == val || parsed < INT_MIN || parsed > INT_MAX) return false;
+    *out = (int)parsed;
     return true;
 }
 

@@ -11,8 +11,9 @@ local cairo      = lgi.cairo
 local Pango      = lgi.Pango
 local PangoCairo = lgi.PangoCairo
 
-local config     = require("config")
-local utils      = require("utils")
+local config        = require("config")
+local utils         = require("utils")
+local wayland_layer = require("wayland_layer")
 
 local lyrics_bubble = {}
 
@@ -74,7 +75,7 @@ local function ensure_window()
     if bubble_win then return end
 
     bubble_win = Gtk.Window {
-        type = Gtk.WindowType.POPUP,
+        type = wayland_layer.window_type(),
         title = "Qwen Synced Lyrics Bubble",
         decorated = false,
         skip_taskbar_hint = true,
@@ -84,7 +85,16 @@ local function ensure_window()
         type_hint = Gdk.WindowTypeHint.TOOLTIP,
     }
     bubble_win:set_keep_above(true)
+    bubble_win:set_accept_focus(false)
+    pcall(function() bubble_win:set_focus_on_map(false) end)
     bubble_win:set_app_paintable(true)
+    wayland_layer.register(bubble_win, {
+        layer = "overlay",
+        keyboard = "none",
+        namespace = "kitsu-lyrics",
+        w = 200,
+        h = 52,
+    })
 
     local screen = bubble_win:get_screen()
     local visual = screen:get_rgba_visual()
@@ -217,7 +227,7 @@ local function animate_fade(direction, callback)
                 fade_timer = nil
                 if bubble_win then
                     bubble_win:queue_draw()
-                    bubble_win:hide()
+                    wayland_layer.hide(bubble_win)
                 end
                 if callback then callback() end
                 return false
@@ -291,16 +301,13 @@ function lyrics_bubble.show_line(text, wx, wy, bsize, snap_edge)
     current_tx = tx
     current_ty = ty
 
-    bubble_win:set_size_request(win_w, win_h)
-    bubble_win:resize(win_w, win_h)
-    bubble_win:move(x, y)
     bubble_win.on_draw = draw_bubble
+    wayland_layer.show(bubble_win, x, y, win_w, win_h)
 
     if current_opacity >= 0.9 and bubble_win:get_visible() then
         bubble_win:queue_draw()
     else
         current_opacity = 0
-        bubble_win:show_all()
         bubble_win:queue_draw()
         animate_fade("in")
     end
@@ -318,9 +325,8 @@ function lyrics_bubble.reposition(wx, wy, bsize, snap_edge)
         current_tx = tx
         current_ty = ty
 
-        bubble_win:set_size_request(win_w, win_h)
-        bubble_win:resize(win_w, win_h)
-        bubble_win:move(x, y)
+        wayland_layer.resize(bubble_win, win_w, win_h)
+        wayland_layer.move(bubble_win, x, y)
         bubble_win:queue_draw()
     end
 end
@@ -328,7 +334,7 @@ end
 function lyrics_bubble.hide()
     cancel_fade()
     if not bubble_win or current_opacity <= 0 then
-        if bubble_win then bubble_win:hide() end
+        if bubble_win then wayland_layer.hide(bubble_win) end
         current_opacity = 0
         current_text = ""
         return

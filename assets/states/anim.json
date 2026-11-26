@@ -1,0 +1,14 @@
+{
+  "fps": 24,
+  "idle_static_ms": 400,
+  "music_ms": 200,
+  "video_ms": 320,
+  "coding_ms": 220,
+  "music_coding_ms": 200,
+  "collab_laptop_ms": 350,
+  "collab_phone_ms": 350,
+  "collab_book_ms": 450,
+  "dragged_ms": 150,
+  "falling_ms": 120,
+  "walking_ms": 140
+}

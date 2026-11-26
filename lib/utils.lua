@@ -21,8 +21,21 @@ local DEFAULT_FONT  = "Sans 11"
 ----------- Safe Screen Dimensions Fallback --------------------------
 function utils.screen_size()
     local ok, sw, sh = pcall(function()
+        local dpy = Gdk.Display.get_default()
+        if dpy then
+            local mon = (dpy.get_primary_monitor and dpy:get_primary_monitor())
+                     or (dpy.get_monitor and dpy:get_monitor(0))
+            if mon and mon.get_geometry then
+                local g = mon:get_geometry()
+                if g and g.width and g.height and g.width > 100 and g.height > 100 then
+                    return math.floor(g.width), math.floor(g.height)
+                end
+            end
+        end
         local screen = Gdk.Screen.get_default()
-        return screen:get_width(), screen:get_height()
+        if screen then
+            return math.floor(screen:get_width()), math.floor(screen:get_height())
+        end
     end)
     if ok and sw and sh and sw > 100 and sh > 100 then
         return sw, sh
@@ -292,6 +305,18 @@ function utils.clamp(v, lo, hi)
     if v < lo then return lo end
     if v > hi then return hi end
     return v
+end
+
+function utils.is_process_running(proc_name)
+    if not proc_name or #proc_name == 0 then return false end
+    local ok, ret = pcall(function()
+        local h = io.popen("pgrep -x " .. proc_name .. " 2>/dev/null")
+        if not h then return false end
+        local out = h:read("*a")
+        h:close()
+        return (out and #out > 0)
+    end)
+    return ok and ret == true
 end
 
 return utils

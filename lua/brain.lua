@@ -24,15 +24,17 @@ local SYSTEM_PROMPT =
     "sin emojis, sin comillas y sin explicar instrucciones."
 
 local state = {
-    music_playing   = false,
-    thinking        = false,
-    talking_until   = 0,
-    last_comment_ms = 0,
-    active_job_id   = 0,
-    pending         = nil,   -- { kind, title, subtitle, url, due_ms, key }
-    current         = nil,   -- ultima actividad conocida
-    memory_ring     = {},    -- buffer circular de los ultimos 20 titulos
-    memory_idx      = 0,
+    music_playing    = false,
+    thinking         = false,
+    talking_until    = 0,
+    bubble_visible   = false,
+    last_comment_ms  = 0,
+    active_job_id    = 0,
+    manual_click_job = 0,
+    pending          = nil,   -- { kind, title, subtitle, url, due_ms, key }
+    current          = nil,   -- ultima actividad conocida
+    memory_ring      = {},    -- buffer circular de los ultimos 20 titulos
+    memory_idx       = 0,
 }
 
 local function trim(s)
@@ -125,7 +127,7 @@ local function schedule_activity(kind, title, subtitle, url, debounce_ms)
     state.pending = cand
 end
 
-local function dispatch_ai(cand)
+local function dispatch_ai(cand, is_manual)
     local act_label = cand.kind
     if cand.kind == "music" then act_label = "Musica"
     elseif cand.kind == "series" then act_label = "Serie"
@@ -156,15 +158,40 @@ local function dispatch_ai(cand)
         system_prompt = SYSTEM_PROMPT,
         user_prompt   = user_prompt,
     })
+    if is_manual then
+        state.manual_click_job = state.active_job_id
+        state.bubble_visible = true
+        widget.say("Pensando...", 8)
+    end
     remember_key(cand.key)
 end
 
 function on_init()
+    local mode = widget.get_mode and widget.get_mode() or "widget"
+    local now = widget.now_ms()
     widget.log(string.format(
-        "brain.lua listo (debounce music=%dms, win=%dms, cooldown=%dms)",
-        DEBOUNCE_MUSIC_MS, DEBOUNCE_WINDOW_MS, COOLDOWN_MS
+        "brain.lua listo (modo=%s, debounce music=%dms, win=%dms, cooldown=%dms)",
+        mode, DEBOUNCE_MUSIC_MS, DEBOUNCE_WINDOW_MS, COOLDOWN_MS
     ))
-    refresh_sprite(widget.now_ms())
+    state.talking_until = now + 3500
+    state.bubble_visible = true
+    widget.set_state("talking")
+    widget.say("Kitsu en linea (" .. mode .. "). Clic izq: hablar | Clic der/central: modo", 3.5)
+end
+
+function on_mode_change(mode)
+    local now = widget.now_ms()
+    widget.log("Cambio de modo a: " .. tostring(mode))
+    if not state.thinking then
+        state.talking_until = now + 3000
+        state.bubble_visible = true
+        widget.set_state("talking")
+        if mode == "assistant" then
+            widget.say("Modo asistente PNG activado.", 3)
+        else
+            widget.say("Modo widget compacto activado.", 3)
+        end
+    end
 end
 
 function on_mpris(ev)
@@ -214,6 +241,7 @@ end
 function on_tick(now)
     if state.talking_until > 0 and now >= state.talking_until and not state.thinking then
         state.talking_until = 0
+        state.bubble_visible = false
         refresh_sprite(now)
     end
 
@@ -223,7 +251,7 @@ function on_tick(now)
             local cand = state.pending
             state.pending = nil
             state.last_comment_ms = now
-            dispatch_ai(cand)
+            dispatch_ai(cand, false)
         end
     end
 end
@@ -233,36 +261,82 @@ function on_ai_result(res)
         return
     end
     state.thinking = false
+    local was_manual = (res.job_id == state.manual_click_job)
+    if was_manual then
+        state.manual_click_job = 0
+    end
     local now = widget.now_ms()
 
     if res.ok and res.text and #res.text > 0 then
         state.talking_until = now + (BUBBLE_SEC * 1000)
+        state.bubble_visible = true
         widget.set_state("talking")
         widget.say(res.text, BUBBLE_SEC)
         widget.log(string.format("Comentario (%dms, rag=%s): %s",
             res.latency_ms or 0, tostring(res.rag_used), res.text))
+    elseif was_manual then
+        local summary = "listo"
+        if state.current and state.current.title and #state.current.title > 0 then
+            summary = state.current.title
+            if state.current.subtitle and #state.current.subtitle > 0 then
+                summary = state.current.subtitle .. " - " .. summary
+            end
+        end
+        state.talking_until = now + 5000
+        state.bubble_visible = true
+        widget.set_state("talking")
+        widget.say("IA local offline | " .. summary, 5)
+        widget.log("IA no disponible en clic manual (" .. tostring(res.error) .. ")")
     else
         widget.log("IA no disponible (" .. tostring(res.error) .. "), degradando silenciosamente.")
+        state.bubble_visible = false
+        widget.hide_bubble()
         refresh_sprite(now)
     end
 end
 
 function on_click(ev)
-    if ev.on_bubble or ev.button == 3 then
+    local now = widget.now_ms()
+    if ev.on_bubble then
         widget.hide_bubble()
         state.talking_until = 0
-        refresh_sprite(widget.now_ms())
+        state.bubble_visible = false
+        refresh_sprite(now)
         return
     end
 
-    if ev.button == 1 and not state.thinking then
-        if state.current then
-            state.last_comment_ms = widget.now_ms()
-            dispatch_ai(state.current)
+    if ev.button == 2 then
+        if widget.toggle_mode then
+            widget.toggle_mode()
+        end
+        return
+    end
+
+    if ev.button == 3 then
+        if state.bubble_visible or state.talking_until > now then
+            widget.hide_bubble()
+            state.talking_until = 0
+            state.bubble_visible = false
+            refresh_sprite(now)
+        elseif widget.toggle_mode then
+            widget.toggle_mode()
+        end
+        return
+    end
+
+    if ev.button == 1 then
+        if state.thinking then
+            state.bubble_visible = true
+            widget.say("Pensando...", 2)
+        elseif state.current then
+            state.last_comment_ms = now
+            dispatch_ai(state.current, true)
         else
-            state.talking_until = widget.now_ms() + 4000
+            local mode = widget.get_mode and widget.get_mode() or "widget"
+            state.talking_until = now + 4000
+            state.bubble_visible = true
             widget.set_state("talking")
-            widget.say("Kitsu en linea. Pon musica o abre algo para comentarlo.", 4)
+            widget.say("Kitsu en linea (" .. mode .. "). Clic der/central: cambiar modo.", 4)
         end
     end
 end

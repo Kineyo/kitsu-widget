@@ -7,7 +7,7 @@ PKG_LIBS   := $(shell pkg-config --libs $(PKG_DEPS))
 CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
           -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE \
           -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS)
-PROTO_CFLAGS := -std=c11 -O2 -Wall -Wno-unused-parameter -Ibuild/proto $(PKG_CFLAGS)
+PROTO_CFLAGS := -std=c11 -O2 -fPIC -Wall -Wno-unused-parameter -Ibuild/proto $(PKG_CFLAGS)
 LDFLAGS := $(PKG_LIBS) -lz -lm -lpthread -ldl -Wl,-E
 
 LUA_VER     := 5.3.6
@@ -33,6 +33,7 @@ PROTO_OBJS  := $(patsubst %,build/obj/proto/%-protocol.o,$(PROTO_XMLS))
 
 APP_SRCS := \
 	src/main.c \
+	src/config.c \
 	src/json_mini.c \
 	src/png_loader.c \
 	src/render.c \
@@ -44,10 +45,11 @@ APP_SRCS := \
 
 APP_OBJS := $(patsubst src/%.c,build/obj/%.o,$(APP_SRCS))
 TARGET   := bin/kitsu-widget
+LAYER_SO := lib/kitsu_layer_shell.so
 
 .PHONY: all clean distclean
 
-all: $(TARGET)
+all: $(TARGET) $(LAYER_SO)
 
 $(LUA_LIB):
 	@mkdir -p $(LUA_DIR)
@@ -86,8 +88,16 @@ $(TARGET): $(LUA_LIB) $(PROTO_OBJS) $(APP_OBJS)
 	$(CC) $(APP_OBJS) $(PROTO_OBJS) $(LUA_LIB) -o $@ $(LDFLAGS)
 	@echo "[BUILD] Binario listo: $@"
 
+$(LAYER_SO): src/kitsu_layer_shell.c build/obj/proto/wlr-layer-shell-unstable-v1-protocol.o build/obj/proto/xdg-shell-protocol.o
+	@mkdir -p lib
+	$(CC) -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror=implicit-function-declaration \
+		-D_POSIX_C_SOURCE=200809L -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS) \
+		src/kitsu_layer_shell.c build/obj/proto/wlr-layer-shell-unstable-v1-protocol.o build/obj/proto/xdg-shell-protocol.o \
+		-o $@ $(shell pkg-config --libs wayland-client) -ldl
+	@echo "[BUILD] Modulo Lua Wayland listo: $@"
+
 clean:
-	rm -rf build/obj $(PROTO_GEN) $(TARGET)
+	rm -rf build/obj $(PROTO_GEN) $(TARGET) $(LAYER_SO)
 
 distclean: clean
 	rm -rf $(LUA_DIR)

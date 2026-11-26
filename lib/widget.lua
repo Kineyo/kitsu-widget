@@ -14,6 +14,8 @@ local config        = require("config")
 local utils         = require("utils")
 local icons         = require("icons")
 local animator      = require("animator")
+local png_animator  = require("png_animator")
+local wayland_layer = require("wayland_layer")
 local fetchers      = require("fetchers")
 local dbus_l        = require("dbus_listener")
 local chat          = require("chat")
@@ -33,14 +35,80 @@ local widget = {}
 widget.window = nil
 widget.state  = "idle" -- "idle" | "hover" | "chatting" | "thinking" | "music" | "grammar" | "error"
 
-local sprites     = {}
-local wx, wy      = 0, 0
-local dragging    = false
-local is_hovered  = false
-local drag_ox, drag_oy = 0, 0
-local was_drag    = false
-local snap_edge   = "right"
+local sprites          = {}
+local wx, wy           = 0, 0
+local dragging         = false
+local is_hovered       = false
+local drag_ox          = 0
+local drag_oy          = 0
+local was_drag         = false
+local active_snap_anim = nil
+local snap_edge        = "right"
 local active_override_state = nil
+local assistant_anim_timer  = nil
+local assistant_start_ms    = 0
+
+-- Variables del sistema de estados y física (arrastre, caída, caminata, collab y habla)
+local is_talking_state = false
+local idle_collab_state = "idle_static"
+local idle_collab_counter = 0
+local idle_timer_id = nil
+local is_falling = false
+local is_walking = false
+local is_dragged = false
+local last_active_action_ms = 0
+
+local function get_widget_dims()
+    if config.display_mode == "assistant" then
+        return png_animator.get_window_size()
+    end
+    local s = config.BUBBLE_SIZE or 72
+    return s, s
+end
+
+local function is_shift_held(event)
+    if not event or event.state == nil then return false end
+    if type(event.state) == "table" then
+        return event.state.SHIFT_MASK == true
+    elseif type(event.state) == "number" and Gdk.ModifierType and Gdk.ModifierType.SHIFT_MASK then
+        return (event.state & Gdk.ModifierType.SHIFT_MASK) ~= 0
+    end
+    return false
+end
+
+local function stop_snap_anim()
+    if active_snap_anim then
+        active_snap_anim:stop()
+        active_snap_anim = nil
+    end
+end
+
+local function stop_assistant_anim()
+    if assistant_anim_timer then
+        pcall(function() GLib.source_remove(assistant_anim_timer) end)
+        assistant_anim_timer = nil
+    end
+end
+
+local function start_assistant_anim()
+    stop_assistant_anim()
+    if config.display_mode ~= "assistant" then return end
+    if assistant_start_ms == 0 then
+        assistant_start_ms = math.floor(GLib.get_monotonic_time() / 1000)
+    end
+    local fps = math.max(10, math.min(30, tonumber(config.assistant_fps) or 24))
+    local interval = math.max(33, math.floor(1000 / fps))
+    assistant_anim_timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, interval, function()
+        if config.display_mode ~= "assistant" then
+            assistant_anim_timer = nil
+            return false
+        end
+        if widget.window and widget.window:get_visible() then
+            widget.window:queue_draw()
+        end
+        return true
+    end)
+end
 
 local function screen_size()
     return utils.screen_size()
@@ -57,16 +125,35 @@ local function get_current_sprite()
 end
 
 local function refresh_effective_state()
-    if active_override_state and active_override_state ~= "idle" then
+    if is_dragged then
+        widget.state = "dragged"
+    elseif is_falling then
+        widget.state = "falling"
+    elseif is_walking then
+        widget.state = "walking"
+    elseif active_override_state and active_override_state ~= "idle" then
         widget.state = active_override_state
     elseif is_hovered then
         widget.state = "hover"
-    elseif chat.visible then
+    elseif chat.visible or is_talking_state then
         widget.state = "chatting"
-    elseif mpris.track.status == "Playing" then
-        widget.state = "music"
     else
-        widget.state = "idle"
+        -- Detección contextual inteligente de estados de usuario
+        local is_playing = (mpris.track and mpris.track.status == "Playing")
+        local is_ide = utils.is_process_running and (utils.is_process_running("code") or utils.is_process_running("codium") or utils.is_process_running("nvim"))
+        local is_video = utils.is_process_running and (utils.is_process_running("mpv") or utils.is_process_running("vlc") or utils.is_process_running("celluloid"))
+
+        if is_playing and is_ide then
+            widget.state = "music_coding"
+        elseif is_playing then
+            widget.state = "music"
+        elseif is_video then
+            widget.state = "video"
+        elseif is_ide then
+            widget.state = "coding"
+        else
+            widget.state = idle_collab_state or "idle_static"
+        end
     end
     if widget.window then
         widget.window:queue_draw()
@@ -76,7 +163,19 @@ end
 function widget.reload_avatar()
     sprites = {}
     utils.clear_cache()
+    png_animator.reload()
     if widget.window then
+        widget.window:queue_draw()
+    end
+end
+
+function widget.reload_assistant()
+    png_animator.reload()
+    if config.display_mode == "assistant" and widget.window then
+        local nw, nh = get_widget_dims()
+        wx, wy = utils.clamp_to_screen(wx, wy, nw, nh, config.BUBBLE_MARGIN or 8)
+        wayland_layer.resize(widget.window, nw, nh)
+        wayland_layer.move(widget.window, wx, wy)
         widget.window:queue_draw()
     end
 end
@@ -92,7 +191,8 @@ end
 
 -- Update all docked windows dynamically in real time when bubble moves
 local function reposition_all_docked(edge_hint)
-    local bsize = config.BUBBLE_SIZE or 72
+    local bw, bh = get_widget_dims()
+    local bsize = math.max(bw, bh)
     local edge = edge_hint or snap_edge
     lyrics_bubble.reposition(wx, wy, bsize, edge)
     player.reposition(wx, wy, bsize, edge)
@@ -103,15 +203,118 @@ local function reposition_all_docked(edge_hint)
     end
 end
 
-local function snap_to_edge(win, from_x, from_y)
+local function animate_fall_and_walk(win, from_x, from_y)
+    stop_snap_anim()
     local sw, sh = screen_size()
-    local s = config.BUBBLE_SIZE or 72
+    local bw, bh = get_widget_dims()
+    local m = config.BUBBLE_MARGIN or 8
+    local floor_y = sh - bh - m - 40 -- Suelo encima de la barra de tareas
+
+    -- Fase 1: Caída física libre si fue soltada en el aire
+    if from_y < floor_y - 20 then
+        is_falling = true
+        is_walking = false
+        refresh_effective_state()
+
+        local start_y = from_y
+        local fall_anim
+        fall_anim = animator.new({
+            duration = 380,
+            ease = function(t) return t * t end, -- Aceleración cuadrática de gravedad
+            on_update = function(t)
+                local cy = utils.lerp(start_y, floor_y, t)
+                wy = math.floor(cy)
+                wayland_layer.move(win, wx, wy)
+                reposition_all_docked("bottom")
+            end,
+            on_complete = function()
+                is_falling = false
+                wy = floor_y
+                -- Fase 2: Caminata hacia la esquina más cercana
+                local target_x = (wx < (sw / 2)) and m or (sw - bw - m)
+                snap_edge = (wx < (sw / 2)) and "left" or "right"
+                is_walking = true
+                refresh_effective_state()
+
+                local start_x = wx
+                local dist = math.abs(target_x - start_x)
+                local walk_duration = math.max(300, math.min(1800, math.floor(dist * 3.5)))
+
+                local walk_anim
+                walk_anim = animator.new({
+                    duration = walk_duration,
+                    ease = utils.linear or function(t) return t end,
+                    on_update = function(t)
+                        local cx = utils.lerp(start_x, target_x, t)
+                        wx = math.floor(cx)
+                        wayland_layer.move(win, wx, wy)
+                        reposition_all_docked(snap_edge)
+                    end,
+                    on_complete = function()
+                        is_walking = false
+                        wx = target_x
+                        refresh_effective_state()
+                        if active_snap_anim == walk_anim then
+                            active_snap_anim = nil
+                        end
+                    end,
+                })
+                active_snap_anim = walk_anim
+                walk_anim:start()
+            end,
+        })
+        active_snap_anim = fall_anim
+        fall_anim:start()
+    else
+        -- Ya está cerca del borde/suelo: caminata directa
+        local target_x = (from_x < (sw / 2)) and m or (sw - bw - m)
+        snap_edge = (from_x < (sw / 2)) and "left" or "right"
+        is_walking = true
+        refresh_effective_state()
+
+        local start_x = from_x
+        local dist = math.abs(target_x - start_x)
+        local walk_duration = math.max(250, math.min(1400, math.floor(dist * 3.0)))
+
+        local walk_anim
+        walk_anim = animator.new({
+            duration = walk_duration,
+            ease = utils.linear or function(t) return t end,
+            on_update = function(t)
+                local cx = utils.lerp(start_x, target_x, t)
+                wx = math.floor(cx)
+                wayland_layer.move(win, wx, wy)
+                reposition_all_docked(snap_edge)
+            end,
+            on_complete = function()
+                is_walking = false
+                wx = target_x
+                refresh_effective_state()
+                if active_snap_anim == walk_anim then
+                    active_snap_anim = nil
+                end
+            end,
+        })
+        active_snap_anim = walk_anim
+        walk_anim:start()
+    end
+end
+
+local function snap_to_edge(win, from_x, from_y)
+    if config.display_mode == "assistant" then
+        animate_fall_and_walk(win, from_x, from_y)
+        return
+    end
+
+    stop_snap_anim()
+    local sw, sh = screen_size()
+    local bw, bh = get_widget_dims()
     local m = config.BUBBLE_MARGIN or 8
 
     local d_left   = from_x
-    local d_right  = sw - (from_x + s)
+    local d_right  = sw - (from_x + bw)
     local d_top    = from_y
-    local d_bottom = sh - (from_y + s)
+    local d_bottom = sh - (from_y + bh)
 
     local min_d = math.min(d_left, d_right, d_top, d_bottom)
     local tx, ty = from_x, from_y
@@ -120,30 +323,37 @@ local function snap_to_edge(win, from_x, from_y)
         tx = m
         snap_edge = "left"
     elseif min_d == d_right then
-        tx = sw - s - m
+        tx = sw - bw - m
         snap_edge = "right"
     elseif min_d == d_top then
         ty = m
         snap_edge = "top"
     else
-        ty = sh - s - m - 48
+        ty = sh - bh - m - 48
         snap_edge = "bottom"
     end
 
-    tx, ty = utils.clamp_to_screen(tx, ty, s, s, m)
+    tx, ty = utils.clamp_to_screen(tx, ty, bw, bh, m)
 
     local start_x, start_y = from_x, from_y
-    local anim = animator.new({
+    local anim
+    anim = animator.new({
         duration = config.SNAP_DURATION_MS or 220,
         ease = utils.ease_out,
         on_update = function(t)
             local cx = utils.lerp(start_x, tx, t)
             local cy = utils.lerp(start_y, ty, t)
             wx, wy = math.floor(cx), math.floor(cy)
-            win:move(wx, wy)
+            wayland_layer.move(win, wx, wy)
             reposition_all_docked(snap_edge)
         end,
+        on_complete = function()
+            if active_snap_anim == anim then
+                active_snap_anim = nil
+            end
+        end,
     })
+    active_snap_anim = anim
     anim.value = 0
     anim.forward = true
     anim:start()
@@ -153,14 +363,117 @@ local function show_next_data()
     if config.skills and config.skills.data_bubbles == false then
         return true
     end
+    local bw, bh = get_widget_dims()
     local text = fetchers.get_random_fact()
     if text and #text > 0 then
-        bubbles.show(text, wx, wy, config.BUBBLE_SIZE, snap_edge)
+        bubbles.show(text, wx, wy, math.max(bw, bh), snap_edge)
     end
     return true
 end
 
-local function on_draw(_, cr)
+function widget.set_mode(mode_name, persist)
+    stop_snap_anim()
+    local target = (mode_name == "assistant") and "assistant" or "widget"
+    local old_w, old_h = get_widget_dims()
+    config.display_mode = target
+
+    if target == "assistant" then
+        png_animator.reload()
+        start_assistant_anim()
+    else
+        stop_assistant_anim()
+    end
+
+    if widget.window then
+        local nw, nh = get_widget_dims()
+        local sw, sh = screen_size()
+        local m = config.BUBBLE_MARGIN or 8
+        if snap_edge == "right" then
+            wx = sw - nw - m
+        elseif snap_edge == "bottom" then
+            wy = sh - nh - m - 48
+        else
+            wx = wx + math.floor((old_w - nw) * 0.5)
+            wy = wy + math.floor((old_h - nh) * 0.5)
+        end
+        wx, wy = utils.clamp_to_screen(wx, wy, nw, nh, m)
+        wayland_layer.resize(widget.window, nw, nh)
+        wayland_layer.move(widget.window, wx, wy)
+        widget.window:queue_draw()
+        reposition_all_docked(snap_edge)
+    end
+
+    if persist ~= false then
+        config.save()
+    end
+    if chat.update_mode_ui then
+        pcall(chat.update_mode_ui)
+    end
+
+    local nw, nh = get_widget_dims()
+    local msg = (target == "assistant")
+        and "[Modo Asistente PNG] Animaciones activadas (Shift + Clic der. para volver)"
+        or  "[Modo Widget Compacto] Burbuja de 72px activada (Shift + Clic der. para cambiar)"
+    bubbles.show(msg, wx, wy, math.max(nw, nh), snap_edge, 3500)
+end
+
+function widget.toggle_mode()
+    local next_mode = (config.display_mode == "assistant") and "widget" or "assistant"
+    widget.set_mode(next_mode, true)
+    return next_mode
+end
+
+local function on_draw(self, cr)
+    if config.display_mode == "assistant" then
+        local ww = self:get_allocated_width()
+        local wh = self:get_allocated_height()
+        if ww < 16 or wh < 16 then
+            ww, wh = get_widget_dims()
+        end
+
+        cr:set_operator(cairo.Operator.SOURCE)
+        cr:set_source_rgba(0, 0, 0, 0)
+        cr:paint()
+        cr:set_operator(cairo.Operator.OVER)
+        cr:set_source_rgba(0, 0, 0, 0.004)
+        cr:rectangle(0, 0, ww, wh)
+        cr:fill()
+
+        local is_playing = (mpris.track.status == "Playing")
+        local is_talking = is_talking_state or (widget.state == "chatting" and chat.visible)
+        local now_ms = math.floor(GLib.get_monotonic_time() / 1000)
+        local elapsed_ms = math.max(0, now_ms - assistant_start_ms)
+        png_animator.draw(cr, ww, wh, widget.state or "idle_static", is_talking, is_hovered, elapsed_ms)
+
+        if is_playing then
+            local bx, by, br = 14, wh - 16, 9.5
+            cr:save()
+            cr:arc(bx, by, br, 0, 2 * math.pi)
+            cr:set_source_rgba(0.06, 0.07, 0.12, 0.96)
+            cr:fill_preserve()
+            cr:set_source_rgba(config.ACCENT_PINK[1], config.ACCENT_PINK[2], config.ACCENT_PINK[3], 0.90)
+            cr:set_line_width(1.2)
+            cr:stroke()
+            cr:translate(bx - 6, by - 6)
+            icons.draw(cr, "music", 12, 12, { 1, 1, 1, 1 })
+            cr:restore()
+        end
+
+        if dbus_l.has_badge then
+            local nx, ny, nr = ww - 14, 14, 7.5
+            cr:save()
+            cr:arc(nx, ny, nr, 0, 2 * math.pi)
+            cr:set_source_rgba(0.96, 0.62, 0.04, 0.96)
+            cr:fill_preserve()
+            cr:set_source_rgba(1.0, 1.0, 1.0, 0.90)
+            cr:set_line_width(1.1)
+            cr:stroke()
+            cr:restore()
+        end
+
+        return true
+    end
+
     local s = config.BUBBLE_SIZE or 72
     local r = s / 2
 
@@ -168,6 +481,9 @@ local function on_draw(_, cr)
     cr:set_source_rgba(0, 0, 0, 0)
     cr:paint()
     cr:set_operator(cairo.Operator.OVER)
+    cr:set_source_rgba(0, 0, 0, 0.004)
+    cr:rectangle(0, 0, s, s)
+    cr:fill()
 
     local is_playing = (mpris.track.status == "Playing")
     local st = widget.state or "idle"
@@ -291,32 +607,45 @@ local function on_draw(_, cr)
 end
 
 function widget.build()
-    local s = config.BUBBLE_SIZE or 72
+    local bw, bh = get_widget_dims()
 
     local win = Gtk.Window {
-        type = Gtk.WindowType.POPUP,
-        title = "Qwen Desktop Widget",
+        type = wayland_layer.window_type(),
+        title = "Kitsu Desktop Widget",
         decorated = false,
         skip_taskbar_hint = true,
         skip_pager_hint = true,
         resizable = false,
         accept_focus = false,
         type_hint = Gdk.WindowTypeHint.DOCK,
-        default_width  = s,
-        default_height = s,
+        default_width  = bw,
+        default_height = bh,
     }
     win:set_keep_above(true)
+    win:set_accept_focus(false)
+    pcall(function() win:set_focus_on_map(false) end)
     win:set_app_paintable(true)
-    win:set_size_request(s, s)
-    win:set_tooltip_text("Qwen Desktop Assistant\n- Clic izquierdo: Chat IA y Configuracion\n- Clic derecho o Scroll: Burbuja de Datos\n- Clic central: Reproductor YouTube Music / Spotify")
+    win:set_size_request(bw, bh)
+    wayland_layer.register(win, {
+        layer = "overlay",
+        keyboard = "none",
+        namespace = "kitsu-widget",
+        w = bw,
+        h = bh,
+    })
+    win:set_tooltip_text("Kitsu Desktop Companion\n- Clic izquierdo: Chat IA y Ajustes\n- Arrastrar: Mover widget\n- Clic derecho / Scroll: Datos en vivo\n- Shift + Clic derecho: Cambiar modo (Widget / Asistente PNG)\n- Clic central: Mini-Reproductor")
 
     local screen = win:get_screen()
     local visual = screen:get_rgba_visual()
     if visual then win:set_visual(visual) end
 
-    -- Preload all state sprites from assets/sprites/
+    -- Preload all state sprites from assets/sprites/ and assistant PNG sequences
+    local s = config.BUBBLE_SIZE or 72
     for _, st in ipairs({ "idle", "hover", "chatting", "thinking", "music", "grammar", "error" }) do
         sprites[st] = utils.load_sprite(st, s)
+    end
+    if config.display_mode == "assistant" then
+        png_animator.reload()
     end
 
     win:add_events(
@@ -328,6 +657,19 @@ function widget.build()
         Gdk.EventMask.SCROLL_MASK)
 
     win.on_draw = on_draw
+
+    win.on_grab_broken_event = function()
+        pcall(function()
+            local gwin = win:get_window()
+            if gwin then
+                local seat = gwin:get_display():get_default_seat()
+                if seat then seat:ungrab() end
+            end
+        end)
+        dragging = false
+        was_drag = false
+        return false
+    end
 
     win.on_enter_notify_event = function()
         if not dragging then
@@ -360,68 +702,117 @@ function widget.build()
     end
 
     win.on_button_press_event = function(_, event)
+        local cur_w, cur_h = get_widget_dims()
+        local cur_sz = math.max(cur_w, cur_h)
+
         if event.button == 1 and (event.type == 5 or event.type == Gdk.EventType["2BUTTON_PRESS"]) then
+            dragging = false
+            was_drag = false
             lyrics_bubble.hide()
             show_next_data()
             return true
         end
 
         if event.button == 1 then
+            stop_snap_anim()
             dragging = true
             was_drag = false
             drag_ox = event.x
             drag_oy = event.y
+            pcall(function()
+                local gwin = win:get_window()
+                if gwin then
+                    local seat = gwin:get_display():get_default_seat()
+                    if seat then seat:grab(gwin, Gdk.SeatCapabilities.POINTER, false, nil, nil, nil) end
+                end
+            end)
             return true
         elseif event.button == 2 then
             if not config.skills or config.skills.player ~= false then
-                player.toggle(wx, wy, config.BUBBLE_SIZE, snap_edge)
+                player.toggle(wx, wy, cur_sz, snap_edge)
             end
             return true
         elseif event.button == 3 then
-            lyrics_bubble.hide()
-            show_next_data()
+            if is_shift_held(event) then
+                widget.toggle_mode()
+            else
+                lyrics_bubble.hide()
+                show_next_data()
+            end
             return true
         end
-        return false
+        return true
     end
 
-    -- Real-time coordinate update for main bubble AND all docked panels
+    -- Bounded-step drag synchronized with Wayland surface frame callback
     win.on_motion_notify_event = function(_, event)
-        if dragging then
-            local nx = event.x_root - drag_ox
-            local ny = event.y_root - drag_oy
-            if math.abs(nx - wx) > 4 or math.abs(ny - wy) > 4 then
-                was_drag = true
+        if not dragging then return false end
+        local dx = event.x - drag_ox
+        local dy = event.y - drag_oy
+        if not was_drag and (math.abs(dx) > 5 or math.abs(dy) > 5) then
+            was_drag = true
+            if config.display_mode == "assistant" then
+                is_dragged = true
+                is_falling = false
+                is_walking = false
+                refresh_effective_state()
             end
-            wx, wy = utils.clamp_to_screen(math.floor(nx), math.floor(ny), s, s, 2)
-            win:move(wx, wy)
-            reposition_all_docked("auto")
-            return true
         end
-        return false
+        if was_drag and not wayland_layer.is_move_pending(win) then
+            local step_x = math.max(-64, math.min(64, math.floor(dx)))
+            local step_y = math.max(-64, math.min(64, math.floor(dy)))
+            if step_x ~= 0 or step_y ~= 0 then
+                local cur_w, cur_h = get_widget_dims()
+                local nx, ny = utils.clamp_to_screen(wx + step_x, wy + step_y, cur_w, cur_h, 4)
+                if nx ~= wx or ny ~= wy then
+                    wx, wy = nx, ny
+                    wayland_layer.move_drag(win, wx, wy)
+                    reposition_all_docked("auto")
+                end
+            end
+        end
+        return true
     end
 
     win.on_button_release_event = function(_, event)
         if event.button == 1 then
+            pcall(function()
+                local gwin = win:get_window()
+                if gwin then
+                    local seat = gwin:get_display():get_default_seat()
+                    if seat then seat:ungrab() end
+                end
+            end)
+            local did_drag = was_drag
             dragging = false
-            if was_drag then
+            was_drag = false
+            if is_dragged then
+                is_dragged = false
+            end
+            if did_drag then
                 snap_to_edge(win, wx, wy)
             else
+                local cur_w, cur_h = get_widget_dims()
                 bubbles.hide()
                 lyrics_bubble.hide()
                 chat.build(win)
-                chat.toggle(wx, wy, config.BUBBLE_SIZE, snap_edge)
+                chat.toggle(wx, wy, math.max(cur_w, cur_h), snap_edge)
                 refresh_effective_state()
             end
             return true
         end
-        return false
+        return true
     end
 
     chat.on_invoke_bubble = function()
         show_next_data()
     end
     chat.on_state_change = function(st)
+        if st == "chatting" or st == "streaming" then
+            is_talking_state = true
+        else
+            is_talking_state = false
+        end
         widget.set_state(st)
     end
     text_popup.on_state_change = function(st)
@@ -432,28 +823,31 @@ function widget.build()
     end
 
     launcher.get_orb = function()
-        return wx, wy, config.BUBBLE_SIZE
+        local cur_w, cur_h = get_widget_dims()
+        return wx, wy, math.max(cur_w, cur_h)
     end
     launcher.is_blocked = function()
         return dragging
     end
     launcher.on_action = function(action_id)
+        local cur_w, cur_h = get_widget_dims()
+        local cur_sz = math.max(cur_w, cur_h)
         if action_id == "chat" then
             bubbles.hide()
             lyrics_bubble.hide()
             chat.build(win)
-            chat.toggle(wx, wy, config.BUBBLE_SIZE, snap_edge)
+            chat.toggle(wx, wy, cur_sz, snap_edge)
         elseif action_id == "bubble" then
             lyrics_bubble.hide()
             show_next_data()
         elseif action_id == "music" then
-            player.toggle(wx, wy, config.BUBBLE_SIZE, snap_edge)
+            player.toggle(wx, wy, cur_sz, snap_edge)
         elseif action_id == "sys" then
             local ok_ag, openclaw = pcall(require, "openclaw_agent")
             if ok_ag and openclaw then
                 openclaw.handle_slash_command("/sys", function(res)
                     GLib.idle_add(GLib.PRIORITY_DEFAULT, function()
-                        bubbles.show("[Sistema] " .. (res or ""):gsub("\n+", " | "), wx, wy, config.BUBBLE_SIZE, snap_edge, 14000)
+                        bubbles.show("[Sistema] " .. (res or ""):gsub("\n+", " | "), wx, wy, cur_sz, snap_edge, 14000)
                         return false
                     end)
                 end)
@@ -465,7 +859,7 @@ function widget.build()
             if ok_ag and openclaw then
                 openclaw.handle_slash_command("/shot", function(res)
                     GLib.idle_add(GLib.PRIORITY_DEFAULT, function()
-                        bubbles.show(res or "[Captura completada]", wx, wy, config.BUBBLE_SIZE, snap_edge, 8000)
+                        bubbles.show(res or "[Captura completada]", wx, wy, cur_sz, snap_edge, 8000)
                         return false
                     end)
                 end)
@@ -489,13 +883,15 @@ function widget.build()
     mpris.on_track_change = function(track)
         refresh_effective_state()
         if player.update_ui then player.update_ui() end
+        local cur_w, cur_h = get_widget_dims()
+        local cur_sz = math.max(cur_w, cur_h)
         if track and #track.title > 0 and track.status ~= "Stopped" then
             local src_tag = (track.source == "spotify") and "[Spotify]" or "[YT Music]"
             local song_text = src_tag .. " " .. track.title
             if track.artist and #track.artist > 0 and track.artist ~= "YouTube Music" then
                 song_text = song_text .. " - " .. track.artist
             end
-            bubbles.show(song_text, wx, wy, config.BUBBLE_SIZE, snap_edge, 12000)
+            bubbles.show(song_text, wx, wy, cur_sz, snap_edge, 12000)
         end
         if config.LYRICS_ENABLED then
             lyrics.set_track(track)
@@ -504,7 +900,8 @@ function widget.build()
 
     lyrics.on_line_change = function(text)
         if config.LYRICS_ENABLED then
-            lyrics_bubble.show_line(text, wx, wy, config.BUBBLE_SIZE, snap_edge)
+            local cur_w, cur_h = get_widget_dims()
+            lyrics_bubble.show_line(text, wx, wy, math.max(cur_w, cur_h), snap_edge)
         end
     end
 
@@ -538,7 +935,8 @@ function widget.build()
             if notif.body and #notif.body > 0 and notif.body ~= notif.summary then
                 text = text .. "\n" .. notif.body
             end
-            bubbles.show(text, wx, wy, config.BUBBLE_SIZE, snap_edge)
+            local cur_w, cur_h = get_widget_dims()
+            bubbles.show(text, wx, wy, math.max(cur_w, cur_h), snap_edge)
         end
         win:queue_draw()
     end
@@ -552,15 +950,16 @@ function widget.start()
     if not win then return end
 
     local sw, sh = screen_size()
-    wx = sw - config.BUBBLE_SIZE - config.BUBBLE_MARGIN
-    wy = sh - config.BUBBLE_SIZE - config.BUBBLE_MARGIN - 60
+    local bw, bh = get_widget_dims()
+    wx = sw - bw - (config.BUBBLE_MARGIN or 8)
+    wy = sh - bh - (config.BUBBLE_MARGIN or 8) - 60
     snap_edge = "right"
 
-    win:move(wx, wy)
-    win:show_all()
-    win:set_opacity(0)
-
-    animator.fade(win, "in")
+    wayland_layer.show(win, wx, wy, bw, bh)
+    win:set_opacity(1)
+    if config.display_mode == "assistant" then
+        start_assistant_anim()
+    end
 
     fetchers.start()
     dbus_l.start()
@@ -570,10 +969,12 @@ function widget.start()
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, function()
         local st = model_mgr.status()
         if not st.grammar.ready or not st.chat.ready then
-            bubbles.show("[Instalacion IA] Descargando modelos locales por defecto (es-grammar y qwen3.0-0.8b)...", wx, wy, config.BUBBLE_SIZE, snap_edge, 10000)
+            local cw, ch = get_widget_dims()
+            bubbles.show("[Instalacion IA] Descargando modelos locales por defecto (es-grammar y qwen3.0-0.8b)...", wx, wy, math.max(cw, ch), snap_edge, 10000)
             model_mgr.ensure_defaults(nil, function(ok_all)
                 if ok_all then
-                    bubbles.show("[Modelos Listos] es-grammar.gguf y qwen3.0-0.8b.gguf verificados.", wx, wy, config.BUBBLE_SIZE, snap_edge, 6000)
+                    local cw2, ch2 = get_widget_dims()
+                    bubbles.show("[Modelos Listos] es-grammar.gguf y qwen3.0-0.8b.gguf verificados.", wx, wy, math.max(cw2, ch2), snap_edge, 6000)
                 end
             end)
         end
@@ -602,6 +1003,38 @@ function widget.start()
                 pcall(qwen_native.trim_memory)
                 collectgarbage("collect")
             end
+        end
+        return true
+    end)
+
+    -- Temporizador ocioso y rotación estocástica de actividades Collab (Teléfono, Libro, Laptop, Disociación)
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 8000, function()
+        if is_dragged or is_falling or is_walking then
+            return true
+        end
+
+        local is_playing = (mpris.track and mpris.track.status == "Playing")
+        local is_ide = utils.is_process_running and (utils.is_process_running("code") or utils.is_process_running("codium") or utils.is_process_running("nvim"))
+
+        if not is_playing and not is_ide and not is_hovered and not chat.visible and not is_talking_state then
+            idle_collab_counter = idle_collab_counter + 1
+            -- Cada ~16-24 segundos alterna aleatoriamente una actividad
+            if idle_collab_counter >= 2 then
+                idle_collab_counter = 0
+                local r = math.random(1, 100)
+                if r <= 45 then
+                    idle_collab_state = "idle_static" -- Disociando / mirando al vacío
+                elseif r <= 70 then
+                    idle_collab_state = "collab_phone"  -- Usa el teléfono
+                elseif r <= 88 then
+                    idle_collab_state = "collab_book"   -- Lee un libro
+                else
+                    idle_collab_state = "collab_laptop" -- Atenta a la laptop
+                end
+                refresh_effective_state()
+            end
+        else
+            idle_collab_counter = 0
         end
         return true
     end)

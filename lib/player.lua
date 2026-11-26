@@ -10,10 +10,11 @@ local GLib      = lgi.GLib
 local Pango     = lgi.Pango
 local cairo     = lgi.cairo
 
-local config    = require("config")
-local utils     = require("utils")
-local animator  = require("animator")
-local mpris     = require("mpris")
+local config        = require("config")
+local utils         = require("utils")
+local animator      = require("animator")
+local wayland_layer = require("wayland_layer")
+local mpris         = require("mpris")
 local lyrics    = require("lyrics")
 local icons     = require("icons")
 
@@ -336,7 +337,7 @@ function player.build()
     apply_css()
 
     local win = Gtk.Window {
-        type = Gtk.WindowType.POPUP,
+        type = wayland_layer.window_type(),
         title = "Qwen Media Mini Player",
         decorated = false,
         skip_taskbar_hint = true,
@@ -348,7 +349,16 @@ function player.build()
         default_height = config.PLAYER_H or 192,
     }
     win:set_keep_above(true)
+    win:set_accept_focus(false)
+    pcall(function() win:set_focus_on_map(false) end)
     win:set_app_paintable(true)
+    wayland_layer.register(win, {
+        layer = "overlay",
+        keyboard = "none",
+        namespace = "kitsu-player",
+        w = config.PLAYER_W or 372,
+        h = config.PLAYER_H or 192,
+    })
     win:get_style_context():add_class("player-window")
     if config.rounded_corners == false then
         win:get_style_context():add_class("sharp-corners")
@@ -717,7 +727,7 @@ function player.reposition(bx, by, bsize, edge)
     else
         cur_px, cur_py = tx, ty
     end
-    player.window:move(math.floor(cur_px), math.floor(cur_py))
+    wayland_layer.move(player.window, math.floor(cur_px), math.floor(cur_py))
 end
 
 function player.show(bx, by, bsize, edge)
@@ -735,11 +745,10 @@ function player.show(bx, by, bsize, edge)
     cur_px, cur_py = tx, ty
 
     player.update_ui()
-    player.window:move(math.floor(tx), math.floor(ty))
     if not player.window:get_visible() then
         player.window:set_opacity(0)
-        player.window:show_all()
     end
+    wayland_layer.show(player.window, math.floor(tx), math.floor(ty), config.PLAYER_W or 372, config.PLAYER_H or 192)
 
     animator.fade(player.window, "in", function()
         schedule_hide_timer()
@@ -753,7 +762,7 @@ function player.hide()
 
     animator.fade(player.window, "out", function()
         if not player.visible and player.window then
-            player.window:hide()
+            wayland_layer.hide(player.window)
             player.window:set_opacity(0)
         end
     end)

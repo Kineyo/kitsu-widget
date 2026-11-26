@@ -6,6 +6,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+    int frame_idx;
+    bool use_blink;
+    float offset_x;
+    float offset_y;
+    float scale_x;
+    float scale_y;
+} assistant_pose_t;
+
 static inline uint32_t premul(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     uint32_t pr = ((uint32_t)r * a + 127u) / 255u;
     uint32_t pg = ((uint32_t)g * a + 127u) / 255u;
@@ -136,6 +145,29 @@ static void draw_glyph(uint32_t *buf, int sw, int sh, int gx, int gy, uint32_t c
     }
 }
 
+static void draw_soft_dot(uint32_t *buf, int sw, int sh, float cx, float cy, float rad, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    int x0 = (int)floorf(cx - rad - 1.0f), x1 = (int)ceilf(cx + rad + 1.0f);
+    int y0 = (int)floorf(cy - rad - 1.0f), y1 = (int)ceilf(cy + rad + 1.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= sw) x1 = sw - 1;
+    if (y1 >= sh) y1 = sh - 1;
+
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            float dx = (float)x + 0.5f - cx;
+            float dy = (float)y + 0.5f - cy;
+            float d = sqrtf(dx * dx + dy * dy);
+            if (d <= rad + 0.8f) {
+                float cov = (d <= rad - 0.5f) ? 1.0f : (rad + 0.8f - d) / 1.3f;
+                if (cov < 0.0f) cov = 0.0f;
+                uint8_t alpha = (uint8_t)((float)a * cov);
+                blend_pixel(&buf[y * sw + x], premul(r, g, b, alpha));
+            }
+        }
+    }
+}
+
 typedef struct {
     uint32_t cps[48];
     int len;
@@ -190,92 +222,372 @@ static int wrap_utf8_lines(const char *text, int max_chars, text_line_t *lines, 
     return line_count;
 }
 
+static void render_bubble(
+    uint32_t *dst_pixels, int surf_w, int surf_h,
+    kitsu_state_t state, const char *bubble_text,
+    int max_lines, int anchor_x, int anchor_center_y,
+    kitsu_rect_t *out_bubble_rect
+) {
+    const int max_chars = 38; /* 38 * 8px = 304px */
+    text_line_t lines[6];
+    if (max_lines > 6) max_lines = 6;
+    int nlines = wrap_utf8_lines(bubble_text, max_chars, lines, max_lines);
+    if (nlines <= 0) return;
+
+    int max_len = 0;
+    for (int l = 0; l < nlines; l++) {
+        if (lines[l].len > max_len) max_len = lines[l].len;
+    }
+    int pad_x = 14;
+    int pad_y = 10;
+    int text_w = max_len * 8;
+    int text_h = nlines * 18;
+    int bw = text_w + pad_x * 2;
+    if (bw < 110) bw = 110;
+    if (bw > anchor_x - 16) bw = anchor_x - 16;
+    if (bw < 64) bw = 64;
+    int bh = text_h + pad_y * 2;
+    if (bh > surf_h - 8) bh = surf_h - 8;
+
+    int bx = anchor_x - bw - 12;
+    if (bx < 2) bx = 2;
+    int by = anchor_center_y - bh / 2;
+    if (by < 4) by = 4;
+    if (by + bh > surf_h - 4) by = surf_h - 4 - bh;
+
+    uint8_t ar, ag, ab;
+    state_accent(state, &ar, &ag, &ab);
+    draw_rounded_bubble(dst_pixels, surf_w, surf_h, bx, by, bw, bh, 12, ar, ag, ab);
+
+    uint32_t white = premul(248, 250, 252, 255);
+    for (int l = 0; l < nlines; l++) {
+        int tx = bx + pad_x;
+        int ty = by + pad_y + l * 18 + 1;
+        for (int c = 0; c < lines[l].len; c++) {
+            draw_glyph(dst_pixels, surf_w, surf_h, tx + c * 8, ty, lines[l].cps[c], white);
+        }
+    }
+
+    if (out_bubble_rect) {
+        out_bubble_rect->x = bx;
+        out_bubble_rect->y = by;
+        out_bubble_rect->w = bw + 10;
+        out_bubble_rect->h = bh;
+    }
+}
+
+static assistant_pose_t compute_assistant_pose(
+    kitsu_state_t state,
+    uint64_t anim_time_ms,
+    const kitsu_anim_seq_t *seq,
+    bool has_blink
+) {
+    assistant_pose_t pose = {
+        .frame_idx = 0,
+        .use_blink = false,
+        .offset_x = 0.0f,
+        .offset_y = 0.0f,
+        .scale_x = 1.0f,
+        .scale_y = 1.0f,
+    };
+
+    if (seq && seq->frame_count > 1) {
+        uint32_t dur = seq->frame_duration_ms > 0 ? seq->frame_duration_ms : 200;
+        pose.frame_idx = (int)((anim_time_ms / (uint64_t)dur) % (uint64_t)seq->frame_count);
+    }
+
+    if (state == STATE_IDLE && has_blink) {
+        if ((anim_time_ms % 4200ULL) < 140ULL) {
+            pose.use_blink = true;
+        }
+    }
+
+    float t = (float)anim_time_ms * 0.001f;
+    switch (state) {
+    case STATE_IDLE: {
+        float s = 0.5f - 0.5f * cosf(t * 1.9635f); /* ~3.2 s smooth breath */
+        pose.scale_y = 1.0f + 0.018f * s;
+        pose.scale_x = 1.0f - 0.008f * s;
+        pose.offset_y = -2.0f * s;
+        break;
+    }
+    case STATE_MUSIC: {
+        float b = fabsf(sinf(t * 6.28318f)); /* ~120 BPM bounce */
+        pose.offset_y = -10.0f * b;
+        pose.scale_y = 1.0f + 0.045f * b - 0.025f * (1.0f - b);
+        pose.scale_x = 1.0f - 0.025f * b + 0.020f * (1.0f - b);
+        pose.offset_x = 4.0f * sinf(t * 3.14159f);
+        break;
+    }
+    case STATE_THINKING: {
+        pose.offset_y = -6.0f - 5.0f * sinf(t * 2.8f);
+        pose.offset_x = 3.0f * cosf(t * 1.4f);
+        pose.scale_y = 1.0f + 0.012f * cosf(t * 2.8f);
+        break;
+    }
+    case STATE_TALKING: {
+        float syl = 0.5f + 0.5f * sinf(t * 18.0f) * (0.6f + 0.4f * sinf(t * 4.3f));
+        pose.offset_y = -6.5f * syl;
+        pose.scale_y = 1.0f + 0.035f * syl;
+        pose.scale_x = 1.0f - 0.018f * syl;
+        break;
+    }
+    default:
+        break;
+    }
+
+    return pose;
+}
+
+static void draw_ground_shadow(
+    uint32_t *dst, int sw, int sh,
+    float cx, float cy, float rx, float ry, float max_alpha
+) {
+    int x0 = (int)floorf(cx - rx - 2.0f);
+    int x1 = (int)ceilf(cx + rx + 2.0f);
+    int y0 = (int)floorf(cy - ry - 2.0f);
+    int y1 = (int)ceilf(cy + ry + 2.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= sw) x1 = sw - 1;
+    if (y1 >= sh) y1 = sh - 1;
+
+    for (int y = y0; y <= y1; y++) {
+        float dy = ((float)y + 0.5f - cy) / ry;
+        for (int x = x0; x <= x1; x++) {
+            float dx = ((float)x + 0.5f - cx) / rx;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < 1.0f) {
+                float falloff = (1.0f - d2);
+                falloff = falloff * falloff;
+                uint8_t a = (uint8_t)(max_alpha * falloff);
+                if (a > 0) {
+                    blend_pixel(&dst[y * sw + x], premul(8, 10, 18, a));
+                }
+            }
+        }
+    }
+}
+
+static inline uint32_t sample_premul_zero_border(const kitsu_anim_frame_t *fr, int x, int y) {
+    if (x < 0 || x >= fr->w || y < 0 || y >= fr->h) return 0;
+    return fr->pixels[(size_t)y * (size_t)fr->w + (size_t)x];
+}
+
+static inline int fp16_floor(int64_t v) {
+    return (v >= 0) ? (int)(v >> 16) : -(int)(((-v) + 65535) >> 16);
+}
+
+static void blit_scaled_premul(
+    uint32_t *dst, int sw, int sh,
+    const kitsu_anim_frame_t *fr,
+    float base_cx, float base_bottom,
+    float scale_x, float scale_y
+) {
+    if (!fr || !fr->pixels || fr->w <= 0 || fr->h <= 0) return;
+
+    float dst_w = (float)fr->w * scale_x;
+    float dst_h = (float)fr->h * scale_y;
+    int x0 = (int)floorf(base_cx - dst_w * 0.5f) - 1;
+    int x1 = (int)ceilf(base_cx + dst_w * 0.5f) + 1;
+    int y0 = (int)floorf(base_bottom - dst_h) - 1;
+    int y1 = (int)ceilf(base_bottom) + 1;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= sw) x1 = sw - 1;
+    if (y1 >= sh) y1 = sh - 1;
+    if (x0 > x1 || y0 > y1) return;
+
+    float half_w = (float)fr->w * 0.5f;
+    float inv_sx = 1.0f / scale_x;
+    float inv_sy = 1.0f / scale_y;
+
+    int64_t step_x_fp = (int64_t)llroundf(inv_sx * 65536.0f);
+    int64_t step_y_fp = (int64_t)llroundf(inv_sy * 65536.0f);
+    int64_t sx_start_fp = (int64_t)llroundf((((float)x0 + 0.5f - base_cx) * inv_sx + half_w - 0.5f) * 65536.0f);
+    int64_t sy_fp = (int64_t)llroundf((((float)y0 + 0.5f - base_bottom) * inv_sy + (float)fr->h - 0.5f) * 65536.0f);
+
+    for (int dy = y0; dy <= y1; dy++, sy_fp += step_y_fp) {
+        int iy0 = fp16_floor(sy_fp);
+        int iy1 = iy0 + 1;
+        if (iy1 < 0 || iy0 >= fr->h) continue;
+
+        uint32_t wy = (uint32_t)(((sy_fp - ((int64_t)iy0 << 16)) + 128) >> 8);
+        uint32_t inv_wy = 256u - wy;
+
+        int64_t sx_fp = sx_start_fp;
+        uint32_t *dst_row = dst + (size_t)dy * (size_t)sw;
+
+        for (int dx = x0; dx <= x1; dx++, sx_fp += step_x_fp) {
+            int ix0 = fp16_floor(sx_fp);
+            int ix1 = ix0 + 1;
+            if (ix1 < 0 || ix0 >= fr->w) continue;
+
+            uint32_t c00 = sample_premul_zero_border(fr, ix0, iy0);
+            uint32_t c10 = sample_premul_zero_border(fr, ix1, iy0);
+            uint32_t c01 = sample_premul_zero_border(fr, ix0, iy1);
+            uint32_t c11 = sample_premul_zero_border(fr, ix1, iy1);
+
+            if ((c00 | c10 | c01 | c11) == 0) continue;
+
+            uint32_t wx = (uint32_t)(((sx_fp - ((int64_t)ix0 << 16)) + 128) >> 8);
+            uint32_t inv_wx = 256u - wx;
+
+            uint32_t w00 = inv_wx * inv_wy;
+            uint32_t w10 = wx * inv_wy;
+            uint32_t w01 = inv_wx * wy;
+            uint32_t w11 = wx * wy;
+
+            uint32_t a = ((c00 >> 24) & 0xFFu) * w00 + ((c10 >> 24) & 0xFFu) * w10 +
+                         ((c01 >> 24) & 0xFFu) * w01 + ((c11 >> 24) & 0xFFu) * w11;
+            uint32_t ia = (a + 32768u) >> 16;
+            if (ia == 0) continue;
+            if (ia > 255u) ia = 255u;
+
+            uint32_t r = ((c00 >> 16) & 0xFFu) * w00 + ((c10 >> 16) & 0xFFu) * w10 +
+                         ((c01 >> 16) & 0xFFu) * w01 + ((c11 >> 16) & 0xFFu) * w11;
+            uint32_t g = ((c00 >> 8)  & 0xFFu) * w00 + ((c10 >> 8)  & 0xFFu) * w10 +
+                         ((c01 >> 8)  & 0xFFu) * w01 + ((c11 >> 8)  & 0xFFu) * w11;
+            uint32_t b = (c00 & 0xFFu) * w00 + (c10 & 0xFFu) * w10 +
+                         (c01 & 0xFFu) * w01 + (c11 & 0xFFu) * w11;
+
+            uint32_t ir = (r + 32768u) >> 16; if (ir > ia) ir = ia;
+            uint32_t ig = (g + 32768u) >> 16; if (ig > ia) ig = ia;
+            uint32_t ib = (b + 32768u) >> 16; if (ib > ia) ib = ia;
+
+            uint32_t src_px = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+            blend_pixel(&dst_row[dx], src_px);
+        }
+    }
+}
+
 void render_compose_frame(
     uint32_t *dst_pixels,
     int surf_w,
     int surf_h,
-    const kitsu_sprites_t *sp,
+    const kitsu_assets_t *assets,
+    kitsu_mode_t mode,
     kitsu_state_t state,
-    int frame_idx,
+    int widget_frame_idx,
+    uint64_t anim_time_ms,
     bool bubble_visible,
     const char *bubble_text,
     kitsu_rect_t *out_sprite_rect,
     kitsu_rect_t *out_bubble_rect
 ) {
     memset(dst_pixels, 0, (size_t)surf_w * (size_t)surf_h * sizeof(uint32_t));
-
-    const int sp_sz = KITSU_SPRITE_SIZE;
-    int sx = surf_w - sp_sz;
-    int sy = surf_h - sp_sz;
-
-    if (out_sprite_rect) {
-        out_sprite_rect->x = sx;
-        out_sprite_rect->y = sy;
-        out_sprite_rect->w = sp_sz;
-        out_sprite_rect->h = sp_sz;
-    }
     if (out_bubble_rect) {
         memset(out_bubble_rect, 0, sizeof(*out_bubble_rect));
     }
 
-    int fi = (frame_idx & 1);
     int si = (state >= 0 && state < STATE_COUNT) ? (int)state : 0;
-    const uint32_t *src_sp = sp->frames[si][fi];
 
-    for (int y = 0; y < sp_sz; y++) {
-        int dy = sy + y;
-        if (dy < 0 || dy >= surf_h) continue;
-        for (int x = 0; x < sp_sz; x++) {
-            int dx = sx + x;
-            if (dx < 0 || dx >= surf_w) continue;
-            dst_pixels[dy * surf_w + dx] = src_sp[y * sp_sz + x];
+    if (mode == MODE_WIDGET) {
+        const int sp_sz = KITSU_WIDGET_SPRITE_SIZE;
+        int sx = surf_w - sp_sz;
+        int sy = surf_h - sp_sz;
+
+        if (out_sprite_rect) {
+            out_sprite_rect->x = sx;
+            out_sprite_rect->y = sy;
+            out_sprite_rect->w = sp_sz;
+            out_sprite_rect->h = sp_sz;
+        }
+
+        int fi = (widget_frame_idx & 1);
+        const uint32_t *src_sp = assets->widget.frames[si][fi];
+
+        for (int y = 0; y < sp_sz; y++) {
+            int dy = sy + y;
+            if (dy < 0 || dy >= surf_h) continue;
+            for (int x = 0; x < sp_sz; x++) {
+                int dx = sx + x;
+                if (dx < 0 || dx >= surf_w) continue;
+                dst_pixels[dy * surf_w + dx] = src_sp[y * sp_sz + x];
+            }
+        }
+
+        if (bubble_visible && bubble_text && bubble_text[0] != '\0') {
+            render_bubble(
+                dst_pixels, surf_w, surf_h, state, bubble_text,
+                4, sx, sy + sp_sz / 2, out_bubble_rect
+            );
+        }
+        return;
+    }
+
+    /* MODE_ASSISTANT */
+    const kitsu_anim_seq_t *seq = &assets->assistant[si];
+    assistant_pose_t pose = compute_assistant_pose((kitsu_state_t)si, anim_time_ms, seq, assets->has_blink);
+
+    const kitsu_anim_frame_t *rest_fr = (seq->frame_count > 0) ? &seq->frames[0] : NULL;
+    const kitsu_anim_frame_t *draw_fr = rest_fr;
+    if (pose.use_blink && assets->assistant_blink.pixels) {
+        draw_fr = &assets->assistant_blink;
+    } else if (seq->frame_count > 0 && pose.frame_idx >= 0 && pose.frame_idx < seq->frame_count) {
+        draw_fr = &seq->frames[pose.frame_idx];
+    }
+
+    int rest_w = (rest_fr && rest_fr->w > 0) ? rest_fr->w : KITSU_ASSISTANT_MAX_W;
+    int rest_h = (rest_fr && rest_fr->h > 0) ? rest_fr->h : KITSU_ASSISTANT_MAX_H;
+    float base_cx = (float)surf_w - (float)KITSU_ASSISTANT_MAX_W * 0.5f - 12.0f;
+    float base_bottom = (float)surf_h - 14.0f;
+
+    int sx_rest = (int)lroundf(base_cx - (float)rest_w * 0.5f);
+    int sy_rest = (int)lroundf(base_bottom - (float)rest_h);
+
+    /* Constant resting hitbox (+6px margin) so input_region doesn't churn at 20 FPS */
+    if (out_sprite_rect) {
+        int rx = sx_rest - 6;
+        int ry = sy_rest - 6;
+        int rw = rest_w + 12;
+        int rh = rest_h + 12;
+        if (rx < 0) { rw += rx; rx = 0; }
+        if (ry < 0) { rh += ry; ry = 0; }
+        if (rx + rw > surf_w) rw = surf_w - rx;
+        if (ry + rh > surf_h) rh = surf_h - ry;
+        out_sprite_rect->x = rx;
+        out_sprite_rect->y = ry;
+        out_sprite_rect->w = rw > 0 ? rw : 0;
+        out_sprite_rect->h = rh > 0 ? rh : 0;
+    }
+
+    float lift = 1.0f + pose.offset_y * 0.025f;
+    if (lift < 0.45f) lift = 0.45f;
+    if (lift > 1.0f) lift = 1.0f;
+    float shadow_rx = (float)rest_w * 0.34f;
+    if (shadow_rx < 28.0f) shadow_rx = 28.0f;
+    draw_ground_shadow(
+        dst_pixels, surf_w, surf_h,
+        base_cx + pose.offset_x * 0.5f, base_bottom + 2.0f,
+        shadow_rx, 7.0f, 82.0f * lift
+    );
+
+    if (draw_fr) {
+        blit_scaled_premul(
+            dst_pixels, surf_w, surf_h, draw_fr,
+            base_cx + pose.offset_x, base_bottom + pose.offset_y,
+            pose.scale_x, pose.scale_y
+        );
+    }
+
+    if (state == STATE_THINKING && !bubble_visible) {
+        float t = (float)anim_time_ms * 0.005f;
+        for (int i = 0; i < 3; i++) {
+            float phase = sinf(t - (float)i * 0.9f);
+            float pulse = 0.5f + 0.5f * phase;
+            float dot_x = (float)sx_rest + 14.0f + (float)i * 11.0f;
+            float dot_y = (float)sy_rest + 18.0f - 3.0f * pulse;
+            uint8_t da = (uint8_t)(120.0f + 125.0f * pulse);
+            draw_soft_dot(dst_pixels, surf_w, surf_h, dot_x, dot_y, 3.2f, 245, 158, 11, da);
         }
     }
 
     if (bubble_visible && bubble_text && bubble_text[0] != '\0') {
-        const int max_chars = 38; /* 38 * 8px = 304px */
-        text_line_t lines[4];
-        int nlines = wrap_utf8_lines(bubble_text, max_chars, lines, 4);
-        if (nlines > 0) {
-            int max_len = 0;
-            for (int l = 0; l < nlines; l++) {
-                if (lines[l].len > max_len) max_len = lines[l].len;
-            }
-            int pad_x = 14;
-            int pad_y = 10;
-            int text_w = max_len * 8;
-            int text_h = nlines * 18;
-            int bw = text_w + pad_x * 2;
-            if (bw < 110) bw = 110;
-            if (bw > sx - 16) bw = sx - 16;
-            int bh = text_h + pad_y * 2;
-            if (bh > surf_h - 8) bh = surf_h - 8;
-
-            int bx = sx - bw - 12;
-            if (bx < 2) bx = 2;
-            int by = sy + (sp_sz - bh) / 2;
-            if (by < 4) by = 4;
-            if (by + bh > surf_h - 4) by = surf_h - 4 - bh;
-
-            uint8_t ar, ag, ab;
-            state_accent(state, &ar, &ag, &ab);
-            draw_rounded_bubble(dst_pixels, surf_w, surf_h, bx, by, bw, bh, 12, ar, ag, ab);
-
-            uint32_t white = premul(248, 250, 252, 255);
-            for (int l = 0; l < nlines; l++) {
-                int tx = bx + pad_x;
-                int ty = by + pad_y + l * 18 + 1;
-                for (int c = 0; c < lines[l].len; c++) {
-                    draw_glyph(dst_pixels, surf_w, surf_h, tx + c * 8, ty, lines[l].cps[c], white);
-                }
-            }
-
-            if (out_bubble_rect) {
-                out_bubble_rect->x = bx;
-                out_bubble_rect->y = by;
-                out_bubble_rect->w = bw + 10;
-                out_bubble_rect->h = bh;
-            }
-        }
+        render_bubble(
+            dst_pixels, surf_w, surf_h, state, bubble_text,
+            5, sx_rest - 2, sy_rest + rest_h / 3, out_bubble_rect
+        );
     }
 }

@@ -25,6 +25,17 @@ typedef struct toplevel_node {
     struct toplevel_node *next;
 } toplevel_node_t;
 
+typedef struct {
+    int shm_fd;
+    void *shm_data;
+    size_t shm_size;
+    struct wl_shm_pool *shm_pool;
+    struct wl_buffer *buffers[2];
+    bool buffer_busy[2];
+    int w;
+    int h;
+} shm_set_t;
+
 struct wayland_ui {
     kitsu_queue_t *queue;
     struct wl_display *display;
@@ -41,15 +52,12 @@ struct wayland_ui {
     bool closed;
     int width;
     int height;
+    int requested_w;
+    int requested_h;
 
-    /* Double-buffered SHM */
-    int shm_fd;
-    void *shm_data;
-    size_t shm_size;
-    struct wl_shm_pool *shm_pool;
-    struct wl_buffer *buffers[2];
-    bool buffer_busy[2];
-    int cur_buf;
+    /* Double-buffered SHM (plus deferred release set during resize) */
+    shm_set_t shm_cur;
+    shm_set_t shm_old;
 
     /* Pointer & click-through state */
     int pointer_x;
@@ -423,6 +431,10 @@ static void ptr_enter(
     ui->pointer_inside = true;
     ui->pointer_x = wl_fixed_to_int(sx);
     ui->pointer_y = wl_fixed_to_int(sy);
+    const char *dbg = getenv("KITSU_DEBUG_INPUT");
+    if (dbg && dbg[0] == '1') {
+        fprintf(stderr, "[kitsu-ui] pointer_enter pos=(%d,%d)\n", ui->pointer_x, ui->pointer_y);
+    }
 }
 
 static void ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *surface) {
@@ -451,15 +463,18 @@ static void ptr_button(
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
 
     bool on_bubble = ui->last_bubble_visible &&
+                     ui->pointer_inside &&
                      point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_bubble_rect);
-    bool on_sprite = point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_sprite_rect);
+    uint32_t btn = (button == BTN_RIGHT) ? 3u : (button == BTN_MIDDLE ? 2u : 1u);
 
-    if (!on_bubble && !on_sprite) return;
+    fprintf(stderr,
+            "[kitsu-ui] click button=%u pos=(%d,%d) inside=%d on_bubble=%d\n",
+            btn, ui->pointer_x, ui->pointer_y, ui->pointer_inside ? 1 : 0, on_bubble ? 1 : 0);
 
     kitsu_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = EVT_CLICK;
-    ev.data.click.button = (button == BTN_RIGHT) ? 3u : (button == BTN_MIDDLE ? 2u : 1u);
+    ev.data.click.button = btn;
     ev.data.click.on_bubble = on_bubble;
     kitsu_queue_push(ui->queue, &ev);
 }
@@ -505,11 +520,44 @@ static const struct wl_seat_listener seat_listener = {
     .name = seat_name,
 };
 
+static void destroy_shm_set(shm_set_t *s) {
+    if (!s) return;
+    for (int i = 0; i < 2; i++) {
+        if (s->buffers[i]) {
+            wl_buffer_destroy(s->buffers[i]);
+            s->buffers[i] = NULL;
+        }
+        s->buffer_busy[i] = false;
+    }
+    if (s->shm_pool) {
+        wl_shm_pool_destroy(s->shm_pool);
+        s->shm_pool = NULL;
+    }
+    if (s->shm_data) {
+        munmap(s->shm_data, s->shm_size);
+        s->shm_data = NULL;
+    }
+    if (s->shm_fd >= 0) {
+        close(s->shm_fd);
+        s->shm_fd = -1;
+    }
+    s->shm_size = 0;
+    s->w = 0;
+    s->h = 0;
+}
+
 /* --- wl_buffer listener --- */
 static void buffer_release(void *data, struct wl_buffer *buf) {
     wayland_ui_t *ui = data;
-    if (ui->buffers[0] == buf) ui->buffer_busy[0] = false;
-    if (ui->buffers[1] == buf) ui->buffer_busy[1] = false;
+    if (ui->shm_cur.buffers[0] == buf) ui->shm_cur.buffer_busy[0] = false;
+    if (ui->shm_cur.buffers[1] == buf) ui->shm_cur.buffer_busy[1] = false;
+
+    if (ui->shm_old.buffers[0] == buf) ui->shm_old.buffer_busy[0] = false;
+    if (ui->shm_old.buffers[1] == buf) ui->shm_old.buffer_busy[1] = false;
+
+    if (ui->shm_old.shm_pool && !ui->shm_old.buffer_busy[0] && !ui->shm_old.buffer_busy[1]) {
+        destroy_shm_set(&ui->shm_old);
+    }
 }
 
 static const struct wl_buffer_listener buffer_listener = {
@@ -522,8 +570,8 @@ static void layer_surface_configure(
     uint32_t serial, uint32_t w, uint32_t h
 ) {
     wayland_ui_t *ui = data;
-    if (w > 0) ui->width = (int)w;
-    if (h > 0) ui->height = (int)h;
+    ui->width = (w > 0) ? (int)w : ui->requested_w;
+    ui->height = (h > 0) ? (int)h : ui->requested_h;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
     ui->configured = true;
 }
@@ -577,31 +625,46 @@ static const struct wl_registry_listener registry_listener = {
     .global_remove = registry_global_remove,
 };
 
-static bool init_shm_buffers(wayland_ui_t *ui) {
-    int stride = ui->width * 4;
-    size_t one_size = (size_t)stride * (size_t)ui->height;
-    ui->shm_size = one_size * 2;
+static bool init_shm_set(wayland_ui_t *ui, shm_set_t *s, int w, int h) {
+    destroy_shm_set(s);
+    s->w = w;
+    s->h = h;
+    int stride = w * 4;
+    size_t one_size = (size_t)stride * (size_t)h;
+    s->shm_size = one_size * 2;
 
-    ui->shm_fd = memfd_create("kitsu-widget-shm", MFD_CLOEXEC);
-    if (ui->shm_fd < 0) return false;
-    if (ftruncate(ui->shm_fd, (off_t)ui->shm_size) != 0) return false;
-
-    ui->shm_data = mmap(NULL, ui->shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, ui->shm_fd, 0);
-    if (ui->shm_data == MAP_FAILED) {
-        ui->shm_data = NULL;
+    s->shm_fd = memfd_create("kitsu-widget-shm", MFD_CLOEXEC);
+    if (s->shm_fd < 0) return false;
+    if (ftruncate(s->shm_fd, (off_t)s->shm_size) != 0) {
+        destroy_shm_set(s);
         return false;
     }
 
-    ui->shm_pool = wl_shm_create_pool(ui->shm, ui->shm_fd, (int32_t)ui->shm_size);
+    s->shm_data = mmap(NULL, s->shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, s->shm_fd, 0);
+    if (s->shm_data == MAP_FAILED) {
+        s->shm_data = NULL;
+        destroy_shm_set(s);
+        return false;
+    }
+
+    s->shm_pool = wl_shm_create_pool(ui->shm, s->shm_fd, (int32_t)s->shm_size);
+    if (!s->shm_pool) {
+        destroy_shm_set(s);
+        return false;
+    }
     for (int i = 0; i < 2; i++) {
-        ui->buffers[i] = wl_shm_pool_create_buffer(
-            ui->shm_pool,
+        s->buffers[i] = wl_shm_pool_create_buffer(
+            s->shm_pool,
             (int32_t)((size_t)i * one_size),
-            ui->width, ui->height, stride,
+            w, h, stride,
             WL_SHM_FORMAT_ARGB8888
         );
-        wl_buffer_add_listener(ui->buffers[i], &buffer_listener, ui);
-        ui->buffer_busy[i] = false;
+        if (!s->buffers[i]) {
+            destroy_shm_set(s);
+            return false;
+        }
+        wl_buffer_add_listener(s->buffers[i], &buffer_listener, ui);
+        s->buffer_busy[i] = false;
     }
     return true;
 }
@@ -642,13 +705,16 @@ static void update_input_region(
             bubble_rect.x, bubble_rect.y, bubble_rect.w, bubble_rect.h);
 }
 
-wayland_ui_t *wayland_ui_init(kitsu_queue_t *q) {
+wayland_ui_t *wayland_ui_init(kitsu_queue_t *q, int init_w, int init_h) {
     wayland_ui_t *ui = calloc(1, sizeof(*ui));
     if (!ui) return NULL;
     ui->queue = q;
-    ui->shm_fd = -1;
-    ui->width = KITSU_SURFACE_W;
-    ui->height = KITSU_SURFACE_H;
+    ui->shm_cur.shm_fd = -1;
+    ui->shm_old.shm_fd = -1;
+    ui->requested_w = (init_w > 0) ? init_w : KITSU_SURFACE_W;
+    ui->requested_h = (init_h > 0) ? init_h : KITSU_SURFACE_H;
+    ui->width = ui->requested_w;
+    ui->height = ui->requested_h;
 
     ui->display = wl_display_connect(NULL);
     if (!ui->display) {
@@ -683,12 +749,18 @@ wayland_ui_t *wayland_ui_init(kitsu_queue_t *q) {
         return NULL;
     }
 
-    /* Explicitly layer 3 (OVERLAY), never layer 0 (BACKGROUND) */
+    /* Default layer 3 (OVERLAY), optional KITSU_LAYER=top (layer 2) */
+    uint32_t layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+    const char *env_layer = getenv("KITSU_LAYER");
+    if (env_layer && strcmp(env_layer, "top") == 0) {
+        layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+    }
+
     ui->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
         ui->layer_shell,
         ui->surface,
         NULL,
-        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+        layer,
         "kitsu-widget"
     );
     if (!ui->layer_surface) {
@@ -709,28 +781,68 @@ wayland_ui_t *wayland_ui_init(kitsu_queue_t *q) {
     );
     zwlr_layer_surface_v1_add_listener(ui->layer_surface, &layer_surface_listener, ui);
 
-    /* Initial strict click-through region restricted to sprite bounding box */
-    kitsu_rect_t init_sp = {ui->width - KITSU_SPRITE_SIZE, ui->height - KITSU_SPRITE_SIZE, KITSU_SPRITE_SIZE, KITSU_SPRITE_SIZE};
-    kitsu_rect_t empty_b = {0, 0, 0, 0};
-    update_input_region(ui, init_sp, false, empty_b);
+    /* Leave input_region_initialized = false so first wayland_ui_present commits it with buffer */
+    ui->input_region_initialized = false;
 
     /* Commit without buffer first as required by wlr-layer-shell */
     wl_surface_commit(ui->surface);
     wl_display_roundtrip(ui->display);
 
-    if (!init_shm_buffers(ui)) {
+    if (!init_shm_set(ui, &ui->shm_cur, ui->width, ui->height)) {
         fprintf(stderr, "[kitsu-ui] ERROR: No se pudo crear buffer wl_shm\n");
         wayland_ui_destroy(ui);
         return NULL;
     }
 
     fprintf(stderr,
-            "[kitsu-ui] Wayland layer-shell listo: layer=%d (OVERLAY), size=%dx%d, exclusive_zone=0, keyboard=NONE, toplevel=%s\n",
-            ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+            "[kitsu-ui] Wayland layer-shell listo: layer=%u (%s), size=%dx%d, exclusive_zone=0, keyboard=NONE, toplevel=%s\n",
+            layer,
+            (layer == ZWLR_LAYER_SHELL_V1_LAYER_TOP) ? "TOP" : "OVERLAY",
             ui->width, ui->height,
             ui->ext_list ? (ui->cosmic_info ? "ext+cosmic" : "ext") : (ui->wlr_toplevel_mgr ? "wlr" : "none"));
 
     return ui;
+}
+
+bool wayland_ui_resize(wayland_ui_t *ui, int new_w, int new_h) {
+    if (!ui || new_w <= 0 || new_h <= 0 || ui->closed) return false;
+    if (ui->width == new_w && ui->height == new_h &&
+        ui->shm_cur.shm_data != NULL && ui->configured) {
+        return true;
+    }
+
+    ui->requested_w = new_w;
+    ui->requested_h = new_h;
+    ui->configured = false;
+
+    zwlr_layer_surface_v1_set_size(ui->layer_surface, (uint32_t)new_w, (uint32_t)new_h);
+    wl_surface_commit(ui->surface);
+    wl_display_roundtrip(ui->display);
+
+    if (ui->closed) return false;
+    if (!ui->configured) {
+        ui->width = new_w;
+        ui->height = new_h;
+    }
+
+    destroy_shm_set(&ui->shm_old);
+    ui->shm_old = ui->shm_cur;
+    memset(&ui->shm_cur, 0, sizeof(ui->shm_cur));
+    ui->shm_cur.shm_fd = -1;
+
+    if (!ui->shm_old.buffer_busy[0] && !ui->shm_old.buffer_busy[1]) {
+        destroy_shm_set(&ui->shm_old);
+    }
+
+    if (!init_shm_set(ui, &ui->shm_cur, ui->width, ui->height)) {
+        fprintf(stderr, "[kitsu-ui] ERROR: No se pudo recrear buffer wl_shm en resize (%dx%d)\n",
+                ui->width, ui->height);
+        return false;
+    }
+
+    ui->input_region_initialized = false;
+    fprintf(stderr, "[kitsu-ui] Superficie redimensionada a %dx%d\n", ui->width, ui->height);
+    return true;
 }
 
 bool wayland_ui_is_configured(const wayland_ui_t *ui) {
@@ -739,29 +851,31 @@ bool wayland_ui_is_configured(const wayland_ui_t *ui) {
 
 bool wayland_ui_present(
     wayland_ui_t *ui,
-    const kitsu_sprites_t *sp,
+    const kitsu_assets_t *assets,
+    kitsu_mode_t mode,
     kitsu_state_t state,
-    int frame_idx,
+    int widget_frame_idx,
+    uint64_t anim_time_ms,
     bool bubble_visible,
     const char *bubble_text
 ) {
-    if (!ui || !ui->configured || ui->closed) return false;
+    if (!ui || !ui->configured || ui->closed || !ui->shm_cur.shm_data) return false;
 
-    int idx = ui->buffer_busy[0] ? (ui->buffer_busy[1] ? 0 : 1) : 0;
+    int idx = ui->shm_cur.buffer_busy[0] ? (ui->shm_cur.buffer_busy[1] ? 0 : 1) : 0;
     size_t one_pixels = (size_t)ui->width * (size_t)ui->height;
-    uint32_t *dst = (uint32_t *)ui->shm_data + (size_t)idx * one_pixels;
+    uint32_t *dst = (uint32_t *)ui->shm_cur.shm_data + (size_t)idx * one_pixels;
 
     kitsu_rect_t sprite_rect = {0};
     kitsu_rect_t bubble_rect = {0};
     render_compose_frame(
-        dst, ui->width, ui->height, sp, state, frame_idx,
+        dst, ui->width, ui->height, assets, mode, state, widget_frame_idx, anim_time_ms,
         bubble_visible, bubble_text, &sprite_rect, &bubble_rect
     );
 
     update_input_region(ui, sprite_rect, bubble_visible && bubble_rect.w > 0, bubble_rect);
 
-    ui->buffer_busy[idx] = true;
-    wl_surface_attach(ui->surface, ui->buffers[idx], 0, 0);
+    ui->shm_cur.buffer_busy[idx] = true;
+    wl_surface_attach(ui->surface, ui->shm_cur.buffers[idx], 0, 0);
     wl_surface_damage_buffer(ui->surface, 0, 0, ui->width, ui->height);
     wl_surface_commit(ui->surface);
     wl_display_flush(ui->display);
@@ -804,12 +918,8 @@ void wayland_ui_destroy(wayland_ui_t *ui) {
         free(n);
     }
 
-    for (int i = 0; i < 2; i++) {
-        if (ui->buffers[i]) wl_buffer_destroy(ui->buffers[i]);
-    }
-    if (ui->shm_pool) wl_shm_pool_destroy(ui->shm_pool);
-    if (ui->shm_data) munmap(ui->shm_data, ui->shm_size);
-    if (ui->shm_fd >= 0) close(ui->shm_fd);
+    destroy_shm_set(&ui->shm_cur);
+    destroy_shm_set(&ui->shm_old);
 
     if (ui->layer_surface) zwlr_layer_surface_v1_destroy(ui->layer_surface);
     if (ui->surface) wl_surface_destroy(ui->surface);

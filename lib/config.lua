@@ -59,6 +59,10 @@ config.AVATAR      = config.ASSETS_DIR .. "/avatar.jpg"
 config.custom_avatar = nil
 config.theme       = "navi_lain"
 config.theme_mode  = "dark"
+config.display_mode   = "widget" -- "widget" | "assistant"
+config.assistant_dir  = nil
+config.assistant_size = 76
+config.assistant_fps  = 24
 config.system_prompt = nil
 config.chat_header   = nil
 config.CONFIG_PATH = kitsu_conf_dir .. "/config.json"
@@ -132,10 +136,11 @@ config.LAUNCHER_LEAVE_MS = 450
 config.LAUNCHER_ANIM_MS  = 300
 
 ----------- Chat panel -----------------------------------------------
-config.CHAT_W      = 400
-config.CHAT_H      = 510
-config.CHAT_GAP    = 12
-config.CHAT_RADIUS = 16
+config.CHAT_W         = 400
+config.CHAT_H         = 510
+config.CHAT_GAP       = 12
+config.CHAT_RADIUS    = 16
+config.chat_centered  = true
 
 ----------- Data bubbles (burbujas de datos dinamicas) ---------------
 config.DBUBBLE_MAX_TEXT_W = 290
@@ -286,6 +291,10 @@ function config.save()
         custom_avatar      = config.custom_avatar,
         theme              = config.theme,
         theme_mode         = config.theme_mode,
+        display_mode       = config.display_mode,
+        assistant_dir      = config.assistant_dir,
+        assistant_size     = config.assistant_size,
+        assistant_fps      = config.assistant_fps,
         rounded_corners    = (config.rounded_corners == true),
         OPENCLAW_GATEWAY_URL = config.OPENCLAW_GATEWAY_URL,
         skills             = config.skills,
@@ -347,6 +356,22 @@ function config.load()
         end
         if d.theme_mode and type(d.theme_mode) == "string" and #d.theme_mode > 0 then
             config.theme_mode = d.theme_mode
+        end
+        if d.display_mode == "assistant" or d.display_mode == "widget" then
+            config.display_mode = d.display_mode
+        end
+        if d.assistant_dir and type(d.assistant_dir) == "string" and #d.assistant_dir > 0 then
+            config.assistant_dir = d.assistant_dir
+        else
+            config.assistant_dir = nil
+        end
+        if d.assistant_size then
+            local sz = math.floor(tonumber(d.assistant_size) or 76)
+            config.assistant_size = math.max(64, math.min(140, sz))
+        end
+        if d.assistant_fps then
+            local fps = math.floor(tonumber(d.assistant_fps) or 24)
+            config.assistant_fps = math.max(10, math.min(30, fps))
         end
         if d.rounded_corners ~= nil then
             config.rounded_corners = (d.rounded_corners == true)

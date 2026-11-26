@@ -14,12 +14,13 @@ local GLib   = lgi.GLib
 local Pango  = lgi.Pango
 local cairo  = lgi.cairo
 
-local config    = require("config")
-local utils     = require("utils")
-local ai_engine = require("ai_engine")
-local model_mgr = require("model_manager")
-local animator  = require("animator")
-local openclaw  = require("openclaw_agent")
+local config        = require("config")
+local utils         = require("utils")
+local ai_engine     = require("ai_engine")
+local model_mgr     = require("model_manager")
+local animator      = require("animator")
+local wayland_layer = require("wayland_layer")
+local openclaw      = require("openclaw_agent")
 local player    = require("player")
 local manager   = require("skills.manager")
 
@@ -712,6 +713,7 @@ local function on_send()
                     buf:insert(iter, token, -1)
                     scroll_to_bottom()
                     if chat.status_label then chat.status_label:set_text("STREAMING...") end
+                    if chat.on_state_change then pcall(chat.on_state_change, "chatting") end
                 end
                 return false
             end)
@@ -992,6 +994,122 @@ local function build_config_view()
     end
     row_avatar:pack_end(btn_change_avatar, false, false, 0)
     card_gen:pack_start(row_avatar, false, false, 2)
+
+    -- Modo de Visualizacion (Widget Compacto vs Asistente PNG Animado)
+    local row_dmode = Gtk.Box { orientation = Gtk.Orientation.HORIZONTAL, spacing = 4 }
+    local lbl_dmode = Gtk.Label { label = "Modo de Visualizacion:" }
+    lbl_dmode:get_style_context():add_class("config-label")
+    lbl_dmode:set_xalign(0)
+    row_dmode:pack_start(lbl_dmode, true, true, 0)
+
+    local dmode_btns = {}
+    local asize_btns = {}
+    local asize_opts = { 64, 76, 88, 104 }
+
+    function chat.update_mode_ui()
+        local cur_m = (config.display_mode == "assistant") and "assistant" or "widget"
+        for k, b in pairs(dmode_btns) do
+            b:get_style_context():remove_class("pill-choice")
+            b:get_style_context():remove_class("pill-choice-active")
+            b:get_style_context():add_class(k == cur_m and "pill-choice-active" or "pill-choice")
+        end
+        local cur_sz = tonumber(config.assistant_size) or 76
+        for _, sz in ipairs(asize_opts) do
+            local b = asize_btns[sz]
+            if b then
+                b:get_style_context():remove_class("pill-choice")
+                b:get_style_context():remove_class("pill-choice-active")
+                b:get_style_context():add_class(cur_sz == sz and "pill-choice-active" or "pill-choice")
+            end
+        end
+    end
+
+    for _, item in ipairs({ { id = "widget", label = "Widget Compacto" }, { id = "assistant", label = "Asistente PNG" } }) do
+        local b = Gtk.Button { label = item.label }
+        dmode_btns[item.id] = b
+        b.on_clicked = function()
+            local ok_w, widget = pcall(require, "widget")
+            if ok_w and widget and widget.set_mode then
+                widget.set_mode(item.id, true)
+            else
+                config.display_mode = item.id
+                config.save()
+            end
+            chat.update_mode_ui()
+        end
+        row_dmode:pack_start(b, false, false, 0)
+    end
+    card_gen:pack_start(row_dmode, false, false, 2)
+
+    -- Tamano y Pack PNG del Asistente
+    local row_asize = Gtk.Box { orientation = Gtk.Orientation.HORIZONTAL, spacing = 4 }
+    local lbl_asize = Gtk.Label { label = "Tamano Asistente PNG:" }
+    lbl_asize:get_style_context():add_class("config-label")
+    lbl_asize:set_xalign(0)
+    row_asize:pack_start(lbl_asize, true, true, 0)
+
+    for _, sz in ipairs(asize_opts) do
+        local b = Gtk.Button { label = tostring(sz) .. "px" }
+        asize_btns[sz] = b
+        b.on_clicked = function()
+            config.assistant_size = sz
+            config.save()
+            chat.update_mode_ui()
+            local ok_w, widget = pcall(require, "widget")
+            if ok_w and widget and widget.reload_assistant then
+                widget.reload_assistant()
+            end
+        end
+        row_asize:pack_start(b, false, false, 0)
+    end
+    chat.update_mode_ui()
+    card_gen:pack_start(row_asize, false, false, 2)
+
+    local row_adir = Gtk.Box { orientation = Gtk.Orientation.HORIZONTAL, spacing = 6 }
+    local lbl_adir = Gtk.Label { label = "Animaciones PNG (Asistente):" }
+    lbl_adir:get_style_context():add_class("config-label")
+    lbl_adir:set_xalign(0)
+    row_adir:pack_start(lbl_adir, true, true, 0)
+
+    local btn_reload_png = Gtk.Button { label = "Recargar PNGs" }
+    btn_reload_png:get_style_context():add_class("pill-choice")
+    btn_reload_png.on_clicked = function()
+        local ok_w, widget = pcall(require, "widget")
+        if ok_w and widget and widget.reload_assistant then
+            widget.reload_assistant()
+        end
+    end
+    row_adir:pack_end(btn_reload_png, false, false, 0)
+
+    local btn_pick_adir = Gtk.Button { label = "Carpeta PNGs..." }
+    btn_pick_adir:get_style_context():add_class("pill-choice")
+    btn_pick_adir.on_clicked = function()
+        local dlg = Gtk.FileChooserDialog {
+            title = "Seleccionar carpeta de animaciones PNG",
+            transient_for = chat.window,
+            action = Gtk.FileChooserAction.SELECT_FOLDER,
+        }
+        dlg:add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        dlg:add_button("Usar Carpeta", Gtk.ResponseType.OK)
+        if config.assistant_dir and #config.assistant_dir > 0 then
+            dlg:set_filename(config.assistant_dir)
+        end
+        local resp = dlg:run()
+        local folder = (resp == Gtk.ResponseType.OK) and dlg:get_filename() or nil
+        dlg:destroy()
+        if folder and #folder > 0 then
+            config.assistant_dir = folder
+            config.save()
+            local ok_w, widget = pcall(require, "widget")
+            if ok_w and widget and widget.set_mode then
+                widget.set_mode("assistant", true)
+            elseif ok_w and widget and widget.reload_assistant then
+                widget.reload_assistant()
+            end
+        end
+    end
+    row_adir:pack_end(btn_pick_adir, false, false, 0)
+    card_gen:pack_start(row_adir, false, false, 2)
 
     card_gen:pack_start(create_switch_row("Burbujas de Datos Dinamicas", "Tipo de cambio, criptomonedas, clima y telemetria", "data_bubbles"), false, false, 1)
     card_gen:pack_start(create_switch_row("Mini-Reproductor Multimedia", "Panel acoplado para YouTube Music y Spotify", "player"), false, false, 1)
@@ -1329,6 +1447,14 @@ function chat.build()
         default_height = config.CHAT_H or 510,
     }
     win:set_keep_above(true)
+    win:set_transient_for(nil)
+    wayland_layer.register(win, {
+        layer = "overlay",
+        keyboard = "on_demand",
+        namespace = "kitsu-chat",
+        w = config.CHAT_W or 400,
+        h = config.CHAT_H or 510,
+    })
     win:get_style_context():add_class("chat-window")
     if config.theme_mode == "light" then
         win:get_style_context():add_class("theme-light")
@@ -1631,6 +1757,13 @@ local last_toggle_time = 0
 local function calc_chat_pos(bx, by, bsize, edge)
     local cw = config.CHAT_W or 400
     local ch = config.CHAT_H or 510
+    local sw, sh = utils.screen_size()
+    -- Centrado predeterminado en pantalla para evitar solaparse con el widget o tapar la barra superior
+    if config.chat_position == "center" or config.chat_centered ~= false then
+        local cx = math.floor((sw - cw) / 2)
+        local cy = math.floor((sh - ch) / 2)
+        return utils.clamp_to_screen(cx, cy, cw, ch, 8)
+    end
     local gap = config.CHAT_GAP or 12
     local tx, ty = utils.compute_dock(bx, by, bsize, cw, ch, gap, edge or "auto", 8)
     return tx, ty
@@ -1651,7 +1784,7 @@ function chat.reposition(bx, by, bsize, edge)
     else
         cur_cx, cur_cy = tx, ty
     end
-    chat.window:move(math.floor(cur_cx), math.floor(cur_cy))
+    wayland_layer.move(chat.window, math.floor(cur_cx), math.floor(cur_cy))
 end
 
 function chat.set_tab(tab_name)
@@ -1700,16 +1833,16 @@ function chat.show(bx, by, bsize, edge)
     cur_cx, cur_cy = tx, ty
 
     update_header_badges()
-    chat.window:move(math.floor(tx), math.floor(ty))
     if not chat.window:get_visible() then
         chat.window:set_opacity(0)
-        chat.window:show_all()
     end
+    wayland_layer.show(chat.window, math.floor(tx), math.floor(ty), config.CHAT_W or 400, config.CHAT_H or 510)
 
     -- Fix: Re-enforce tab visibility because show_all() unhides all children including config_view
     chat.set_tab(chat.current_tab or "chat")
     if chat.update_theme_mode then chat.update_theme_mode() end
     if chat.update_corners then chat.update_corners() end
+    if chat.update_mode_ui then chat.update_mode_ui() end
 
     animator.fade(chat.window, "in", function()
         if chat.visible and chat.entry and (chat.current_tab or "chat") == "chat" then
@@ -1727,14 +1860,14 @@ function chat.hide(instant)
     if instant then
         animator.stop(chat.window)
         chat.window:set_opacity(0)
-        chat.window:hide()
+        wayland_layer.hide(chat.window)
         collectgarbage("step", 50)
         return
     end
 
     animator.fade(chat.window, "out", function()
         if not chat.visible and chat.window then
-            chat.window:hide()
+            wayland_layer.hide(chat.window)
             chat.window:set_opacity(0)
         end
         collectgarbage("step", 50)

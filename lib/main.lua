@@ -38,16 +38,59 @@ local ai_engine = require("ai_engine")
 local widget    = require("widget")
 local theme_mgr = require("theme_manager")
 
--- 1. Resolver el tema prioritario (CLI --theme > ENV KITSU_THEME > Config > "default")
+-- 1. Resolver tema, modo y carpeta PNG (CLI > ENV > Config > default)
 local cli_theme = nil
-if arg and type(arg) == "table" then
-    for i = 1, #arg do
-        if arg[i] == "--theme" and arg[i+1] then
-            cli_theme = arg[i+1]
-        elseif arg[i]:match("^%-%-theme=(.+)$") then
-            cli_theme = arg[i]:match("^%-%-theme=(.+)$")
-        end
+local cli_mode = nil
+local cli_assistant_dir = nil
+local function normalize_mode(val)
+    if not val then return nil end
+    local s = tostring(val):lower()
+    if s == "assistant" or s == "asistente" or s == "png" or s == "mascot" then
+        return "assistant"
+    elseif s == "widget" or s == "compact" then
+        return "widget"
     end
+    return nil
+end
+
+if arg and type(arg) == "table" then
+    local i = 1
+    while i <= #arg do
+        local a = arg[i]
+        if a == "--theme" and arg[i + 1] then
+            cli_theme = arg[i + 1]
+            i = i + 1
+        elseif a:match("^%-%-theme=(.+)$") then
+            cli_theme = a:match("^%-%-theme=(.+)$")
+        elseif (a == "--mode" or a == "-m") and arg[i + 1] then
+            cli_mode = normalize_mode(arg[i + 1])
+            i = i + 1
+        elseif a:match("^%-%-mode=(.+)$") then
+            cli_mode = normalize_mode(a:match("^%-%-mode=(.+)$"))
+        elseif a == "--assistant-dir" and arg[i + 1] then
+            cli_assistant_dir = arg[i + 1]
+            i = i + 1
+        elseif a:match("^%-%-assistant%-dir=(.+)$") then
+            cli_assistant_dir = a:match("^%-%-assistant%-dir=(.+)$")
+        end
+        i = i + 1
+    end
+end
+
+local env_mode = normalize_mode(os.getenv("KITSU_MODE"))
+if cli_mode then
+    config.display_mode = cli_mode
+elseif env_mode then
+    config.display_mode = env_mode
+elseif config.display_mode ~= "assistant" then
+    config.display_mode = "widget"
+end
+
+local env_adir = os.getenv("KITSU_ASSISTANT_DIR")
+if cli_assistant_dir and #cli_assistant_dir > 0 then
+    config.assistant_dir = cli_assistant_dir
+elseif env_adir and #env_adir > 0 then
+    config.assistant_dir = env_adir
 end
 
 Gtk.init()
@@ -66,8 +109,9 @@ if not ok_th then
 end
 
 io.stderr:write(string.format(
-    "[kitsu] Starting Kitsu Hybrid Engine (%s) | Theme=%s | Chat=%s | Grammar=%s\n",
+    "[kitsu] Starting Kitsu Hybrid Engine (%s) | Mode=%s | Theme=%s | Chat=%s | Grammar=%s\n",
     native_ver,
+    config.display_mode or "widget",
     theme_mgr.active_theme_id or "default",
     config.chat_model or "qwen3.0-0.8b.gguf",
     config.grammar_model or "es-grammar.gguf"

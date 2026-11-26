@@ -11,8 +11,9 @@ local cairo      = lgi.cairo
 local Pango      = lgi.Pango
 local PangoCairo = lgi.PangoCairo
 
-local config = require("config")
-local utils  = require("utils")
+local config        = require("config")
+local utils         = require("utils")
+local wayland_layer = require("wayland_layer")
 
 local bubbles = {}
 bubbles.on_next = nil
@@ -67,7 +68,7 @@ local function ensure_window()
     if bubble_win then return end
 
     bubble_win = Gtk.Window {
-        type = Gtk.WindowType.POPUP,
+        type = wayland_layer.window_type(),
         decorated = false,
         skip_taskbar_hint = true,
         skip_pager_hint = true,
@@ -76,7 +77,16 @@ local function ensure_window()
         type_hint = Gdk.WindowTypeHint.TOOLTIP,
     }
     bubble_win:set_keep_above(true)
+    bubble_win:set_accept_focus(false)
+    pcall(function() bubble_win:set_focus_on_map(false) end)
     bubble_win:set_app_paintable(true)
+    wayland_layer.register(bubble_win, {
+        layer = "overlay",
+        keyboard = "none",
+        namespace = "kitsu-bubble",
+        w = 180,
+        h = 56,
+    })
     bubble_win:set_tooltip_text("Clic izquierdo: Siguiente dato | Clic derecho: Ocultar")
 
     local screen = bubble_win:get_screen()
@@ -277,7 +287,7 @@ local function animate_fade(direction, callback)
                 fade_timer = nil
                 if bubble_win then
                     bubble_win:queue_draw()
-                    bubble_win:hide()
+                    wayland_layer.hide(bubble_win)
                 end
                 if callback then callback() end
                 return false
@@ -327,9 +337,9 @@ local function compute_and_move(bx, by, bsize)
     local target_y = by + math.floor(bsize / 2)
     current_ty = math.max(14, math.min(target_y - y, bh - 14))
 
-    bubble_win:set_size_request(win_w, win_h)
-    bubble_win:resize(win_w, win_h)
-    bubble_win:move(x, y)
+    wayland_layer.resize(bubble_win, win_w, win_h)
+    wayland_layer.move(bubble_win, x, y)
+    return x, y, win_w, win_h
 end
 
 function bubbles.reposition(bx, by, bsize)
@@ -352,9 +362,9 @@ function bubbles.show(text, bx, by, bsize, edge, duration_ms)
     current_text    = text or ""
     current_opacity = 0
 
-    compute_and_move(last_bx, last_by, last_bsize)
+    local x, y, win_w, win_h = compute_and_move(last_bx, last_by, last_bsize)
     bubble_win.on_draw = draw_bubble
-    bubble_win:show_all()
+    wayland_layer.show(bubble_win, x, y, win_w, win_h)
     bubble_win:queue_draw()
 
     local show_duration = duration_ms or config.DBUBBLE_SHOW_MS or 12000
@@ -371,7 +381,7 @@ function bubbles.hide()
     cancel_timers()
     current_opacity = 0
     if bubble_win then
-        bubble_win:hide()
+        wayland_layer.hide(bubble_win)
     end
 end
 

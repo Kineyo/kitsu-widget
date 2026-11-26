@@ -14,14 +14,79 @@
 #include <unistd.h>
 
 typedef struct {
+    kitsu_mode_t mode;
     kitsu_state_t state;
     int frame_idx;
+    uint64_t anim_start_ms;
     bool bubble_visible;
     char bubble_text[512];
     uint64_t bubble_expire_ms;
     bool dirty;
+    char base_dir[PATH_MAX];
+    kitsu_config_t cfg;
+    kitsu_assets_t *assets;
+    wayland_ui_t *ui;
+    lua_bridge_t *lua;
     rag_llm_t *rag_llm;
+    int tfd;
 } app_ctx_t;
+
+static void mode_metrics(const app_ctx_t *app, kitsu_mode_t mode, int *out_w, int *out_h, int *out_ms) {
+    if (mode == MODE_ASSISTANT) {
+        int fps = (app && app->cfg.assistant_fps >= 5 && app->cfg.assistant_fps <= 60)
+                  ? app->cfg.assistant_fps
+                  : KITSU_ASSISTANT_DEFAULT_FPS;
+        *out_w = KITSU_ASSISTANT_SURFACE_W;
+        *out_h = KITSU_ASSISTANT_SURFACE_H;
+        *out_ms = 1000 / fps;
+    } else {
+        *out_w = KITSU_WIDGET_SURFACE_W;
+        *out_h = KITSU_WIDGET_SURFACE_H;
+        *out_ms = KITSU_WIDGET_FRAME_MS;
+    }
+}
+
+static void configure_timer(int tfd, int interval_ms) {
+    if (tfd < 0) return;
+    if (interval_ms < 16) interval_ms = 16;
+    long sec = interval_ms / 1000;
+    long nsec = (long)(interval_ms % 1000) * 1000000L;
+    struct itimerspec its = {
+        .it_interval = { .tv_sec = sec, .tv_nsec = nsec },
+        .it_value    = { .tv_sec = sec, .tv_nsec = nsec },
+    };
+    timerfd_settime(tfd, 0, &its, NULL);
+}
+
+static kitsu_mode_t apply_mode(app_ctx_t *app, kitsu_mode_t new_mode, bool persist, bool notify_lua) {
+    bool changed = (app->mode != new_mode);
+    app->mode = new_mode;
+    app->anim_start_ms = kitsu_now_ms();
+    app->dirty = true;
+
+    if (persist) {
+        app->cfg.mode = new_mode;
+        kitsu_config_save(&app->cfg);
+    }
+
+    int w = 0, h = 0, ms = 0;
+    mode_metrics(app, new_mode, &w, &h, &ms);
+    if (app->ui) {
+        wayland_ui_resize(app->ui, w, h);
+    }
+    if (app->tfd >= 0) {
+        configure_timer(app->tfd, ms);
+    }
+
+    if (changed) {
+        fprintf(stderr, "[kitsu] Modo activo: %s (%dx%d @ %dms)\n",
+                kitsu_mode_name(new_mode), w, h, ms);
+        if (notify_lua && app->lua) {
+            lua_bridge_on_mode_change(app->lua, new_mode);
+        }
+    }
+    return app->mode;
+}
 
 static void host_set_state(void *ctx, kitsu_state_t st) {
     app_ctx_t *app = ctx;
@@ -62,6 +127,24 @@ static void host_request_ai(void *ctx, const kitsu_ai_job_t *job) {
     rag_llm_submit(app->rag_llm, job);
 }
 
+static kitsu_mode_t host_get_mode(void *ctx) {
+    app_ctx_t *app = ctx;
+    return app->mode;
+}
+
+static kitsu_mode_t host_set_mode(void *ctx, kitsu_mode_t mode, bool persist) {
+    app_ctx_t *app = ctx;
+    return apply_mode(app, mode, persist, true);
+}
+
+static void host_reload_assets(void *ctx) {
+    app_ctx_t *app = ctx;
+    if (!app->assets) return;
+    assets_destroy(app->assets);
+    assets_load_all(app->assets, app->base_dir, &app->cfg);
+    app->dirty = true;
+}
+
 static void resolve_base_dir(char *out, size_t cap) {
     const char *env = getenv("KITSU_DIR");
     if (env && env[0]) {
@@ -80,16 +163,77 @@ static void resolve_base_dir(char *out, size_t cap) {
     snprintf(out, cap, ".");
 }
 
-int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+static void print_usage(const char *prog) {
+    printf(
+        "Uso: %s [opciones]\n"
+        "\n"
+        "Opciones:\n"
+        "  -m, --mode <widget|assistant>   Selecciona modo compacto (widget) o personaje PNG animado (assistant)\n"
+        "      --assistant-dir <ruta>      Directorio con secuencias PNG / spritesheets del asistente\n"
+        "      --fps <5..60>               FPS de animacion en modo assistant (por defecto 20)\n"
+        "  -h, --help                      Muestra esta ayuda\n"
+        "\n"
+        "Variables de entorno:\n"
+        "  KITSU_MODE=widget|assistant     Modo inicial (si no se pasa --mode)\n"
+        "  KITSU_ASSISTANT_DIR=<ruta>      Ruta prioritaria de assets PNG del asistente\n"
+        "\n"
+        "Control en ejecucion:\n"
+        "  Clic central en el personaje    Alterna entre modo widget y modo assistant (persiste en config.json)\n"
+        "  kill -USR1 <pid>                Alterna entre modo widget y modo assistant en caliente\n"
+        "  kill -HUP <pid>                 Recarga assets PNG y lua/brain.lua en caliente\n",
+        prog ? prog : "kitsu-widget"
+    );
+}
 
-    /* Block SIGINT/SIGTERM/SIGHUP before spawning worker threads so signalfd owns them */
+int main(int argc, char **argv) {
+    bool has_cli_mode = false;
+    kitsu_mode_t cli_mode = MODE_WIDGET;
+    const char *cli_dir = NULL;
+    int cli_fps = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (strcmp(arg, "--mode") == 0 || strcmp(arg, "-m") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[kitsu] ERROR: %s requiere un valor (widget|assistant)\n", arg);
+                return 2;
+            }
+            cli_mode = kitsu_mode_from_name(argv[++i]);
+            has_cli_mode = true;
+        } else if (strncmp(arg, "--mode=", 7) == 0) {
+            cli_mode = kitsu_mode_from_name(arg + 7);
+            has_cli_mode = true;
+        } else if (strcmp(arg, "--assistant-dir") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[kitsu] ERROR: --assistant-dir requiere una ruta\n");
+                return 2;
+            }
+            cli_dir = argv[++i];
+        } else if (strncmp(arg, "--assistant-dir=", 16) == 0) {
+            cli_dir = arg + 16;
+        } else if (strcmp(arg, "--fps") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[kitsu] ERROR: --fps requiere un entero\n");
+                return 2;
+            }
+            cli_fps = atoi(argv[++i]);
+        } else if (strncmp(arg, "--fps=", 6) == 0) {
+            cli_fps = atoi(arg + 6);
+        } else {
+            fprintf(stderr, "[kitsu] WARN: Opcion desconocida '%s' (usa --help)\n", arg);
+        }
+    }
+
+    /* Block SIGINT/SIGTERM/SIGHUP/SIGUSR1 before spawning worker threads so signalfd owns them */
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGINT);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGHUP);
+    sigaddset(&mask, SIGUSR1);
     sigprocmask(SIG_BLOCK, &mask, NULL);
 
     int sig_fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
@@ -100,8 +244,31 @@ int main(int argc, char **argv) {
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
-    char base_dir[PATH_MAX];
-    resolve_base_dir(base_dir, sizeof(base_dir));
+    app_ctx_t app;
+    memset(&app, 0, sizeof(app));
+    app.tfd = -1;
+    app.state = STATE_IDLE;
+    app.dirty = true;
+    resolve_base_dir(app.base_dir, sizeof(app.base_dir));
+
+    kitsu_config_load(&app.cfg);
+    const char *env_mode = getenv("KITSU_MODE");
+    if (env_mode && env_mode[0]) {
+        app.cfg.mode = kitsu_mode_from_name(env_mode);
+    }
+    const char *env_adir = getenv("KITSU_ASSISTANT_DIR");
+    if (env_adir && env_adir[0]) {
+        snprintf(app.cfg.assistant_dir, sizeof(app.cfg.assistant_dir), "%s", env_adir);
+    }
+    if (cli_dir && cli_dir[0]) {
+        snprintf(app.cfg.assistant_dir, sizeof(app.cfg.assistant_dir), "%s", cli_dir);
+    }
+    if (cli_fps > 0) {
+        if (cli_fps < 5) cli_fps = 5;
+        if (cli_fps > 60) cli_fps = 60;
+        app.cfg.assistant_fps = cli_fps;
+    }
+    app.mode = has_cli_mode ? cli_mode : app.cfg.mode;
 
     kitsu_queue_t queue;
     if (kitsu_queue_init(&queue) != 0) {
@@ -110,39 +277,42 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    kitsu_sprites_t *sprites = calloc(1, sizeof(*sprites));
-    if (!sprites) {
+    kitsu_assets_t *assets = calloc(1, sizeof(*assets));
+    if (!assets) {
         kitsu_queue_destroy(&queue);
         close(sig_fd);
         return 1;
     }
-    sprites_load_all(sprites, base_dir);
-    fprintf(stderr, "[kitsu] 8 frames RGBA32 (4 estados x 2 FPS) precargados en RAM (%zu KB)\n",
-            sizeof(*sprites) / 1024);
+    assets_load_all(assets, app.base_dir, &app.cfg);
+    app.assets = assets;
+    fprintf(stderr, "[kitsu] Widget frames precargados en RAM (%zu KB)\n",
+            sizeof(assets->widget) / 1024);
 
-    wayland_ui_t *ui = wayland_ui_init(&queue);
+    int init_w = 0, init_h = 0, init_ms = 0;
+    mode_metrics(&app, app.mode, &init_w, &init_h, &init_ms);
+
+    wayland_ui_t *ui = wayland_ui_init(&queue, init_w, init_h);
     if (!ui) {
-        free(sprites);
+        assets_destroy(assets);
+        free(assets);
         kitsu_queue_destroy(&queue);
         close(sig_fd);
         return 1;
     }
+    app.ui = ui;
 
     int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (tfd < 0) {
         perror("timerfd_create");
         wayland_ui_destroy(ui);
-        free(sprites);
+        assets_destroy(assets);
+        free(assets);
         kitsu_queue_destroy(&queue);
         close(sig_fd);
         return 1;
     }
-
-    struct itimerspec its = {
-        .it_interval = { .tv_sec = 0, .tv_nsec = KITSU_FRAME_MS * 1000000L },
-        .it_value    = { .tv_sec = 0, .tv_nsec = KITSU_FRAME_MS * 1000000L },
-    };
-    timerfd_settime(tfd, 0, &its, NULL);
+    app.tfd = tfd;
+    configure_timer(tfd, init_ms);
 
     int premid_port = KITSU_PREMID_DEFAULT_PORT;
     const char *env_port = getenv("KITSU_PREMID_PORT");
@@ -154,18 +324,17 @@ int main(int argc, char **argv) {
     sensor_mpris_t *mpris = sensor_mpris_start(&queue);
     sensor_premid_t *premid = sensor_premid_start(&queue, premid_port);
     rag_llm_t *rag_llm = rag_llm_start(&queue);
-
-    app_ctx_t app;
-    memset(&app, 0, sizeof(app));
-    app.state = STATE_IDLE;
-    app.dirty = true;
     app.rag_llm = rag_llm;
+    app.anim_start_ms = kitsu_now_ms();
 
     lua_host_api_t host_api = {
         .set_state = host_set_state,
         .say = host_say,
         .hide_bubble = host_hide_bubble,
         .request_ai = host_request_ai,
+        .get_mode = host_get_mode,
+        .set_mode = host_set_mode,
+        .reload_assets = host_reload_assets,
     };
 
     char brain_path[PATH_MAX + 32];
@@ -173,20 +342,25 @@ int main(int argc, char **argv) {
     if (env_brain && env_brain[0]) {
         snprintf(brain_path, sizeof(brain_path), "%s", env_brain);
     } else {
-        snprintf(brain_path, sizeof(brain_path), "%s/lua/brain.lua", base_dir);
+        snprintf(brain_path, sizeof(brain_path), "%s/lua/brain.lua", app.base_dir);
     }
 
     lua_bridge_t *lua = lua_bridge_init(brain_path, &host_api, &app);
+    app.lua = lua;
     lua_bridge_on_init(lua);
+
+    fprintf(stderr, "[kitsu] Modo inicial: %s (%dx%d @ %dms)\n",
+            kitsu_mode_name(app.mode), init_w, init_h, init_ms);
 
     /* Initial frame draw */
     if (wayland_ui_is_configured(ui)) {
-        wayland_ui_present(ui, sprites, app.state, app.frame_idx, app.bubble_visible, app.bubble_text);
+        wayland_ui_present(ui, app.assets, app.mode, app.state, app.frame_idx, 0, app.bubble_visible, app.bubble_text);
         app.dirty = false;
     }
 
     int wl_fd = wayland_ui_fd(ui);
     bool running = true;
+    uint64_t last_lua_tick_ms = 0;
 
     while (running) {
         while (wayland_ui_prepare_read(ui) != 0) {
@@ -223,7 +397,11 @@ int main(int argc, char **argv) {
             struct signalfd_siginfo si;
             while (read(sig_fd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
                 if (si.ssi_signo == SIGHUP) {
+                    host_reload_assets(&app);
                     lua_bridge_reload(lua);
+                } else if (si.ssi_signo == SIGUSR1) {
+                    kitsu_mode_t toggled = (app.mode == MODE_ASSISTANT) ? MODE_WIDGET : MODE_ASSISTANT;
+                    apply_mode(&app, toggled, true, true);
                 } else {
                     running = false;
                 }
@@ -243,20 +421,30 @@ int main(int argc, char **argv) {
             ssize_t r = read(tfd, &exp, sizeof(exp));
             (void)r;
 
-            app.frame_idx ^= 1;
+            uint64_t now = kitsu_now_ms();
+            if (app.mode == MODE_WIDGET) {
+                app.frame_idx ^= 1;
+            }
             app.dirty = true;
 
-            uint64_t now = kitsu_now_ms();
             if (app.bubble_visible && app.bubble_expire_ms > 0 && now >= app.bubble_expire_ms) {
                 app.bubble_visible = false;
                 app.bubble_text[0] = '\0';
                 app.bubble_expire_ms = 0;
             }
-            lua_bridge_on_tick(lua, now);
+
+            if (app.mode == MODE_WIDGET || last_lua_tick_ms == 0 || (now - last_lua_tick_ms) >= 250ULL) {
+                last_lua_tick_ms = now;
+                lua_bridge_on_tick(lua, now);
+            }
         }
 
         if (app.dirty && wayland_ui_is_configured(ui)) {
-            wayland_ui_present(ui, sprites, app.state, app.frame_idx, app.bubble_visible, app.bubble_text);
+            uint64_t anim_time_ms = kitsu_now_ms() - app.anim_start_ms;
+            wayland_ui_present(
+                ui, app.assets, app.mode, app.state, app.frame_idx,
+                anim_time_ms, app.bubble_visible, app.bubble_text
+            );
             app.dirty = false;
         }
     }
@@ -268,7 +456,8 @@ int main(int argc, char **argv) {
     close(tfd);
     close(sig_fd);
     wayland_ui_destroy(ui);
-    free(sprites);
+    assets_destroy(assets);
+    free(assets);
     kitsu_queue_destroy(&queue);
     curl_global_cleanup();
 

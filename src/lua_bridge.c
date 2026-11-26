@@ -58,6 +58,53 @@ static int l_widget_now_ms(lua_State *L) {
     return 1;
 }
 
+static int l_widget_get_mode(lua_State *L) {
+    lua_bridge_t *lb = get_bridge(L);
+    kitsu_mode_t m = MODE_WIDGET;
+    if (lb && lb->api.get_mode) {
+        m = lb->api.get_mode(lb->api_ctx);
+    }
+    lua_pushstring(L, kitsu_mode_name(m));
+    return 1;
+}
+
+static int l_widget_set_mode(lua_State *L) {
+    lua_bridge_t *lb = get_bridge(L);
+    const char *mode_str = luaL_checkstring(L, 1);
+    bool persist = lua_isnoneornil(L, 2) ? true : (lua_toboolean(L, 2) != 0);
+    kitsu_mode_t target = kitsu_mode_from_name(mode_str);
+    kitsu_mode_t res = target;
+    if (lb && lb->api.set_mode) {
+        res = lb->api.set_mode(lb->api_ctx, target, persist);
+    }
+    lua_pushstring(L, kitsu_mode_name(res));
+    return 1;
+}
+
+static int l_widget_toggle_mode(lua_State *L) {
+    lua_bridge_t *lb = get_bridge(L);
+    bool persist = lua_isnoneornil(L, 1) ? true : (lua_toboolean(L, 1) != 0);
+    kitsu_mode_t cur = MODE_WIDGET;
+    if (lb && lb->api.get_mode) {
+        cur = lb->api.get_mode(lb->api_ctx);
+    }
+    kitsu_mode_t next = (cur == MODE_ASSISTANT) ? MODE_WIDGET : MODE_ASSISTANT;
+    kitsu_mode_t res = next;
+    if (lb && lb->api.set_mode) {
+        res = lb->api.set_mode(lb->api_ctx, next, persist);
+    }
+    lua_pushstring(L, kitsu_mode_name(res));
+    return 1;
+}
+
+static int l_widget_reload_assets(lua_State *L) {
+    lua_bridge_t *lb = get_bridge(L);
+    if (lb && lb->api.reload_assets) {
+        lb->api.reload_assets(lb->api_ctx);
+    }
+    return 0;
+}
+
 static void read_tbl_str(lua_State *L, int idx, const char *key, char *dst, size_t cap) {
     dst[0] = '\0';
     lua_getfield(L, idx, key);
@@ -91,12 +138,16 @@ static int l_widget_request_ai(lua_State *L) {
 
 static void register_widget_api(lua_bridge_t *lb) {
     static const luaL_Reg funcs[] = {
-        {"set_state",   l_widget_set_state},
-        {"say",         l_widget_say},
-        {"hide_bubble", l_widget_hide_bubble},
-        {"log",         l_widget_log},
-        {"now_ms",      l_widget_now_ms},
-        {"request_ai",  l_widget_request_ai},
+        {"set_state",     l_widget_set_state},
+        {"say",           l_widget_say},
+        {"hide_bubble",   l_widget_hide_bubble},
+        {"log",           l_widget_log},
+        {"now_ms",        l_widget_now_ms},
+        {"request_ai",    l_widget_request_ai},
+        {"get_mode",      l_widget_get_mode},
+        {"set_mode",      l_widget_set_mode},
+        {"toggle_mode",   l_widget_toggle_mode},
+        {"reload_assets", l_widget_reload_assets},
         {NULL, NULL}
     };
 
@@ -178,6 +229,17 @@ void lua_bridge_on_tick(lua_bridge_t *lb, uint64_t now_ms) {
     if (lua_isfunction(lb->L, -1)) {
         lua_pushinteger(lb->L, (lua_Integer)now_ms);
         call_hook(lb, "on_tick", 1);
+    } else {
+        lua_pop(lb->L, 1);
+    }
+}
+
+void lua_bridge_on_mode_change(lua_bridge_t *lb, kitsu_mode_t mode) {
+    if (!lb || !lb->L) return;
+    lua_getglobal(lb->L, "on_mode_change");
+    if (lua_isfunction(lb->L, -1)) {
+        lua_pushstring(lb->L, kitsu_mode_name(mode));
+        call_hook(lb, "on_mode_change", 1);
     } else {
         lua_pop(lb->L, 1);
     }

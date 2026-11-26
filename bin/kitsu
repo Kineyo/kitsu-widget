@@ -17,7 +17,7 @@ fi
 
 # Rutas de Lua 5.3 para LGI y módulos nativos C++
 export LUA_PATH="/usr/share/lua/5.3/?.lua;/usr/share/lua/5.3/?/init.lua;${KITSU_DIR}/lib/?.lua;${KITSU_DIR}/?.lua;;"
-export LUA_CPATH="${KITSU_DIR}/lib/?.so;/usr/lib/x86_64-linux-gnu/lua/5.3/?.so;/usr/lib/x86_64-linux-gnu/lua/5.3/?/corelgilua51.so;/usr/lib/lua/5.3/?.so;;"
+export LUA_CPATH="${KITSU_DIR}/lib/?.so;/opt/kitsu/lib/?.so;/usr/lib/x86_64-linux-gnu/lua/5.3/?.so;/usr/lib/x86_64-linux-gnu/lua/5.3/?/corelgilua51.so;/usr/lib/lua/5.3/?.so;;"
 
 # Localizar binario de lua5.3
 LUA_BIN=""
@@ -33,16 +33,27 @@ if [ -z "$LUA_BIN" ]; then
     exit 1
 fi
 
-# Detener instancias previas si se está reiniciando
+# Detener instancias previas (tanto GTK/Lua como prototipo C11 kitsu-widget)
+pkill -CONT -x kitsu-widget 2>/dev/null || true
+pkill -TERM -x kitsu-widget 2>/dev/null || true
 pkill -f "lua.*main.lua" 2>/dev/null || true
 sleep 0.25
+
+# Compilar kitsu_layer_shell.so si falta y hay Makefile
+if [ ! -f "${KITSU_DIR}/lib/kitsu_layer_shell.so" ] && [ -f "${KITSU_DIR}/Makefile" ]; then
+    make -C "${KITSU_DIR}" lib/kitsu_layer_shell.so >/dev/null 2>&1 || true
+fi
 
 export KITSU_DIR="$KITSU_DIR"
 export KITSU_ROOT="$KITSU_DIR"
 export QWEN_WIDGET_DIR="$KITSU_DIR"
 export QWEN_WIDGET_ROOT="$KITSU_DIR"
-export GDK_BACKEND=x11
-export LD_LIBRARY_PATH="${KITSU_DIR}/lib/native:${KITSU_DIR}/lib:$HOME/.local/lib:${LD_LIBRARY_PATH:-}"
+if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -f "${KITSU_DIR}/lib/kitsu_layer_shell.so" ]; then
+    export GDK_BACKEND=wayland
+else
+    export GDK_BACKEND=x11
+fi
+export LD_LIBRARY_PATH="${KITSU_DIR}/lib/native:${KITSU_DIR}/lib:/opt/kitsu/lib/native:/opt/kitsu/lib:$HOME/.local/lib:${LD_LIBRARY_PATH:-}"
 
 # Ejecutar mediante el lanzador nativo C++ si está compilado, o directamente lua5.3
 if [ -x "${KITSU_DIR}/bin/kitsu-bin" ]; then
