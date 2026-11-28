@@ -324,10 +324,6 @@ static int l_stop_selection_hook(lua_State *L) {
     return 1;
 }
 
-#if defined(__linux__) || defined(__APPLE__)
-extern char **environ;
-#endif
-
 static int l_poll_selection(lua_State *L) {
     std::lock_guard<std::mutex> lk(g_sel_mutex);
     if (!g_sel_event.pending) {
@@ -1069,7 +1065,7 @@ static int l_llama_ensure(lua_State *L) {
 #if defined(__APPLE__)
     char **env_ptr = *_NSGetEnviron();
 #else
-    char **env_ptr = environ;
+    char **env_ptr = ::environ;
 #endif
     if (env_ptr) {
         for (char **e = env_ptr; *e != nullptr; ++e) {
