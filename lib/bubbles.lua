@@ -177,7 +177,7 @@ local function draw_bubble(self, cr)
 
     local bg = config.BG_DBUBBLE or { 0.075, 0.082, 0.133, 0.96 }
     local t = math.max(0, math.min(1, current_opacity))
-    local ease_scale = math.max(0.01, 1 - math.pow(1 - t, 3))
+    local ease_scale = math.max(0.01, 1 - (1 - t) ^ 3)
 
     cr:save()
     for k = 3, 1, -1 do

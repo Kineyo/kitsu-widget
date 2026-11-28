@@ -1,6 +1,6 @@
 -- ============================================================================
 -- lib/ai_engine.lua - Unified AI Inference Engine (llama.cpp + Cloud APIs)
--- Replaces Ollama with embedded llama.cpp (< 500 MB RAM budget) and native
+-- Replaces Ollama with embedded llama.cpp (LFM3-1.7B, bounded RAM) and native
 -- Cloud API providers (OpenAI, Gemini, Anthropic, OpenRouter, Custom).
 -- ============================================================================
 
@@ -24,7 +24,7 @@ local function get_secrets_paths()
     return primary, legacy, dir
 end
 
-local LLAMA_PORT   = 18089
+local LLAMA_PORT   = 9931
 local LLAMA_URL    = "http://127.0.0.1:" .. tostring(LLAMA_PORT)
 
 M.CLOUD_PROVIDERS = {
@@ -56,7 +56,8 @@ M.CLOUD_PROVIDERS = {
 }
 
 local secrets_cache = nil
-local active_proc   = nil
+local active_procs  = {}
+local local_llama_proc = nil
 local chat_history  = {}
 local MAX_HISTORY   = 8
 
@@ -88,14 +89,27 @@ function M.set_cloud_token(provider, token_val)
     s[p] = tostring(token_val or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local primary, _, dir = get_secrets_paths()
     GLib.mkdir_with_parents(dir, 448) -- 0700
-    local f = io.open(primary, "w")
-    if f then
-        f:write(json.encode(s))
-        f:close()
+    local encoded = json.encode(s)
+    local ok_gio = pcall(function()
+        local gf = Gio.File.new_for_path(primary)
+        local flags = Gio.FileCreateFlags.PRIVATE + Gio.FileCreateFlags.REPLACE_DESTINATION
+        local stream = gf:replace(nil, false, flags, nil)
+        stream:write_all(encoded, nil)
+        stream:close(nil)
+        gf:set_attribute_uint32("unix::mode", 384, Gio.FileQueryInfoFlags.NONE) -- 0600
+    end)
+    if not ok_gio then
+        local f_empty = io.open(primary, "w")
+        if f_empty then f_empty:close() end
         pcall(function()
             local gf = Gio.File.new_for_path(primary)
             gf:set_attribute_uint32("unix::mode", 384, Gio.FileQueryInfoFlags.NONE) -- 0600
         end)
+        local f = io.open(primary, "w")
+        if f then
+            f:write(encoded)
+            f:close()
+        end
     end
 end
 
@@ -107,81 +121,157 @@ local function clean_output(text)
     return cleaned:gsub("^%s+", ""):gsub("%s+$", "")
 end
 
+local function resolve_llama_paths()
+    local base = config.BASE_DIR or "."
+    local bins = {
+        os.getenv("KITSU_LLAMA_BIN"),
+        base .. "/bin/llama-server",
+        "/opt/kitsu/bin/llama-server",
+        "/usr/local/bin/llama-server",
+    }
+    local server_bin = nil
+    for _, b in ipairs(bins) do
+        if b and #b > 0 and GLib.file_test(b, GLib.FileTest.IS_EXECUTABLE) then
+            server_bin = b
+            break
+        end
+    end
+    local native_lib = base .. "/lib/native"
+    local guard_so = ""
+    if os.getenv("KITSU_ENABLE_MMAP_GUARD") == "1" then
+        local cand_guard = base .. "/lib/libqwen_mmap_guard.so"
+        if GLib.file_test(cand_guard, GLib.FileTest.IS_REGULAR) then
+            guard_so = cand_guard
+        end
+    end
+    return server_bin, native_lib, guard_so
+end
+
 -- Ensure local llama.cpp server is running with the requested GGUF model
-function M.ensure_local_model(role, callback)
+function M.ensure_local_model(role, callback, _retried)
     local target_role = (role == "grammar") and "grammar" or "chat"
     local filename
     if target_role == "grammar" then
-        filename = config.grammar_model or "es-grammar.gguf"
+        filename = config.grammar_model or "LFM3-1.7B-Q4_K_M.gguf"
     else
-        filename = config.chat_model or "qwen3.0-0.8b.gguf"
+        filename = config.chat_model or "LFM3-1.7B-Q4_K_M.gguf"
     end
 
     local model_path = model_mgr.get_model_path(filename)
     local valid = model_mgr.verify_model(model_path)
     if not valid then
-        local alt_path = model_mgr.get_model_path(
-            (target_role == "grammar") and "qwen3.0-0.8b.gguf" or "es-grammar.gguf"
-        )
+        local alt_path = model_mgr.get_model_path("LFM3-1.7B-Q4_K_M.gguf")
         if model_mgr.verify_model(alt_path) then
             model_path = alt_path
-        else
+        elseif not _retried then
             model_mgr.download_model(target_role, nil, function(ok_dl, path_or_err)
                 if ok_dl then
-                    M.ensure_local_model(role, callback)
+                    M.ensure_local_model(role, callback, true)
                 elseif callback then
                     callback(false, "Descargando modelo GGUF: " .. tostring(path_or_err))
                 end
             end)
             return
-        end
-    end
-
-    local ctx_size = tonumber(config.ctx_size) or 512
-    local threads  = tonumber(config.threads) or 4
-
-    if qwen_native and qwen_native.llama_ensure then
-        local ok_start = qwen_native.llama_ensure(model_path, ctx_size, threads)
-        if not ok_start then
-            if callback then callback(false, "No se pudo iniciar llama.cpp embebido") end
+        else
+            if callback then callback(false, "Modelo GGUF invalido tras descarga") end
             return
         end
     end
 
-    local attempts = 0
-    local function check_ready()
-        attempts = attempts + 1
-        local st = qwen_native and qwen_native.llama_status and qwen_native.llama_status() or nil
-        if st and st.ready then
-            if callback then callback(true, LLAMA_URL) end
-            return false
-        end
+    local ctx_size = tonumber(config.ctx_size) or 2048
+    local threads  = math.max(1, math.min(3, tonumber(config.threads) or 3))
 
-        local ok_sub, proc = pcall(function()
-            return Gio.Subprocess.new(
-                { "curl", "-s", "-m", "1", LLAMA_URL .. "/health" },
-                Gio.SubprocessFlags.STDOUT_PIPE + Gio.SubprocessFlags.STDERR_SILENCE
-            )
-        end)
-        if not ok_sub or not proc then
-            if callback then callback(false, "Error verificando llama.cpp") end
-            return false
-        end
+    local function spawn_or_check()
+        local attempts = 0
+        local started = false
 
-        proc:communicate_utf8_async(nil, nil, function(p, res)
-            local ok_c, out = pcall(function() return p:communicate_utf8_finish(res) end)
-            if ok_c and out and out:find('"ok"') then
-                if callback then callback(true, LLAMA_URL) end
-            elseif attempts < 40 then
-                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, check_ready)
-            else
-                if callback then callback(false, "Tiempo de espera agotado iniciando llama.cpp") end
+        local function check_ready()
+            attempts = attempts + 1
+            local ok_sub, proc = pcall(function()
+                return Gio.Subprocess.new(
+                    { "curl", "-s", "-m", "1", LLAMA_URL .. "/health" },
+                    Gio.SubprocessFlags.STDOUT_PIPE + Gio.SubprocessFlags.STDERR_SILENCE
+                )
+            end)
+            if not ok_sub or not proc then
+                if callback then callback(false, "Error verificando llama.cpp") end
+                return false
             end
-        end)
-        return false
+
+            proc:communicate_utf8_async(nil, nil, function(p, res)
+                local ok_c, out = pcall(function() return p:communicate_utf8_finish(res) end)
+                if ok_c and out and out:find('"ok"') then
+                    if callback then callback(true, LLAMA_URL) end
+                    return
+                end
+
+                if not started then
+                    started = true
+                    local server_bin, native_lib, guard_so = resolve_llama_paths()
+                    if not server_bin then
+                        if callback then callback(false, "No se encontro bin/llama-server") end
+                        return
+                    end
+                    if qwen_native and qwen_native.llama_ensure then
+                        local ok_start = qwen_native.llama_ensure(
+                            server_bin, model_path, LLAMA_PORT, ctx_size, threads, native_lib, guard_so
+                        )
+                        if not ok_start then
+                            if callback then callback(false, "No se pudo iniciar llama.cpp embebido") end
+                            return
+                        end
+                    elseif not local_llama_proc or local_llama_proc:get_if_exited() then
+                        local_llama_proc = nil
+                        local ok_sp, sp_proc = pcall(function()
+                            local argv = {}
+                            if package.config:sub(1, 1) == "/" then
+                                table.insert(argv, "nice")
+                                table.insert(argv, "-n")
+                                table.insert(argv, "15")
+                            end
+                            local base_args = {
+                                server_bin,
+                                "-m", model_path,
+                                "--host", "127.0.0.1",
+                                "--port", tostring(LLAMA_PORT),
+                                "-c", tostring(ctx_size),
+                                "-t", tostring(threads),
+                                "-tb", tostring(threads),
+                                "-b", "256",
+                                "-ub", "128",
+                                "-np", "1",
+                                "--reasoning", "off",
+                                "--reasoning-budget", "0",
+                                "--no-warmup",
+                            }
+                            for _, a in ipairs(base_args) do table.insert(argv, a) end
+                            return Gio.Subprocess.new(
+                                argv,
+                                Gio.SubprocessFlags.STDOUT_SILENCE + Gio.SubprocessFlags.STDERR_SILENCE
+                            )
+                        end)
+                        if ok_sp and sp_proc then
+                            local_llama_proc = sp_proc
+                        else
+                            if callback then callback(false, "No se pudo iniciar llama-server") end
+                            return
+                        end
+                    end
+                end
+
+                if attempts < 60 then
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, check_ready)
+                else
+                    if callback then callback(false, "Tiempo de espera agotado iniciando llama.cpp") end
+                end
+            end)
+            return false
+        end
+
+        check_ready()
     end
 
-    check_ready()
+    spawn_or_check()
 end
 
 -- Execute HTTP request asynchronously via curl subprocess
@@ -191,34 +281,35 @@ local function async_http_json(url, headers, payload_tbl, timeout_sec, callback)
         "curl", "-s", "-S", "--max-time", tostring(timeout_sec or 35),
         "-X", "POST", url,
         "-H", "Content-Type: application/json",
+        "-K", "-",
     }
-    for _, h in ipairs(headers or {}) do
-        table.insert(argv, "-H")
-        table.insert(argv, h)
+    local cfg_lines = {}
+    if headers and #headers > 0 then
+        for _, h in ipairs(headers) do
+            local clean_h = tostring(h):gsub("[\r\n]", ""):gsub("\\", "\\\\"):gsub('"', '\\"')
+            table.insert(cfg_lines, string.format('header = "%s"', clean_h))
+        end
     end
-    table.insert(argv, "-d")
-    table.insert(argv, body_str)
+    local esc_body = body_str:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", "\\r"):gsub("\n", "\\n")
+    table.insert(cfg_lines, string.format('data-raw = "%s"', esc_body))
+    local stdin_cfg = table.concat(cfg_lines, "\n") .. "\n"
+    local flags = Gio.SubprocessFlags.STDOUT_PIPE + Gio.SubprocessFlags.STDERR_PIPE + Gio.SubprocessFlags.STDIN_PIPE
 
     local ok_sub, proc = pcall(function()
-        return Gio.Subprocess.new(
-            argv,
-            Gio.SubprocessFlags.STDOUT_PIPE + Gio.SubprocessFlags.STDERR_PIPE
-        )
+        return Gio.Subprocess.new(argv, flags)
     end)
     if not ok_sub or not proc then
         callback(nil, "No se pudo iniciar peticion HTTP")
         return
     end
-    active_proc = proc
+    active_procs[proc] = true
 
-    proc:communicate_utf8_async(nil, nil, function(p, res)
-        if active_proc == p then active_proc = nil end
+    proc:communicate_utf8_async(stdin_cfg, nil, function(p, res)
+        active_procs[p] = nil
         local ok_c, stdout, stderr = pcall(function()
             return p:communicate_utf8_finish(res)
         end)
-        if qwen_native and qwen_native.trim_memory then
-            pcall(qwen_native.trim_memory)
-        end
+        collectgarbage("step", 80)
         if not ok_c or not stdout or stdout == "" then
             callback(nil, (stderr and stderr ~= "") and stderr or "Sin respuesta del motor de inferencia")
             return
@@ -323,19 +414,18 @@ local function run_local_completion(messages, opts, callback)
         end
 
         local formatted_msgs = {}
-        for i, m in ipairs(messages) do
-            local content = m.content or ""
-            if i == #messages and m.role == "user" and not content:find("/no_think") then
-                content = content .. " /no_think"
-            end
-            table.insert(formatted_msgs, { role = m.role, content = content })
+        for _, m in ipairs(messages) do
+            table.insert(formatted_msgs, { role = m.role, content = m.content or "" })
         end
 
         local payload = {
-            messages    = formatted_msgs,
-            temperature = (opts and opts.temperature) or 0.3,
-            max_tokens  = (opts and opts.max_tokens) or 256,
-            stream      = false,
+            messages       = formatted_msgs,
+            temperature    = (opts and opts.temperature) or 0.2,
+            top_k          = 50,
+            repeat_penalty = 1.1,
+            cache_prompt   = true,
+            max_tokens     = (opts and opts.max_tokens) or 256,
+            stream         = false,
         }
 
         async_http_json(LLAMA_URL .. "/v1/chat/completions", {}, payload, 45, function(data, err)
@@ -414,6 +504,11 @@ function M.send(user_text, on_token, on_error)
         local step = math.max(10, math.floor(total_len / 16))
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 18, function()
             local next_pos = math.min(total_len, pos + step - 1)
+            while next_pos < total_len do
+                local b = reply:byte(next_pos + 1)
+                if not b or (b & 0xC0) ~= 0x80 then break end
+                next_pos = next_pos + 1
+            end
             local chunk = reply:sub(pos, next_pos)
             on_token(chunk, false)
             pos = next_pos + 1
@@ -435,15 +530,15 @@ function M.clear()
 end
 
 function M.cancel()
-    if active_proc then
-        pcall(function() active_proc:force_exit() end)
-        active_proc = nil
+    for proc, _ in pairs(active_procs) do
+        pcall(function() proc:force_exit() end)
     end
+    active_procs = {}
 end
 
--- Dedicated Spanish/Multilingual grammar transformation using es-grammar.gguf
+-- Dedicated Spanish/Multilingual grammar transformation using LFM3-1.7B
 function M.transform_text(instruction, input_text, callback)
-    local sys = "Eres es-grammar, un motor experto en gramatica, ortografia y estilo del idioma espanol. Procesa el texto del usuario segun la instruccion solicitada. Devuelve UNICAMENTE el texto corregido o transformado, sin saludos, sin explicaciones y sin comillas adicionales."
+    local sys = "Eres Kitsu, un motor experto en gramatica, ortografia y estilo del idioma espanol. Procesa el texto del usuario segun la instruccion solicitada. Devuelve UNICAMENTE el texto corregido o transformado, sin saludos, sin explicaciones y sin comillas adicionales."
     local prompt = string.format("%s:\n%s", instruction, input_text)
     local messages = {
         { role = "system", content = sys },
@@ -468,7 +563,7 @@ function M.get_status()
         widget_rss_mb = 25.0,
         llama_rss_mb  = 0.0,
         total_rss_mb  = 25.0,
-        budget_mb     = 500.0,
+        budget_mb     = 1600.0,
         within_budget = true,
     }
     local llama = (qwen_native and qwen_native.llama_status) and qwen_native.llama_status() or {
@@ -488,6 +583,10 @@ end
 function M.stop_local()
     if qwen_native and qwen_native.llama_stop then
         qwen_native.llama_stop()
+    end
+    if local_llama_proc then
+        pcall(function() local_llama_proc:force_exit() end)
+        local_llama_proc = nil
     end
 end
 

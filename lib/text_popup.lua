@@ -47,6 +47,7 @@ text_popup._processing      = false
 text_popup._suppress_until  = 0
 text_popup._proximity_timer = nil
 text_popup._is_expanded     = false
+text_popup._req_id          = 0
 text_popup.on_state_change  = nil -- function("grammar" | "idle")
 
 ----------------------------------------------------------------------
@@ -319,9 +320,25 @@ local function copy_to_clipboard(str)
 
     local wl_copy = find_bin("wl-copy")
     local xclip = find_bin("xclip")
-    pcall(Gio.Subprocess.new,
-        { "bash", "-c", string.format("printf '%%s' %q | (%s 2>/dev/null || %s -selection clipboard 2>/dev/null || true)", str, wl_copy, xclip) },
-        Gio.SubprocessFlags.NONE)
+    local is_wayland = (os.getenv("WAYLAND_DISPLAY") ~= nil and #os.getenv("WAYLAND_DISPLAY") > 0)
+    local copied_via_wl = false
+    if is_wayland then
+        local ok_wl, proc_wl = pcall(Gio.Subprocess.new,
+            { wl_copy },
+            Gio.SubprocessFlags.STDIN_PIPE + Gio.SubprocessFlags.STDERR_SILENCE)
+        if ok_wl and proc_wl then
+            copied_via_wl = true
+            proc_wl:communicate_utf8_async(str, nil, function() end)
+        end
+    end
+    if not copied_via_wl then
+        local ok_xc, proc_xc = pcall(Gio.Subprocess.new,
+            { xclip, "-selection", "clipboard" },
+            Gio.SubprocessFlags.STDIN_PIPE + Gio.SubprocessFlags.STDERR_SILENCE)
+        if ok_xc and proc_xc then
+            proc_xc:communicate_utf8_async(str, nil, function() end)
+        end
+    end
 end
 
 local function insert_text(str)
@@ -346,10 +363,13 @@ local function insert_text(str)
         if not ok_wtype then
             local home = os.getenv("HOME") or "."
             local xdotool = find_bin("xdotool")
-            pcall(Gio.Subprocess.new, {
-                "bash", "-c",
-                string.format("LD_LIBRARY_PATH=%s/.local/lib:${LD_LIBRARY_PATH:-} %s key --clearmodifiers ctrl+v 2>/dev/null || xdotool key --clearmodifiers ctrl+v 2>/dev/null || true", home, xdotool)
-            }, Gio.SubprocessFlags.NONE)
+            pcall(function()
+                local launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDERR_SILENCE)
+                local cur_ld = os.getenv("LD_LIBRARY_PATH")
+                local new_ld = home .. "/.local/lib" .. (cur_ld and #cur_ld > 0 and (":" .. cur_ld) or "")
+                launcher:setenv("LD_LIBRARY_PATH", new_ld, true)
+                launcher:spawnv({ xdotool, "key", "--clearmodifiers", "ctrl+v" })
+            end)
         end
         return false
     end)
@@ -500,6 +520,8 @@ end
 
 function text_popup.process_action(act, raw_text)
     clear_main_box()
+    text_popup._req_id = (text_popup._req_id or 0) + 1
+    local req_id = text_popup._req_id
     text_popup._processing = true
     if text_popup.on_state_change then pcall(text_popup.on_state_change, "grammar") end
 
@@ -512,7 +534,7 @@ function text_popup.process_action(act, raw_text)
 
     local model_name = (config.inference_provider == "cloud")
         and ("Cloud (" .. (config.cloud_provider or "API") .. ")")
-        or (config.grammar_model or "es-grammar.gguf")
+        or (config.grammar_model or "LFM3-1.7B-Q4_K_M.gguf")
 
     local status_lbl = Gtk.Label {
         label = string.format("Procesando con %s...", model_name)
@@ -523,6 +545,8 @@ function text_popup.process_action(act, raw_text)
     local cancel_btn = Gtk.Button { label = "Cancelar" }
     cancel_btn:get_style_context():add_class("popup-btn-dark")
     cancel_btn.on_clicked = function()
+        text_popup._req_id = (text_popup._req_id or 0) + 1
+        pcall(function() require("ai_engine").cancel() end)
         text_popup._processing = false
         if text_popup.on_state_change then pcall(text_popup.on_state_change, "idle") end
         text_popup.show_menu(raw_text, false)
@@ -540,6 +564,7 @@ function text_popup.process_action(act, raw_text)
 
     writing.transform(act.id, raw_text, function(ok, result)
         GLib.idle_add(GLib.PRIORITY_DEFAULT, function()
+            if req_id ~= text_popup._req_id then return false end
             text_popup._processing = false
             if text_popup.on_state_change then pcall(text_popup.on_state_change, "idle") end
             if not text_popup.visible or not text_popup.window then return false end
@@ -836,7 +861,7 @@ function text_popup.start_watcher()
             end
             local ev = qwen_native.poll_selection()
             if ev then
-                if ev.clipboard_copied then
+                if ev.type == "clipboard" or ev.clipboard_copied then
                     handle_clipboard_event()
                 elseif ev.text and #ev.text > 0 then
                     handle_selection_event(ev.text, ev.x, ev.y)
@@ -846,18 +871,21 @@ function text_popup.start_watcher()
         end)
     end
 
-    -- 2. Wayland wl-paste stream watcher (complements native X11 hook on Wayland/COSMIC)
-    local wl_cmd = find_bin("wl-paste")
+    -- 2. Wayland wl-paste stream watcher (only when running in Wayland)
+    local wayland_dpy = os.getenv("WAYLAND_DISPLAY")
+    if wayland_dpy and #wayland_dpy > 0 then
+        local wl_cmd = find_bin("wl-paste")
 
-    text_popup.watcher_sub_p = spawn_watcher({
-        wl_cmd, "-p", "-w",
-        "sh", "-c", "cat; printf '\\n__SELECTION_EVENT_DELIM__\\n'"
-    }, function(txt) handle_selection_event(txt) end)
+        text_popup.watcher_sub_p = spawn_watcher({
+            wl_cmd, "-p", "-w",
+            "sh", "-c", "cat; printf '\\n__SELECTION_EVENT_DELIM__\\n'"
+        }, function(txt) handle_selection_event(txt) end)
 
-    text_popup.watcher_sub_c = spawn_watcher({
-        wl_cmd, "-w",
-        "sh", "-c", "cat >/dev/null; printf '__SELECTION_EVENT_DELIM__\\n'"
-    }, function(_) handle_clipboard_event() end)
+        text_popup.watcher_sub_c = spawn_watcher({
+            wl_cmd, "-w",
+            "sh", "-c", "cat >/dev/null; printf '__SELECTION_EVENT_DELIM__\\n'"
+        }, function(_) handle_clipboard_event() end)
+    end
 
     -- 3. GTK Primary Selection owner-change fallback
     pcall(function()

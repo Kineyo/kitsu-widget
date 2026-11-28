@@ -15,7 +15,10 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+typedef struct wayland_ui wayland_ui_t;
+
 typedef struct toplevel_node {
+    wayland_ui_t *ui;
     struct ext_foreign_toplevel_handle_v1 *ext_handle;
     struct zcosmic_toplevel_handle_v1 *cosmic_handle;
     struct zwlr_foreign_toplevel_handle_v1 *wlr_handle;
@@ -63,12 +66,22 @@ struct wayland_ui {
     int pointer_x;
     int pointer_y;
     bool pointer_inside;
+    bool btn1_down;
+    bool drag_moved;
+    int drag_start_x;
+    int drag_start_y;
+    int margin_right;
+    int margin_bottom;
     kitsu_rect_t last_sprite_rect;
     kitsu_rect_t last_bubble_rect;
     bool last_bubble_visible;
     bool input_region_initialized;
 
     /* Foreign toplevel globals & state */
+    struct wl_output *output;
+    int output_w;
+    int output_h;
+    int output_scale;
     struct ext_foreign_toplevel_list_v1 *ext_list;
     struct zcosmic_toplevel_info_v1 *cosmic_info;
     struct zwlr_foreign_toplevel_manager_v1 *wlr_toplevel_mgr;
@@ -114,42 +127,28 @@ static void remove_toplevel_node(wayland_ui_t *ui, toplevel_node_t *target) {
 }
 
 /* --- ext_foreign_toplevel_handle_v1 listener --- */
-static void ext_handle_closed(void *data, struct ext_foreign_toplevel_handle_v1 *h) {
-    (void)h;
-    toplevel_node_t *node = data;
-    /* Wait until list removal on UI pointer stored via container or mark closed */
-    node->activated = false;
-    node->title[0] = '\0';
-}
-
-typedef struct {
-    wayland_ui_t *ui;
-    toplevel_node_t *node;
-} toplevel_ctx_t;
-
 static void ext_ctx_closed(void *data, struct ext_foreign_toplevel_handle_v1 *h) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
-    remove_toplevel_node(ctx->ui, ctx->node);
-    free(ctx);
+    toplevel_node_t *node = data;
+    remove_toplevel_node(node->ui, node);
 }
 
 static void ext_ctx_done(void *data, struct ext_foreign_toplevel_handle_v1 *h) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
-    emit_active_toplevel_if_changed(ctx->ui);
+    toplevel_node_t *node = data;
+    emit_active_toplevel_if_changed(node->ui);
 }
 
 static void ext_ctx_title(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *title) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
-    snprintf(ctx->node->title, sizeof(ctx->node->title), "%s", title ? title : "");
+    toplevel_node_t *node = data;
+    snprintf(node->title, sizeof(node->title), "%s", title ? title : "");
 }
 
 static void ext_ctx_app_id(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *app_id) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
-    snprintf(ctx->node->app_id, sizeof(ctx->node->app_id), "%s", app_id ? app_id : "");
+    toplevel_node_t *node = data;
+    snprintf(node->app_id, sizeof(node->app_id), "%s", app_id ? app_id : "");
 }
 
 static void ext_ctx_identifier(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *id) {
@@ -171,23 +170,23 @@ static void cosmic_handle_closed(void *data, struct zcosmic_toplevel_handle_v1 *
 
 static void cosmic_handle_done(void *data, struct zcosmic_toplevel_handle_v1 *h) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
-    emit_active_toplevel_if_changed(ctx->ui);
+    toplevel_node_t *node = data;
+    emit_active_toplevel_if_changed(node->ui);
 }
 
 static void cosmic_handle_title(void *data, struct zcosmic_toplevel_handle_v1 *h, const char *title) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
+    toplevel_node_t *node = data;
     if (title && title[0]) {
-        snprintf(ctx->node->title, sizeof(ctx->node->title), "%s", title);
+        snprintf(node->title, sizeof(node->title), "%s", title);
     }
 }
 
 static void cosmic_handle_app_id(void *data, struct zcosmic_toplevel_handle_v1 *h, const char *app_id) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
+    toplevel_node_t *node = data;
     if (app_id && app_id[0]) {
-        snprintf(ctx->node->app_id, sizeof(ctx->node->app_id), "%s", app_id);
+        snprintf(node->app_id, sizeof(node->app_id), "%s", app_id);
     }
 }
 
@@ -209,7 +208,7 @@ static void cosmic_handle_ws_leave(void *data, struct zcosmic_toplevel_handle_v1
 
 static void cosmic_handle_state(void *data, struct zcosmic_toplevel_handle_v1 *h, struct wl_array *state) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
+    toplevel_node_t *node = data;
     bool act = false;
     uint32_t *st;
     wl_array_for_each(st, state) {
@@ -218,7 +217,7 @@ static void cosmic_handle_state(void *data, struct zcosmic_toplevel_handle_v1 *h
             break;
         }
     }
-    ctx->node->activated = act;
+    node->activated = act;
 }
 
 static void cosmic_handle_geometry(
@@ -260,24 +259,20 @@ static void ext_list_toplevel(
     (void)list;
     wayland_ui_t *ui = data;
     toplevel_node_t *node = calloc(1, sizeof(*node));
-    toplevel_ctx_t *ctx = calloc(1, sizeof(*ctx));
-    if (!node || !ctx) {
-        free(node);
-        free(ctx);
+    if (!node) {
+        ext_foreign_toplevel_handle_v1_destroy(ext_handle);
         return;
     }
+    node->ui = ui;
     node->ext_handle = ext_handle;
     node->next = ui->toplevels;
     ui->toplevels = node;
 
-    ctx->ui = ui;
-    ctx->node = node;
-
-    ext_foreign_toplevel_handle_v1_add_listener(ext_handle, &ext_handle_listener, ctx);
+    ext_foreign_toplevel_handle_v1_add_listener(ext_handle, &ext_handle_listener, node);
     if (ui->cosmic_info && ui->cosmic_info_ver >= 2) {
         node->cosmic_handle = zcosmic_toplevel_info_v1_get_cosmic_toplevel(ui->cosmic_info, ext_handle);
         if (node->cosmic_handle) {
-            zcosmic_toplevel_handle_v1_add_listener(node->cosmic_handle, &cosmic_handle_listener, ctx);
+            zcosmic_toplevel_handle_v1_add_listener(node->cosmic_handle, &cosmic_handle_listener, node);
         }
     }
 }
@@ -316,17 +311,17 @@ static const struct zcosmic_toplevel_info_v1_listener cosmic_info_listener = {
     .done = cosmic_info_done,
 };
 
-/* --- wlr_foreign_toplevel_management fallback (Sway/Hyprland) --- */
+/* --- wlr_foreign_toplevel_management fallback (Sway/Hyprland/Niri) --- */
 static void wlr_ctx_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *title) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
-    snprintf(ctx->node->title, sizeof(ctx->node->title), "%s", title ? title : "");
+    toplevel_node_t *node = data;
+    snprintf(node->title, sizeof(node->title), "%s", title ? title : "");
 }
 
 static void wlr_ctx_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *app_id) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
-    snprintf(ctx->node->app_id, sizeof(ctx->node->app_id), "%s", app_id ? app_id : "");
+    toplevel_node_t *node = data;
+    snprintf(node->app_id, sizeof(node->app_id), "%s", app_id ? app_id : "");
 }
 
 static void wlr_ctx_output_enter(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o) {
@@ -339,7 +334,7 @@ static void wlr_ctx_output_leave(void *data, struct zwlr_foreign_toplevel_handle
 
 static void wlr_ctx_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_array *state) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
+    toplevel_node_t *node = data;
     bool act = false;
     uint32_t *st;
     wl_array_for_each(st, state) {
@@ -348,20 +343,19 @@ static void wlr_ctx_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
             break;
         }
     }
-    ctx->node->activated = act;
+    node->activated = act;
 }
 
 static void wlr_ctx_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *h) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
-    emit_active_toplevel_if_changed(ctx->ui);
+    toplevel_node_t *node = data;
+    emit_active_toplevel_if_changed(node->ui);
 }
 
 static void wlr_ctx_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h) {
     (void)h;
-    toplevel_ctx_t *ctx = data;
-    remove_toplevel_node(ctx->ui, ctx->node);
-    free(ctx);
+    toplevel_node_t *node = data;
+    remove_toplevel_node(node->ui, node);
 }
 
 static void wlr_ctx_parent(
@@ -389,24 +383,21 @@ static void wlr_mgr_toplevel(
 ) {
     (void)mgr;
     wayland_ui_t *ui = data;
-    if (ui->ext_list) {
-        /* Prefer ext_foreign_toplevel_list + cosmic_info when available */
+    if (ui->ext_list && ui->cosmic_info && ui->cosmic_info_ver >= 2) {
+        /* Prefer ext_foreign_toplevel_list + cosmic_info when full activation state is available */
         zwlr_foreign_toplevel_handle_v1_destroy(handle);
         return;
     }
     toplevel_node_t *node = calloc(1, sizeof(*node));
-    toplevel_ctx_t *ctx = calloc(1, sizeof(*ctx));
-    if (!node || !ctx) {
-        free(node);
-        free(ctx);
+    if (!node) {
+        zwlr_foreign_toplevel_handle_v1_destroy(handle);
         return;
     }
+    node->ui = ui;
     node->wlr_handle = handle;
     node->next = ui->toplevels;
     ui->toplevels = node;
-    ctx->ui = ui;
-    ctx->node = node;
-    zwlr_foreign_toplevel_handle_v1_add_listener(handle, &wlr_handle_listener, ctx);
+    zwlr_foreign_toplevel_handle_v1_add_listener(handle, &wlr_handle_listener, node);
 }
 
 static void wlr_mgr_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *mgr) {
@@ -417,9 +408,6 @@ static const struct zwlr_foreign_toplevel_manager_v1_listener wlr_mgr_listener =
     .toplevel = wlr_mgr_toplevel,
     .finished = wlr_mgr_finished,
 };
-
-/* Unused helper warning suppression */
-static void (*const unused_ext_handle_closed_ref)(void *, struct ext_foreign_toplevel_handle_v1 *) __attribute__((unused)) = ext_handle_closed;
 
 /* --- wl_pointer listener --- */
 static void ptr_enter(
@@ -448,6 +436,34 @@ static void ptr_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed
     wayland_ui_t *ui = data;
     ui->pointer_x = wl_fixed_to_int(sx);
     ui->pointer_y = wl_fixed_to_int(sy);
+
+    if (ui->btn1_down && ui->layer_surface && !ui->closed) {
+        int dx = ui->pointer_x - ui->drag_start_x;
+        int dy = ui->pointer_y - ui->drag_start_y;
+        if (!ui->drag_moved && (abs(dx) > 4 || abs(dy) > 4)) {
+            ui->drag_moved = true;
+        }
+        if (ui->drag_moved && (dx != 0 || dy != 0)) {
+            if (dx > 40) dx = 40;
+            if (dx < -40) dx = -40;
+            if (dy > 40) dy = 40;
+            if (dy < -40) dy = -40;
+            int scale = (ui->output_scale > 0) ? ui->output_scale : 1;
+            int logical_w = ui->output_w / scale;
+            int logical_h = ui->output_h / scale;
+            int max_r = (logical_w > ui->width) ? (logical_w - ui->width) : 0;
+            int max_b = (logical_h > ui->height) ? (logical_h - ui->height) : 0;
+            int nr = ui->margin_right - dx;
+            int nb = ui->margin_bottom - dy;
+            if (nr < 0) nr = 0;
+            if (nr > max_r) nr = max_r;
+            if (nb < 0) nb = 0;
+            if (nb > max_b) nb = max_b;
+            if (nr != ui->margin_right || nb != ui->margin_bottom) {
+                wayland_ui_set_margins(ui, nr, nb);
+            }
+        }
+    }
 }
 
 static bool point_in_rect(int px, int py, kitsu_rect_t r) {
@@ -460,22 +476,56 @@ static void ptr_button(
 ) {
     (void)p; (void)serial; (void)time;
     wayland_ui_t *ui = data;
+    uint32_t btn = (button == BTN_RIGHT) ? 3u : (button == BTN_MIDDLE ? 2u : 1u);
+
+    if (btn == 1u) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            bool on_bubble = ui->last_bubble_visible &&
+                             ui->pointer_inside &&
+                             point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_bubble_rect);
+            if (!on_bubble) {
+                ui->btn1_down = true;
+                ui->drag_moved = false;
+                ui->drag_start_x = ui->pointer_x;
+                ui->drag_start_y = ui->pointer_y;
+            }
+            kitsu_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = EVT_CLICK;
+            ev.data.click.button = btn;
+            ev.data.click.on_bubble = on_bubble;
+            ev.data.click.pressed = true;
+            ev.data.click.was_drag = false;
+            kitsu_queue_push(ui->queue, &ev);
+        } else if (state == WL_POINTER_BUTTON_STATE_RELEASED && ui->btn1_down) {
+            bool moved = ui->drag_moved;
+            ui->btn1_down = false;
+            ui->drag_moved = false;
+            kitsu_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = EVT_CLICK;
+            ev.data.click.button = btn;
+            ev.data.click.on_bubble = false;
+            ev.data.click.pressed = false;
+            ev.data.click.was_drag = moved;
+            kitsu_queue_push(ui->queue, &ev);
+        }
+        return;
+    }
+
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
 
     bool on_bubble = ui->last_bubble_visible &&
                      ui->pointer_inside &&
                      point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_bubble_rect);
-    uint32_t btn = (button == BTN_RIGHT) ? 3u : (button == BTN_MIDDLE ? 2u : 1u);
-
-    fprintf(stderr,
-            "[kitsu-ui] click button=%u pos=(%d,%d) inside=%d on_bubble=%d\n",
-            btn, ui->pointer_x, ui->pointer_y, ui->pointer_inside ? 1 : 0, on_bubble ? 1 : 0);
 
     kitsu_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = EVT_CLICK;
     ev.data.click.button = btn;
     ev.data.click.on_bubble = on_bubble;
+    ev.data.click.pressed = true;
+    ev.data.click.was_drag = false;
     kitsu_queue_push(ui->queue, &ev);
 }
 
@@ -587,6 +637,42 @@ static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
     .closed = layer_surface_closed,
 };
 
+/* --- wl_output listener --- */
+static void output_geometry(
+    void *data, struct wl_output *o, int32_t x, int32_t y,
+    int32_t phys_w, int32_t phys_h, int32_t subpixel,
+    const char *make, const char *model, int32_t transform
+) {
+    (void)data; (void)o; (void)x; (void)y; (void)phys_w; (void)phys_h;
+    (void)subpixel; (void)make; (void)model; (void)transform;
+}
+
+static void output_mode(
+    void *data, struct wl_output *o, uint32_t flags,
+    int32_t width, int32_t height, int32_t refresh
+) {
+    (void)o; (void)refresh;
+    wayland_ui_t *ui = data;
+    if ((flags & WL_OUTPUT_MODE_CURRENT) && width > 100 && height > 100) {
+        ui->output_w = width;
+        ui->output_h = height;
+    }
+}
+
+static void output_done(void *data, struct wl_output *o) { (void)data; (void)o; }
+static void output_scale(void *data, struct wl_output *o, int32_t factor) {
+    (void)o;
+    wayland_ui_t *ui = data;
+    if (factor > 0) ui->output_scale = factor;
+}
+
+static const struct wl_output_listener output_listener = {
+    .geometry = output_geometry,
+    .mode = output_mode,
+    .done = output_done,
+    .scale = output_scale,
+};
+
 /* --- wl_registry listener --- */
 static void registry_global(
     void *data, struct wl_registry *reg,
@@ -602,6 +688,10 @@ static void registry_global(
         uint32_t v = version < 5 ? version : 5;
         ui->seat = wl_registry_bind(reg, name, &wl_seat_interface, v);
         wl_seat_add_listener(ui->seat, &seat_listener, ui);
+    } else if (strcmp(iface, wl_output_interface.name) == 0 && !ui->output) {
+        uint32_t v = version < 2 ? version : 2;
+        ui->output = wl_registry_bind(reg, name, &wl_output_interface, v);
+        wl_output_add_listener(ui->output, &output_listener, ui);
     } else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         uint32_t v = version < 4 ? version : 4;
         ui->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, v);
@@ -711,6 +801,9 @@ wayland_ui_t *wayland_ui_init(kitsu_queue_t *q, int init_w, int init_h) {
     ui->queue = q;
     ui->shm_cur.shm_fd = -1;
     ui->shm_old.shm_fd = -1;
+    ui->output_w = 1920;
+    ui->output_h = 1080;
+    ui->output_scale = 1;
     ui->requested_w = (init_w > 0) ? init_w : KITSU_SURFACE_W;
     ui->requested_h = (init_h > 0) ? init_h : KITSU_SURFACE_H;
     ui->width = ui->requested_w;
@@ -728,16 +821,21 @@ wayland_ui_t *wayland_ui_init(kitsu_queue_t *q, int init_w, int init_h) {
     wl_display_roundtrip(ui->display);
 
     if (!ui->compositor || !ui->shm || !ui->layer_shell) {
-        fprintf(stderr, "[kitsu-ui] ERROR: Falta wl_compositor, wl_shm o zwlr_layer_shell_v1\n");
+        if (!ui->layer_shell) {
+            fprintf(stderr,
+                    "[kitsu-ui] ERROR: El compositor Wayland no soporta zwlr_layer_shell_v1 "
+                    "(ej. GNOME/Mutter). Usa './run.sh' para ejecutar la suite GTK3.\n");
+        } else {
+            fprintf(stderr, "[kitsu-ui] ERROR: Falta wl_compositor o wl_shm\n");
+        }
         wayland_ui_destroy(ui);
         return NULL;
     }
 
     /* Register toplevel listeners after registry binds */
-    if (ui->cosmic_info) {
+    bool use_ext_cosmic = (ui->ext_list && ui->cosmic_info && ui->cosmic_info_ver >= 2);
+    if (use_ext_cosmic) {
         zcosmic_toplevel_info_v1_add_listener(ui->cosmic_info, &cosmic_info_listener, ui);
-    }
-    if (ui->ext_list) {
         ext_foreign_toplevel_list_v1_add_listener(ui->ext_list, &ext_list_listener, ui);
     } else if (ui->wlr_toplevel_mgr) {
         zwlr_foreign_toplevel_manager_v1_add_listener(ui->wlr_toplevel_mgr, &wlr_mgr_listener, ui);
@@ -773,7 +871,9 @@ wayland_ui_t *wayland_ui_init(kitsu_queue_t *q, int init_w, int init_h) {
         ui->layer_surface,
         ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
     );
-    zwlr_layer_surface_v1_set_margin(ui->layer_surface, 0, 16, 20, 0);
+    ui->margin_right = 16;
+    ui->margin_bottom = 20;
+    zwlr_layer_surface_v1_set_margin(ui->layer_surface, 0, ui->margin_right, ui->margin_bottom, 0);
     zwlr_layer_surface_v1_set_exclusive_zone(ui->layer_surface, 0);
     zwlr_layer_surface_v1_set_keyboard_interactivity(
         ui->layer_surface,
@@ -849,6 +949,26 @@ bool wayland_ui_is_configured(const wayland_ui_t *ui) {
     return ui && ui->configured && !ui->closed;
 }
 
+bool wayland_ui_is_closed(const wayland_ui_t *ui) {
+    return !ui || ui->closed;
+}
+
+void wayland_ui_set_margins(wayland_ui_t *ui, int margin_right, int margin_bottom) {
+    if (!ui || !ui->layer_surface || !ui->surface || ui->closed) return;
+    if (margin_right < 0) margin_right = 0;
+    if (margin_bottom < 0) margin_bottom = 0;
+    ui->margin_right = margin_right;
+    ui->margin_bottom = margin_bottom;
+    zwlr_layer_surface_v1_set_margin(ui->layer_surface, 0, margin_right, margin_bottom, 0);
+    wl_surface_commit(ui->surface);
+    wl_display_flush(ui->display);
+}
+
+void wayland_ui_get_margins(const wayland_ui_t *ui, int *out_right, int *out_bottom) {
+    if (out_right) *out_right = ui ? ui->margin_right : 16;
+    if (out_bottom) *out_bottom = ui ? ui->margin_bottom : 20;
+}
+
 bool wayland_ui_present(
     wayland_ui_t *ui,
     const kitsu_assets_t *assets,
@@ -856,12 +976,18 @@ bool wayland_ui_present(
     kitsu_state_t state,
     int widget_frame_idx,
     uint64_t anim_time_ms,
+    bool is_talking,
+    float extra_lift_y,
     bool bubble_visible,
     const char *bubble_text
 ) {
     if (!ui || !ui->configured || ui->closed || !ui->shm_cur.shm_data) return false;
 
-    int idx = ui->shm_cur.buffer_busy[0] ? (ui->shm_cur.buffer_busy[1] ? 0 : 1) : 0;
+    int idx = -1;
+    if (!ui->shm_cur.buffer_busy[0]) idx = 0;
+    else if (!ui->shm_cur.buffer_busy[1]) idx = 1;
+    if (idx < 0) return false;
+
     size_t one_pixels = (size_t)ui->width * (size_t)ui->height;
     uint32_t *dst = (uint32_t *)ui->shm_cur.shm_data + (size_t)idx * one_pixels;
 
@@ -869,7 +995,7 @@ bool wayland_ui_present(
     kitsu_rect_t bubble_rect = {0};
     render_compose_frame(
         dst, ui->width, ui->height, assets, mode, state, widget_frame_idx, anim_time_ms,
-        bubble_visible, bubble_text, &sprite_rect, &bubble_rect
+        is_talking, extra_lift_y, bubble_visible, bubble_text, &sprite_rect, &bubble_rect
     );
 
     update_input_region(ui, sprite_rect, bubble_visible && bubble_rect.w > 0, bubble_rect);
@@ -925,6 +1051,7 @@ void wayland_ui_destroy(wayland_ui_t *ui) {
     if (ui->surface) wl_surface_destroy(ui->surface);
     if (ui->pointer) wl_pointer_destroy(ui->pointer);
     if (ui->seat) wl_seat_destroy(ui->seat);
+    if (ui->output) wl_output_destroy(ui->output);
     if (ui->cosmic_info) zcosmic_toplevel_info_v1_destroy(ui->cosmic_info);
     if (ui->ext_list) ext_foreign_toplevel_list_v1_destroy(ui->ext_list);
     if (ui->wlr_toplevel_mgr) zwlr_foreign_toplevel_manager_v1_destroy(ui->wlr_toplevel_mgr);

@@ -31,11 +31,11 @@ function base.exec_command(cmd_str, callback, max_lines, timeout_sec)
                     count = count + 1
                     if count <= max_lines then
                         lines[#lines + 1] = line
-                    else
-                        lines[#lines + 1] = string.format("... (+%d lineas adicionales)", count - max_lines)
-                        break
                     end
                 end
+            end
+            if count > max_lines then
+                lines[#lines + 1] = string.format("... (+%d lineas adicionales)", count - max_lines)
             end
             out = table.concat(lines, "\n")
             lines = nil

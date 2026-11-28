@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ======================================================================
-#  install.sh  –  Qwen-Widget v2.0 Hybrid Installer (Pop!_OS / Debian / Ubuntu)
+#  install.sh  –  Kitsu v3.0.0 Hybrid Installer (Pop!_OS / Debian / Ubuntu)
 #
 #  Strategy:
-#    1. Verify / install system dependencies (GTK3, LGI, X11, GLib, curl)
-#    2. Ensure Lua 5.3 runtime and C/C++ native extensions (qwen_native.so)
-#    3. Ensure embedded llama.cpp runtime and default GGUF models
-#       (es-grammar.gguf & qwen3.0-0.8b.gguf) with progress & GGUF check
-#    4. Install embedded bundle into /opt/qwen-widget/ (or ~/.local/share/qwen-widget)
+#    1. Verify / install system dependencies (GTK3, LGI, Wayland, X11, GLib, curl)
+#    2. Build C11 Wayland engine (`make all`), Lua 5.3 runtime & C/C++ extensions
+#    3. Ensure embedded llama.cpp runtime (with lfm3) and default GGUF model
+#       (LFM3-1.7B-Q4_K_M.gguf) with progress & GGUF check
+#    4. Install embedded bundle into /opt/kitsu/ (or KITSU_INSTALL_DIR)
 #    5. Configure desktop entry and autostart
 # ======================================================================
 set -euo pipefail
@@ -27,17 +27,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LUA_VERSION="5.3.6"
 LUA_URL="https://www.lua.org/ftp/lua-${LUA_VERSION}.tar.gz"
 
-ES_GRAMMAR_URL="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-QWEN3_08B_URL="https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf"
-LLAMA_RELEASE_URL="https://github.com/ggml-org/llama.cpp/releases/download/b5092/llama-b5092-bin-ubuntu-x64.zip"
+LFM3_URL="${KITSU_LFM3_URL:-https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf}"
+LLAMA_REPO_URL="https://github.com/ggml-org/llama.cpp.git"
 
 export PATH="$HOME/.local/bin:$PATH"
 
 banner() {
     echo -e "${PURPLE}"
     echo "  +================================================+"
-    echo "  |      Kitsu v2.0 Desktop AI & Media Suite       |"
-    echo "  |   Lua 5.3 + C++17 + llama.cpp (< 500 MB RAM)   |"
+    echo "  |     Kitsu v3.0.0 Desktop AI & Media Suite      |"
+    echo "  |  C11 Wayland + Lua 5.3 + LFM3-1.7B (llama.cpp) |"
     echo "  +================================================+"
     echo -e "${NC}"
 }
@@ -162,7 +161,7 @@ build_native_cpp() {
 
 ensure_llama_cpp() {
     info "Verificando motor embebido llama.cpp..."
-    if [ -x "${SCRIPT_DIR}/bin/llama-server" ] && [ -f "${SCRIPT_DIR}/lib/native/libllama.so" ]; then
+    if [ -x "${SCRIPT_DIR}/bin/llama-server" ]; then
         ok "Motor llama.cpp embebido presente."
         return 0
     fi
@@ -171,13 +170,30 @@ ensure_llama_cpp() {
     mkdir -p "${SCRIPT_DIR}/bin" "${SCRIPT_DIR}/lib/native"
     local TMP_ZIP
     TMP_ZIP="$(mktemp -d)"
-    curl -L --progress-bar "$LLAMA_RELEASE_URL" -o "${TMP_ZIP}/llama.zip"
-    python3 -c "import zipfile; zipfile.ZipFile('${TMP_ZIP}/llama.zip').extractall('${TMP_ZIP}/out')"
-    cp -f "${TMP_ZIP}/out/build/bin/llama-server" "${SCRIPT_DIR}/bin/llama-server"
-    chmod 755 "${SCRIPT_DIR}/bin/llama-server"
-    cp -a "${TMP_ZIP}/out/build/bin/lib"*.so* "${SCRIPT_DIR}/lib/native/"
+    local LATEST_URL
+    LATEST_URL=$(curl -sSL "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" \
+        | python3 -c 'import sys,json; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if "ubuntu-x64" in a["name"] and (a["name"].endswith(".zip") or a["name"].endswith(".tar.gz"))), ""))' 2>/dev/null || true)
+    if [ -n "$LATEST_URL" ]; then
+        curl -sSL "$LATEST_URL" -o "${TMP_ZIP}/llama.pkg"
+        mkdir -p "${TMP_ZIP}/out"
+        if [[ "$LATEST_URL" == *.zip ]]; then
+            python3 -c "import zipfile; zipfile.ZipFile('${TMP_ZIP}/llama.pkg').extractall('${TMP_ZIP}/out')"
+        else
+            tar -xf "${TMP_ZIP}/llama.pkg" -C "${TMP_ZIP}/out"
+        fi
+        find "${TMP_ZIP}/out" -type f -name "llama-server" -exec cp -f {} "${SCRIPT_DIR}/bin/llama-server" \;
+        chmod 755 "${SCRIPT_DIR}/bin/llama-server"
+        find "${TMP_ZIP}/out" -type f -name "lib*.so*" -exec cp -af {} "${SCRIPT_DIR}/lib/native/" \; 2>/dev/null || true
+    elif command -v cmake >/dev/null 2>&1; then
+        info "Compilando llama-server desde fuente (${LLAMA_REPO_URL})..."
+        git clone --depth 1 "$LLAMA_REPO_URL" "${TMP_ZIP}/llama.cpp"
+        cmake -S "${TMP_ZIP}/llama.cpp" -B "${TMP_ZIP}/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF
+        cmake --build "${TMP_ZIP}/build" --target llama-server -j3
+        cp -f "${TMP_ZIP}/build/bin/llama-server" "${SCRIPT_DIR}/bin/llama-server"
+        chmod 755 "${SCRIPT_DIR}/bin/llama-server"
+    fi
     rm -rf "$TMP_ZIP"
-    ok "Motor llama.cpp descargado e integrado."
+    ok "Motor llama.cpp integrado."
 }
 
 verify_gguf_file() {
@@ -193,48 +209,45 @@ verify_gguf_file() {
 }
 
 ensure_default_models() {
-    info "Verificando modelos GGUF por defecto (es-grammar y qwen3.0-0.8b)..."
+    info "Verificando modelo GGUF por defecto (LFM3-1.7B-Q4_K_M)..."
     mkdir -p "${SCRIPT_DIR}/models"
 
-    local GRAMMAR_FILE="${SCRIPT_DIR}/models/es-grammar.gguf"
-    if verify_gguf_file "$GRAMMAR_FILE"; then
-        ok "Modelo gramatical verificado: models/es-grammar.gguf"
-    else
-        info "Descargando modelo por defecto: es-grammar.gguf..."
-        curl -L --progress-bar "$ES_GRAMMAR_URL" -o "${GRAMMAR_FILE}.part"
-        mv "${GRAMMAR_FILE}.part" "$GRAMMAR_FILE"
-        verify_gguf_file "$GRAMMAR_FILE" || fail "Integridad GGUF invalida en es-grammar.gguf"
-        ok "Descargado y verificado: es-grammar.gguf"
-    fi
-
-    local CHAT_FILE="${SCRIPT_DIR}/models/qwen3.0-0.8b.gguf"
+    local CHAT_FILE="${SCRIPT_DIR}/models/LFM3-1.7B-Q4_K_M.gguf"
     if verify_gguf_file "$CHAT_FILE"; then
-        ok "Modelo conversacional verificado: models/qwen3.0-0.8b.gguf"
+        ok "Modelo conversacional verificado: models/LFM3-1.7B-Q4_K_M.gguf"
     else
-        info "Descargando modelo por defecto: qwen3.0-0.8b.gguf..."
-        curl -L --progress-bar "$QWEN3_08B_URL" -o "${CHAT_FILE}.part"
+        info "Descargando modelo por defecto: LFM3-1.7B-Q4_K_M.gguf..."
+        curl -L --progress-bar "$LFM3_URL" -o "${CHAT_FILE}.part"
         mv "${CHAT_FILE}.part" "$CHAT_FILE"
-        verify_gguf_file "$CHAT_FILE" || fail "Integridad GGUF invalida en qwen3.0-0.8b.gguf"
-        ok "Descargado y verificado: qwen3.0-0.8b.gguf"
+        verify_gguf_file "$CHAT_FILE" || fail "Integridad GGUF invalida en LFM3-1.7B-Q4_K_M.gguf"
+        ok "Descargado y verificado: LFM3-1.7B-Q4_K_M.gguf"
     fi
 }
 
 install_files() {
     info "Instalando paquete completo en ${INSTALL_DIR}..."
 
+    if [ -f "${SCRIPT_DIR}/Makefile" ]; then
+        make -C "${SCRIPT_DIR}" all || warn "No se pudo compilar bin/kitsu-widget (motor Wayland C11)."
+    fi
+
     $SUDO mkdir -p "${INSTALL_DIR}/bin"
     $SUDO mkdir -p "${INSTALL_DIR}/lib/native"
     $SUDO mkdir -p "${INSTALL_DIR}/lib/skills"
+    $SUDO mkdir -p "${INSTALL_DIR}/lua"
+    $SUDO mkdir -p "${INSTALL_DIR}/assets/states"
+    $SUDO mkdir -p "${INSTALL_DIR}/assets/assistant"
     $SUDO mkdir -p "${INSTALL_DIR}/assets/sprites"
     $SUDO mkdir -p "${INSTALL_DIR}/assets/icons"
     $SUDO mkdir -p "${INSTALL_DIR}/models"
 
     # Copy Lua modules, C/C++ shared libs, and native llama.cpp libs
     $SUDO cp -r "${SCRIPT_DIR}/lib/"* "${INSTALL_DIR}/lib/"
+    $SUDO cp -r "${SCRIPT_DIR}/lua/"*.lua "${INSTALL_DIR}/lua/" 2>/dev/null || true
     ok "Modulos Lua + librerias C/C++ copiados."
 
     # Copy binaries
-    for b in kitsu kitsu-power kitsu-avatar kitsu-bin qwen-widget qwen-power qwen-avatar qwen-widget-bin llama-server; do
+    for b in kitsu kitsu-power kitsu-avatar kitsu-bin kitsu-widget qwen-widget qwen-power qwen-avatar qwen-widget-bin llama-server; do
         [ -f "${SCRIPT_DIR}/bin/${b}" ] && $SUDO cp "${SCRIPT_DIR}/bin/${b}" "${INSTALL_DIR}/bin/${b}"
     done
     $SUDO chmod 755 "${INSTALL_DIR}/bin/"*
@@ -323,9 +336,9 @@ verify_install() {
     [ -f "${INSTALL_DIR}/lib/main.lua" ]          || { warn "Falta lib/main.lua"; ((errors++)); }
     [ -f "${INSTALL_DIR}/lib/ai_engine.lua" ]     || { warn "Falta lib/ai_engine.lua"; ((errors++)); }
     [ -f "${INSTALL_DIR}/lib/model_manager.lua" ] || { warn "Falta lib/model_manager.lua"; ((errors++)); }
-    [ -f "${INSTALL_DIR}/assets/icon.png" ]        || { warn "Falta assets/icon.png"; ((errors++)); }
-    [ -f "${INSTALL_DIR}/models/es-grammar.gguf" ] || { warn "Falta models/es-grammar.gguf"; ((errors++)); }
-    [ -f "${INSTALL_DIR}/models/qwen3.0-0.8b.gguf" ] || { warn "Falta models/qwen3.0-0.8b.gguf"; ((errors++)); }
+    [ -f "${INSTALL_DIR}/lua/brain.lua" ]           || { warn "Falta lua/brain.lua"; ((errors++)); }
+    [ -f "${INSTALL_DIR}/assets/icon.png" ]          || { warn "Falta assets/icon.png"; ((errors++)); }
+    [ -f "${INSTALL_DIR}/models/LFM3-1.7B-Q4_K_M.gguf" ] || { warn "Falta models/LFM3-1.7B-Q4_K_M.gguf"; ((errors++)); }
 
     if [ "$errors" -eq 0 ]; then
         ok "Verificacion completa: 0 errores."
@@ -341,9 +354,9 @@ print_summary() {
     echo -e "  +================================================+${NC}"
     echo ""
     echo -e "  ${CYAN}Directorio:${NC}    ${INSTALL_DIR}/"
-    echo -e "  ${CYAN}Ejecutable:${NC}    ${INSTALL_DIR}/bin/kitsu"
-    echo -e "  ${CYAN}Motor IA:${NC}      llama.cpp embebido (presupuesto estricto <= 500 MB RAM)"
-    echo -e "  ${CYAN}Modelos:${NC}       es-grammar.gguf (Gramatica) | qwen3.0-0.8b.gguf (Chat)"
+    echo -e "  ${CYAN}Ejecutable:${NC}    ${INSTALL_DIR}/bin/kitsu (y bin/kitsu-widget)"
+    echo -e "  ${CYAN}Motor IA:${NC}      llama.cpp embebido (max 3 hilos, nice -n 15)"
+    echo -e "  ${CYAN}Modelo:${NC}        LFM3-1.7B-Q4_K_M.gguf (LiquidAI)"
     echo ""
 }
 

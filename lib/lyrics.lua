@@ -22,7 +22,7 @@ lyrics.last_fetch_id     = 0
 lyrics.on_line_change    = nil
 lyrics.on_hide           = nil
 
-local CACHE_DIR = (os.getenv("HOME") or ".") .. "/.cache/qwen-widget/lyrics"
+local CACHE_DIR = (os.getenv("XDG_CACHE_HOME") or ((os.getenv("HOME") or ".") .. "/.cache")) .. "/kitsu/lyrics"
 
 local function ensure_cache_dir()
     GLib.mkdir_with_parents(CACHE_DIR, 493) -- 0755
@@ -93,7 +93,7 @@ function lyrics.clean_song_info(raw_title, raw_artist)
     title = title:gsub("%s*%b[]", strip_tag)
 
     -- Strip Spotify "- Remastered 20xx" suffix
-    title = title:gsub("%s*%-%s*[Rr]emaster(ed)?.*$", "")
+    title = title:gsub("%s*%-%s*[Rr]emaster.*$", "")
     title = title:gsub("%s*%-%s*Topic$", "")
     title = title:gsub("%s*%-%s*YouTube Music$", "")
     title = title:gsub("%s*%-%s*Spotify$", "")
@@ -183,7 +183,7 @@ function lyrics.fetch_async(title, artist, duration, callback)
         "curl", "-s", "-m", "5", "--compressed", "-G",
         "--data-urlencode", "artist_name=" .. clean_a,
         "--data-urlencode", "track_name=" .. clean_t,
-        "-H", "User-Agent: QwenWidget/2.0 (PopOS; Hybrid C++/Lua)",
+        "-H", "User-Agent: KitsuWidget/3.0 (Linux; Hybrid C++/Lua)",
         "https://lrclib.net/api/get"
     }
     if duration and duration > 0 then
@@ -212,7 +212,7 @@ function lyrics.fetch_async(title, artist, duration, callback)
         local argv_search = {
             "curl", "-s", "-m", "5", "--compressed", "-G",
             "--data-urlencode", "q=" .. q,
-            "-H", "User-Agent: QwenWidget/2.0 (PopOS; Hybrid C++/Lua)",
+            "-H", "User-Agent: KitsuWidget/3.0 (Linux; Hybrid C++/Lua)",
             "https://lrclib.net/api/search"
         }
 
@@ -248,7 +248,7 @@ function lyrics.fetch_async(title, artist, duration, callback)
                 local argv_title = {
                     "curl", "-s", "-m", "5", "--compressed", "-G",
                     "--data-urlencode", "q=" .. clean_t,
-                    "-H", "User-Agent: QwenWidget/2.0 (PopOS; Hybrid C++/Lua)",
+                    "-H", "User-Agent: KitsuWidget/3.0 (Linux; Hybrid C++/Lua)",
                     "https://lrclib.net/api/search"
                 }
                 exec_async(argv_title, function(title_body)

@@ -2,11 +2,20 @@
 
 #include <ctype.h>
 #include <curl/curl.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
+
+extern char **environ;
 
 #define RAG_CACHE_CAP   64
 #define RAG_EXCERPT_MAX 600
@@ -24,8 +33,13 @@ struct rag_llm {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     bool running;
+    _Atomic bool stop_requested;
     bool has_pending;
     kitsu_ai_job_t pending;
+
+    pid_t llama_pid;
+    char base_dir[512];
+    char cache_dir[512];
 
     rag_cache_entry_t cache[RAG_CACHE_CAP];
     size_t cache_next;
@@ -37,6 +51,16 @@ typedef struct {
     size_t len;
     size_t cap;
 } curl_buf_t;
+
+static int curl_progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                            curl_off_t ultotal, curl_off_t ulnow) {
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    const rag_llm_t *r = clientp;
+    if (r && atomic_load(&r->stop_requested)) {
+        return 1;
+    }
+    return 0;
+}
 
 static size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
     size_t total = size * nmemb;
@@ -52,7 +76,7 @@ static size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata
     return size * nmemb;
 }
 
-static bool curl_http_get(const char *url, long timeout_ms, char *out, size_t out_cap) {
+static bool curl_http_get(const rag_llm_t *r, const char *url, long timeout_ms, char *out, size_t out_cap) {
     if (!url || !out || out_cap == 0) return false;
     out[0] = '\0';
 
@@ -63,11 +87,16 @@ static bool curl_http_get(const char *url, long timeout_ms, char *out, size_t ou
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "kitsu-widget/3.0 (PopOS; Pure-C)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "kitsu-widget/3.0 (Linux; Pure-C)");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1200L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    if (r) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_progress_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)r);
+    }
 
     CURLcode rc = curl_easy_perform(curl);
     long code = 0;
@@ -77,7 +106,7 @@ static bool curl_http_get(const char *url, long timeout_ms, char *out, size_t ou
     return (rc == CURLE_OK && code >= 200 && code < 300 && buf.len > 0);
 }
 
-static bool curl_http_post_json(const char *url, const char *json_body, long timeout_ms, char *out, size_t out_cap) {
+static bool curl_http_post_json(const rag_llm_t *r, const char *url, const char *json_body, long timeout_ms, char *out, size_t out_cap) {
     if (!url || !json_body || !out || out_cap == 0) return false;
     out[0] = '\0';
 
@@ -96,6 +125,11 @@ static bool curl_http_post_json(const char *url, const char *json_body, long tim
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1000L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    if (r) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_progress_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)r);
+    }
 
     CURLcode rc = curl_easy_perform(curl);
     long code = 0;
@@ -128,17 +162,56 @@ static void sanitize_tsv_value(const char *src, char *dst, size_t cap) {
     dst[di] = '\0';
 }
 
-static void load_disk_cache(rag_llm_t *r) {
-    const char *home = getenv("HOME");
-    if (!home || !home[0]) return;
-    char dir[512];
-    snprintf(dir, sizeof(dir), "%s/.cache", home);
-    mkdir(dir, 0755);
-    snprintf(dir, sizeof(dir), "%s/.cache/kitsu-widget", home);
-    mkdir(dir, 0755);
-    snprintf(r->disk_cache_path, sizeof(r->disk_cache_path), "%s/rag_cache.tsv", dir);
+static void ensure_dir_recursive(const char *dir_path) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", dir_path);
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0700);
+}
 
-    FILE *f = fopen(r->disk_cache_path, "r");
+static void cache_insert_entry(rag_llm_t *r, const char *key, const char *val, time_t ts) {
+    for (size_t i = 0; i < RAG_CACHE_CAP; i++) {
+        if (r->cache[i].key[0] != '\0' && strcmp(r->cache[i].key, key) == 0) {
+            sanitize_tsv_value(val, r->cache[i].value, sizeof(r->cache[i].value));
+            r->cache[i].ts = ts;
+            return;
+        }
+    }
+    rag_cache_entry_t *e = &r->cache[r->cache_next];
+    snprintf(e->key, sizeof(e->key), "%s", key);
+    sanitize_tsv_value(val, e->value, sizeof(e->value));
+    e->ts = ts;
+    r->cache_next = (r->cache_next + 1) % RAG_CACHE_CAP;
+}
+
+static void save_disk_cache_compact(rag_llm_t *r) {
+    if (!r->disk_cache_path[0]) return;
+    char tmp_path[560];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", r->disk_cache_path);
+    FILE *f = fopen(tmp_path, "w");
+    if (!f) return;
+
+    time_t now = time(NULL);
+    for (size_t i = 0; i < RAG_CACHE_CAP; i++) {
+        if (r->cache[i].key[0] != '\0' &&
+            r->cache[i].value[0] != '\0' &&
+            (now - r->cache[i].ts) <= RAG_TTL_SEC) {
+            fprintf(f, "%lld\t%s\t%s\n", (long long)r->cache[i].ts, r->cache[i].key, r->cache[i].value);
+        }
+    }
+    if (fclose(f) != 0 || rename(tmp_path, r->disk_cache_path) != 0) {
+        remove(tmp_path);
+    }
+}
+
+static void load_disk_cache_file(rag_llm_t *r, const char *path) {
+    FILE *f = fopen(path, "r");
     if (!f) return;
 
     time_t now = time(NULL);
@@ -157,13 +230,33 @@ static void load_disk_cache(rag_llm_t *r) {
         size_t vlen = strlen(val);
         while (vlen > 0 && (val[vlen - 1] == '\n' || val[vlen - 1] == '\r')) val[--vlen] = '\0';
 
-        rag_cache_entry_t *e = &r->cache[r->cache_next];
-        snprintf(e->key, sizeof(e->key), "%s", t1 + 1);
-        snprintf(e->value, sizeof(e->value), "%s", val);
-        e->ts = ts;
-        r->cache_next = (r->cache_next + 1) % RAG_CACHE_CAP;
+        cache_insert_entry(r, t1 + 1, val, ts);
     }
     fclose(f);
+}
+
+static void load_disk_cache(rag_llm_t *r) {
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && xdg[0]) {
+        snprintf(r->cache_dir, sizeof(r->cache_dir), "%s/kitsu", xdg);
+    } else if (home && home[0]) {
+        snprintf(r->cache_dir, sizeof(r->cache_dir), "%s/.cache/kitsu", home);
+    } else {
+        return;
+    }
+    ensure_dir_recursive(r->cache_dir);
+    snprintf(r->disk_cache_path, sizeof(r->disk_cache_path), "%.510s/rag_cache.tsv", r->cache_dir);
+
+    FILE *check = fopen(r->disk_cache_path, "r");
+    if (check) {
+        fclose(check);
+        load_disk_cache_file(r, r->disk_cache_path);
+    } else if (home && home[0]) {
+        char legacy[544];
+        snprintf(legacy, sizeof(legacy), "%s/.cache/kitsu-widget/rag_cache.tsv", home);
+        load_disk_cache_file(r, legacy);
+    }
 }
 
 static bool cache_lookup(rag_llm_t *r, const char *key, char *out, size_t cap) {
@@ -182,20 +275,8 @@ static bool cache_lookup(rag_llm_t *r, const char *key, char *out, size_t cap) {
 static void cache_store(rag_llm_t *r, const char *key, const char *val) {
     if (!key[0] || !val[0]) return;
     time_t now = time(NULL);
-
-    rag_cache_entry_t *e = &r->cache[r->cache_next];
-    snprintf(e->key, sizeof(e->key), "%s", key);
-    sanitize_tsv_value(val, e->value, sizeof(e->value));
-    e->ts = now;
-    r->cache_next = (r->cache_next + 1) % RAG_CACHE_CAP;
-
-    if (r->disk_cache_path[0]) {
-        FILE *f = fopen(r->disk_cache_path, "a");
-        if (f) {
-            fprintf(f, "%lld\t%s\t%s\n", (long long)now, e->key, e->value);
-            fclose(f);
-        }
-    }
+    cache_insert_entry(r, key, val, now);
+    save_disk_cache_compact(r);
 }
 
 static void clean_media_query(const char *src, char *dst, size_t cap) {
@@ -258,7 +339,7 @@ static void fetch_rag_context(rag_llm_t *r, const kitsu_ai_job_t *job, char *out
             snprintf(url, sizeof(url),
                      "https://lrclib.net/api/get?artist_name=%s&track_name=%s",
                      enc_artist, enc_track);
-            got = curl_http_get(url, 2500L, resp, 65536);
+            got = curl_http_get(r, url, 2500L, resp, 65536);
         }
         if (!got && (kitsu_now_ms() - t0) < 1500ULL) {
             char combined[512], enc_q[1024];
@@ -268,7 +349,7 @@ static void fetch_rag_context(rag_llm_t *r, const kitsu_ai_job_t *job, char *out
             snprintf(url, sizeof(url), "https://lrclib.net/api/search?q=%s", enc_q);
             long rem = 2500L - (long)(kitsu_now_ms() - t0);
             if (rem < 500L) rem = 500L;
-            got = curl_http_get(url, rem, resp, 65536);
+            got = curl_http_get(r, url, rem, resp, 65536);
         }
         if (got) {
             char *lyrics_buf = malloc(16384);
@@ -285,7 +366,7 @@ static void fetch_rag_context(rag_llm_t *r, const kitsu_ai_job_t *job, char *out
         char enc_q[512], url[1024];
         url_encode(clean_title, enc_q, sizeof(enc_q));
         snprintf(url, sizeof(url), "https://api.tvmaze.com/singlesearch/shows?q=%s", enc_q);
-        if (curl_http_get(url, 2500L, resp, 65536)) {
+        if (curl_http_get(r, url, 2500L, resp, 65536)) {
             char raw_sum[2048];
             if (json_extract_string(resp, "summary", raw_sum, sizeof(raw_sum))) {
                 strip_html_tags(raw_sum, out, out_cap);
@@ -295,7 +376,7 @@ static void fetch_rag_context(rag_llm_t *r, const kitsu_ai_job_t *job, char *out
             snprintf(url, sizeof(url), "https://es.wikipedia.org/api/rest_v1/page/summary/%s", enc_q);
             long rem = 2500L - (long)(kitsu_now_ms() - t0);
             if (rem < 500L) rem = 500L;
-            if (curl_http_get(url, rem, resp, 65536)) {
+            if (curl_http_get(r, url, rem, resp, 65536)) {
                 json_extract_string(resp, "extract", out, out_cap);
             }
         }
@@ -311,7 +392,7 @@ static void fetch_rag_context(rag_llm_t *r, const kitsu_ai_job_t *job, char *out
                      "https://api.duckduckgo.com/?q=%s&format=json&no_html=1&skip_disambig=1",
                      enc_q);
         }
-        if (curl_http_get(url, 2500L, resp, 65536)) {
+        if (curl_http_get(r, url, 2500L, resp, 65536)) {
             if (!json_extract_string(resp, "AbstractText", out, out_cap) || out[0] == '\0') {
                 if (!json_extract_string(resp, "extract", out, out_cap) || out[0] == '\0') {
                     json_extract_string(resp, "Text", out, out_cap);
@@ -322,7 +403,7 @@ static void fetch_rag_context(rag_llm_t *r, const kitsu_ai_job_t *job, char *out
             snprintf(url, sizeof(url), "https://es.wikipedia.org/api/rest_v1/page/summary/%s", enc_q);
             long rem = 2500L - (long)(kitsu_now_ms() - t0);
             if (rem < 500L) rem = 500L;
-            if (curl_http_get(url, rem, resp, 65536)) {
+            if (curl_http_get(r, url, rem, resp, 65536)) {
                 json_extract_string(resp, "extract", out, out_cap);
             }
         }
@@ -349,10 +430,232 @@ static void build_user_prompt_with_rag(const char *tmpl, const char *rag, char *
     snprintf(out + prefix_len, out_cap - prefix_len, "%s%s", rag_val, placeholder + 7);
 }
 
+static bool file_is_executable(const char *p) {
+    return p && p[0] && access(p, X_OK) == 0;
+}
+
+static bool file_is_regular(const char *p) {
+    if (!p || !p[0]) return false;
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void parse_local_llm_host_port(
+    const char *url,
+    char *host_out, size_t host_cap,
+    char *port_out, size_t port_cap
+) {
+    snprintf(host_out, host_cap, "127.0.0.1");
+    snprintf(port_out, port_cap, "9931");
+    if (!url || !url[0]) return;
+
+    const char *hp = strstr(url, "://");
+    hp = hp ? (hp + 3) : url;
+    const char *slash = strchr(hp, '/');
+    size_t span = slash ? (size_t)(slash - hp) : strlen(hp);
+    if (span == 0 || span >= host_cap) return;
+
+    const char *colon = memchr(hp, ':', span);
+    if (colon) {
+        size_t hlen = (size_t)(colon - hp);
+        if (hlen > 0 && hlen < host_cap) {
+            memcpy(host_out, hp, hlen);
+            host_out[hlen] = '\0';
+        }
+        long p = strtol(colon + 1, NULL, 10);
+        if (p > 0 && p < 65536) {
+            snprintf(port_out, port_cap, "%ld", p);
+        }
+    } else {
+        memcpy(host_out, hp, span);
+        host_out[span] = '\0';
+    }
+}
+
+static bool probe_llama_health(const rag_llm_t *r, const char *host, const char *port) {
+    char url[256], buf[256];
+    snprintf(url, sizeof(url), "http://%s:%s/health", host, port);
+    return curl_http_get(r, url, 450L, buf, sizeof(buf));
+}
+
+static void ensure_local_llama_server(rag_llm_t *r) {
+    if (atomic_load(&r->stop_requested)) return;
+    const char *no_auto = getenv("KITSU_NO_AUTO_LLAMA");
+    if (no_auto && no_auto[0] == '1') return;
+
+    const char *llm_url = getenv("KITSU_LLM_URL");
+    if (llm_url && llm_url[0] &&
+        strstr(llm_url, "127.0.0.1") == NULL &&
+        strstr(llm_url, "localhost") == NULL) {
+        return;
+    }
+
+    char host_str[128], port_str[16];
+    parse_local_llm_host_port(llm_url, host_str, sizeof(host_str), port_str, sizeof(port_str));
+
+    if (r->llama_pid > 0) {
+        int st = 0;
+        if (waitpid(r->llama_pid, &st, WNOHANG) == 0) {
+            return;
+        }
+        r->llama_pid = -1;
+    }
+
+    if (probe_llama_health(r, host_str, port_str)) {
+        return;
+    }
+
+    char bin_path[640] = "";
+    const char *env_bin = getenv("KITSU_LLAMA_BIN");
+    const char *bin_cands[4] = {
+        env_bin,
+        NULL,
+        "/opt/kitsu/bin/llama-server",
+        "/usr/local/bin/llama-server"
+    };
+    char local_bin[640];
+    snprintf(local_bin, sizeof(local_bin), "%s/bin/llama-server", r->base_dir);
+    bin_cands[1] = local_bin;
+
+    for (int i = 0; i < 4; i++) {
+        if (file_is_executable(bin_cands[i])) {
+            snprintf(bin_path, sizeof(bin_path), "%s", bin_cands[i]);
+            break;
+        }
+    }
+    if (!bin_path[0]) {
+        fprintf(stderr, "[kitsu-rag-llm] WARN: llama-server no encontrado en %s/bin/llama-server\n", r->base_dir);
+        return;
+    }
+
+    char model_path[640] = "";
+    const char *env_model = getenv("KITSU_LLAMA_MODEL");
+    char local_lfm3[640], local_lfm25[640];
+    snprintf(local_lfm3, sizeof(local_lfm3), "%s/models/LFM3-1.7B-Q4_K_M.gguf", r->base_dir);
+    snprintf(local_lfm25, sizeof(local_lfm25), "%s/models/LFM2.5-1.2B-Instruct-Q4_K_M.gguf", r->base_dir);
+    const char *model_cands[5] = {
+        env_model,
+        local_lfm3,
+        "/opt/kitsu/models/LFM3-1.7B-Q4_K_M.gguf",
+        local_lfm25,
+        "/opt/kitsu/models/LFM2.5-1.2B-Instruct-Q4_K_M.gguf"
+    };
+    for (int i = 0; i < 5; i++) {
+        if (file_is_regular(model_cands[i])) {
+            snprintf(model_path, sizeof(model_path), "%s", model_cands[i]);
+            break;
+        }
+    }
+    if (!model_path[0]) {
+        fprintf(stderr, "[kitsu-rag-llm] WARN: Modelo GGUF LFM3 no encontrado en %s/models/\n", r->base_dir);
+        return;
+    }
+
+    int threads = 3;
+    const char *env_thr = getenv("KITSU_LLAMA_THREADS");
+    if (env_thr && env_thr[0]) {
+        int t = atoi(env_thr);
+        if (t >= 1 && t <= 3) threads = t;
+        else if (t > 3) threads = 3;
+    }
+    char thr_str[16];
+    snprintf(thr_str, sizeof(thr_str), "%d", threads);
+
+    char ctx_str[32] = "2048";
+    const char *env_ctx = getenv("KITSU_LLAMA_CTX");
+    if (env_ctx && env_ctx[0]) {
+        snprintf(ctx_str, sizeof(ctx_str), "%s", env_ctx);
+    }
+
+    char log_path[560] = "";
+    if (r->cache_dir[0]) {
+        ensure_dir_recursive(r->cache_dir);
+        snprintf(log_path, sizeof(log_path), "%.510s/llama-server.log", r->cache_dir);
+    }
+    long max_fd_long = sysconf(_SC_OPEN_MAX);
+    int max_fd = (max_fd_long > 3 && max_fd_long < 1024) ? (int)max_fd_long : 1024;
+
+    const char *old_ld = getenv("LD_LIBRARY_PATH");
+    char ld_env[2048];
+    if (old_ld && old_ld[0]) {
+        snprintf(ld_env, sizeof(ld_env), "LD_LIBRARY_PATH=%s/lib/native:/opt/kitsu/lib/native:%s", r->base_dir, old_ld);
+    } else {
+        snprintf(ld_env, sizeof(ld_env), "LD_LIBRARY_PATH=%s/lib/native:/opt/kitsu/lib/native", r->base_dir);
+    }
+
+    size_t env_cnt = 0;
+    if (environ) {
+        while (environ[env_cnt] != NULL) env_cnt++;
+    }
+    char **envp = calloc(env_cnt + 2, sizeof(char *));
+    if (!envp) return;
+    size_t ei = 0;
+    if (environ) {
+        for (size_t i = 0; environ[i] != NULL; i++) {
+            if (strncmp(environ[i], "LD_LIBRARY_PATH=", 16) == 0) continue;
+            envp[ei++] = environ[i];
+        }
+    }
+    envp[ei++] = ld_env;
+    envp[ei] = NULL;
+
+    char *const argv_child[] = {
+        bin_path,
+        "-m", model_path,
+        "--host", host_str,
+        "--port", port_str,
+        "-c", ctx_str,
+        "-t", thr_str,
+        "-tb", thr_str,
+        "-b", "256",
+        "-ub", "128",
+        "-np", "1",
+        "--reasoning", "off",
+        "--reasoning-budget", "0",
+        "--no-warmup",
+        NULL
+    };
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        setpriority(PRIO_PROCESS, 0, 15);
+
+        int logfd = log_path[0]
+            ? open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600)
+            : open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (logfd >= 0) {
+            dup2(logfd, STDOUT_FILENO);
+            dup2(logfd, STDERR_FILENO);
+            if (logfd > STDERR_FILENO) close(logfd);
+        }
+        for (int fd = 3; fd < max_fd; fd++) {
+            close(fd);
+        }
+
+        execve(bin_path, argv_child, envp);
+        _exit(127);
+    }
+    free(envp);
+    if (pid > 0) {
+        r->llama_pid = pid;
+        fprintf(stderr,
+                "[kitsu-rag-llm] llama-server iniciado (pid=%d, model=%s, threads=%d, nice=15)\n",
+                (int)pid, model_path, threads);
+        for (int i = 0; i < 40 && !atomic_load(&r->stop_requested); i++) {
+            if (probe_llama_health(r, host_str, port_str)) break;
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 150000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+}
+
 static void *rag_llm_worker(void *arg) {
     rag_llm_t *r = arg;
     const char *llm_url = getenv("KITSU_LLM_URL");
     if (!llm_url || !llm_url[0]) llm_url = KITSU_LLAMA_DEFAULT_URL;
+
+    ensure_local_llama_server(r);
 
     while (true) {
         kitsu_ai_job_t job;
@@ -368,11 +671,15 @@ static void *rag_llm_worker(void *arg) {
         r->has_pending = false;
         pthread_mutex_unlock(&r->mu);
 
+        ensure_local_llama_server(r);
+        if (atomic_load(&r->stop_requested)) break;
+
         uint64_t t_start = kitsu_now_ms();
 
         char rag_excerpt[RAG_EXCERPT_MAX + 1];
         fetch_rag_context(r, &job, rag_excerpt, sizeof(rag_excerpt));
         bool rag_used = (rag_excerpt[0] != '\0');
+        if (atomic_load(&r->stop_requested)) break;
 
         char final_user[2048];
         build_user_prompt_with_rag(job.user_prompt, rag_excerpt, final_user, sizeof(final_user));
@@ -386,7 +693,7 @@ static void *rag_llm_worker(void *arg) {
             "{\"messages\":["
             "{\"role\":\"system\",\"content\":\"%s\"},"
             "{\"role\":\"user\",\"content\":\"%s\"}"
-            "],\"max_tokens\":45,\"temperature\":0.7,\"cache_prompt\":true,\"stream\":false}",
+            "],\"max_tokens\":50,\"temperature\":0.2,\"top_k\":50,\"repeat_penalty\":1.1,\"cache_prompt\":true,\"stream\":false}",
             esc_sys, esc_usr
         );
 
@@ -397,7 +704,7 @@ static void *rag_llm_worker(void *arg) {
         ev.data.ai.job_id = job.job_id;
         ev.data.ai.rag_used = rag_used;
 
-        if (llm_resp && curl_http_post_json(llm_url, payload, 6000L, llm_resp, 32768)) {
+        if (llm_resp && curl_http_post_json(r, llm_url, payload, 20000L, llm_resp, 32768)) {
             if (json_extract_nested_content(llm_resp, ev.data.ai.text, sizeof(ev.data.ai.text))) {
                 ev.data.ai.ok = true;
             } else {
@@ -406,7 +713,7 @@ static void *rag_llm_worker(void *arg) {
             }
         } else {
             ev.data.ai.ok = false;
-            snprintf(ev.data.ai.error, sizeof(ev.data.ai.error), "llama-server desconectado o timeout (6s)");
+            snprintf(ev.data.ai.error, sizeof(ev.data.ai.error), "llama-server desconectado o timeout (20s)");
         }
         free(llm_resp);
 
@@ -419,11 +726,13 @@ static void *rag_llm_worker(void *arg) {
     return NULL;
 }
 
-rag_llm_t *rag_llm_start(kitsu_queue_t *q) {
+rag_llm_t *rag_llm_start(kitsu_queue_t *q, const char *base_dir) {
     rag_llm_t *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
     r->queue = q;
     r->running = true;
+    r->llama_pid = -1;
+    snprintf(r->base_dir, sizeof(r->base_dir), "%s", (base_dir && base_dir[0]) ? base_dir : ".");
     pthread_mutex_init(&r->mu, NULL);
     pthread_cond_init(&r->cv, NULL);
     load_disk_cache(r);
@@ -448,11 +757,30 @@ void rag_llm_submit(rag_llm_t *r, const kitsu_ai_job_t *job) {
 
 void rag_llm_stop(rag_llm_t *r) {
     if (!r) return;
+    atomic_store(&r->stop_requested, true);
     pthread_mutex_lock(&r->mu);
     r->running = false;
     pthread_cond_signal(&r->cv);
     pthread_mutex_unlock(&r->mu);
     pthread_join(r->thread, NULL);
+    if (r->llama_pid > 0) {
+        kill(r->llama_pid, SIGTERM);
+        for (int i = 0; i < 40; i++) {
+            int st = 0;
+            if (waitpid(r->llama_pid, &st, WNOHANG) == r->llama_pid) {
+                r->llama_pid = -1;
+                break;
+            }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 25000000L };
+            nanosleep(&ts, NULL);
+        }
+        if (r->llama_pid > 0) {
+            kill(r->llama_pid, SIGKILL);
+            int st = 0;
+            waitpid(r->llama_pid, &st, 0);
+            r->llama_pid = -1;
+        }
+    }
     pthread_cond_destroy(&r->cv);
     pthread_mutex_destroy(&r->mu);
     free(r);

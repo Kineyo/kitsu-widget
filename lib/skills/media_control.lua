@@ -36,7 +36,13 @@ function skill.run(args, callback)
             return false
         end)
     elseif act == "play" or act == "pause" or act == "play_pause" or act == "toggle" then
-        mpris.play_pause()
+        local handlers = {
+            play       = mpris.play,
+            pause      = mpris.pause,
+            play_pause = mpris.play_pause,
+            toggle     = mpris.play_pause,
+        }
+        handlers[act]()
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, function()
             mpris.refresh()
             callback(true, string.format("[Media] Estado: %s (**%s**)", mpris.track.status, mpris.track.title or "N/A"))

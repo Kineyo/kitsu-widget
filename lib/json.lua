@@ -36,22 +36,37 @@ local function decode_string(s, i)
             elseif esc == 'f'  then parts[#parts+1] = '\f'
             elseif esc == 'u'  then
                 local hex = s:sub(i+1, i+4)
-                local cp = tonumber(hex, 16)
+                local cp = (#hex == 4) and tonumber(hex, 16) or nil
+                i = i + 4
                 if cp then
+                    -- Handle UTF-16 surrogate pairs
+                    if cp >= 0xD800 and cp <= 0xDBFF and s:sub(i+1, i+2) == "\\u" then
+                        local hex2 = s:sub(i+3, i+6)
+                        local lo = (#hex2 == 4) and tonumber(hex2, 16) or nil
+                        if lo and lo >= 0xDC00 and lo <= 0xDFFF then
+                            cp = 0x10000 + ((cp - 0xD800) * 0x400) + (lo - 0xDC00)
+                            i = i + 6
+                        end
+                    end
                     if cp < 0x80 then
                         parts[#parts+1] = string.char(cp)
                     elseif cp < 0x800 then
                         parts[#parts+1] = string.char(
                             0xC0 + math.floor(cp / 64),
                             0x80 + (cp % 64))
-                    else
+                    elseif cp < 0x10000 then
                         parts[#parts+1] = string.char(
                             0xE0 + math.floor(cp / 4096),
                             0x80 + math.floor((cp % 4096) / 64),
                             0x80 + (cp % 64))
+                    elseif cp <= 0x10FFFF then
+                        parts[#parts+1] = string.char(
+                            0xF0 + math.floor(cp / 262144),
+                            0x80 + math.floor((cp % 262144) / 4096),
+                            0x80 + math.floor((cp % 4096) / 64),
+                            0x80 + (cp % 64))
                     end
                 end
-                i = i + 4
             end
             i = i + 1
         else
@@ -122,7 +137,11 @@ decode_value = function(s, i)
         -- number
         local num_str = s:match("^-?%d+%.?%d*[eE]?[+-]?%d*", i)
         if num_str then
-            return tonumber(num_str), i + #num_str
+            local val = tonumber(num_str)
+            if val == nil and num_str:find("%.") then
+                val = tonumber((num_str:gsub("%.", ",")))
+            end
+            return val, i + #num_str
         end
     end
     error("json: unexpected character '" .. c .. "' at position " .. i)
@@ -143,9 +162,14 @@ local encode_value  -- forward
 local function encode_string(s)
     s = s:gsub('\\', '\\\\')
          :gsub('"', '\\"')
+         :gsub('\b', '\\b')
+         :gsub('\f', '\\f')
          :gsub('\n', '\\n')
          :gsub('\r', '\\r')
          :gsub('\t', '\\t')
+         :gsub("[%z\1-\31]", function(c)
+             return string.format("\\u%04x", string.byte(c))
+         end)
     return '"' .. s .. '"'
 end
 
@@ -154,7 +178,11 @@ encode_value = function(v)
     if v == json.null then return "null"
     elseif t == "nil"     then return "null"
     elseif t == "boolean" then return tostring(v)
-    elseif t == "number"  then return tostring(v)
+    elseif t == "number"  then
+        if v ~= v or v == math.huge or v == -math.huge then
+            return "null"
+        end
+        return (tostring(v):gsub(",", "."))
     elseif t == "string"  then return encode_string(v)
     elseif t == "table"   then
         -- Detect array vs object: array if sequential integer keys 1..n

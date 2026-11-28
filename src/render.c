@@ -53,10 +53,12 @@ static inline void blend_pixel(uint32_t *dst, uint32_t src) {
 
 static void state_accent(kitsu_state_t st, uint8_t *r, uint8_t *g, uint8_t *b) {
     switch (st) {
-    case STATE_MUSIC:    *r = 236; *g = 93;  *b = 163; break;
-    case STATE_THINKING: *r = 245; *g = 158; *b = 11;  break;
-    case STATE_TALKING:  *r = 56;  *g = 189; *b = 248; break;
-    default:             *r = 139; *g = 92;  *b = 246; break;
+    case STATE_MUSIC:
+    case STATE_MUSIC_CODING: *r = 236; *g = 93;  *b = 163; break;
+    case STATE_VIDEO:        *r = 99;  *g = 102; *b = 241; break;
+    case STATE_CODING:       *r = 16;  *g = 185; *b = 129; break;
+    case STATE_TALKING:      *r = 56;  *g = 189; *b = 248; break;
+    default:                 *r = 139; *g = 92;  *b = 246; break;
     }
 }
 
@@ -140,29 +142,6 @@ static void draw_glyph(uint32_t *buf, int sw, int sh, int gx, int gy, uint32_t c
                 if (px >= 0 && px < sw) {
                     blend_pixel(&buf[py * sw + px], col);
                 }
-            }
-        }
-    }
-}
-
-static void draw_soft_dot(uint32_t *buf, int sw, int sh, float cx, float cy, float rad, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    int x0 = (int)floorf(cx - rad - 1.0f), x1 = (int)ceilf(cx + rad + 1.0f);
-    int y0 = (int)floorf(cy - rad - 1.0f), y1 = (int)ceilf(cy + rad + 1.0f);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= sw) x1 = sw - 1;
-    if (y1 >= sh) y1 = sh - 1;
-
-    for (int y = y0; y <= y1; y++) {
-        for (int x = x0; x <= x1; x++) {
-            float dx = (float)x + 0.5f - cx;
-            float dy = (float)y + 0.5f - cy;
-            float d = sqrtf(dx * dx + dy * dy);
-            if (d <= rad + 0.8f) {
-                float cov = (d <= rad - 0.5f) ? 1.0f : (rad + 0.8f - d) / 1.3f;
-                if (cov < 0.0f) cov = 0.0f;
-                uint8_t alpha = (uint8_t)((float)a * cov);
-                blend_pixel(&buf[y * sw + x], premul(r, g, b, alpha));
             }
         }
     }
@@ -280,6 +259,8 @@ static assistant_pose_t compute_assistant_pose(
     kitsu_state_t state,
     uint64_t anim_time_ms,
     const kitsu_anim_seq_t *seq,
+    bool is_talking,
+    float extra_lift_y,
     bool has_blink
 ) {
     assistant_pose_t pose = {
@@ -296,44 +277,96 @@ static assistant_pose_t compute_assistant_pose(
         pose.frame_idx = (int)((anim_time_ms / (uint64_t)dur) % (uint64_t)seq->frame_count);
     }
 
-    if (state == STATE_IDLE && has_blink) {
-        if ((anim_time_ms % 4200ULL) < 140ULL) {
+    bool in_physics = (state == STATE_DRAGGED || state == STATE_FALLING || state == STATE_WALKING);
+    if (!in_physics && !is_talking && has_blink) {
+        if ((anim_time_ms % 3600ULL) >= 3400ULL && (anim_time_ms % 3600ULL) <= 3530ULL) {
             pose.use_blink = true;
         }
     }
 
     float t = (float)anim_time_ms * 0.001f;
     switch (state) {
-    case STATE_IDLE: {
-        float s = 0.5f - 0.5f * cosf(t * 1.9635f); /* ~3.2 s smooth breath */
+    case STATE_DRAGGED: {
+        float swing = sinf(t * 7.5f) * 5.0f;
+        pose.offset_x = swing;
+        pose.offset_y = extra_lift_y;
+        pose.scale_x = 0.94f;
+        pose.scale_y = 1.06f;
+        break;
+    }
+    case STATE_FALLING: {
+        float shake = sinf(t * 22.0f) * 2.0f;
+        pose.offset_x = shake;
+        pose.offset_y = extra_lift_y;
+        pose.scale_x = 0.92f;
+        pose.scale_y = 1.08f;
+        break;
+    }
+    case STATE_WALKING: {
+        float step = sinf(t * 11.0f);
+        pose.offset_x = step * 3.0f;
+        pose.offset_y = -fabsf(step) * 6.5f;
+        pose.scale_x = 1.0f + step * 0.02f;
+        pose.scale_y = 1.0f - fabsf(step) * 0.03f;
+        break;
+    }
+    case STATE_MUSIC:
+    case STATE_MUSIC_CODING: {
+        float b = fabsf(sinf(t * 6.28318f));
+        pose.offset_y = -9.0f * b;
+        pose.scale_y = 1.0f + 0.042f * b - 0.020f * (1.0f - b);
+        pose.scale_x = 1.0f - 0.022f * b + 0.015f * (1.0f - b);
+        pose.offset_x = 3.5f * sinf(t * 3.14159f);
+        break;
+    }
+    case STATE_VIDEO:
+    case STATE_COLLAB_LAPTOP: {
+        float s = 0.5f - 0.5f * cosf(t * 1.5f);
+        pose.scale_y = 1.0f + 0.012f * s;
+        pose.scale_x = 1.0f - 0.006f * s;
+        pose.offset_y = -1.5f * s;
+        break;
+    }
+    case STATE_CODING: {
+        pose.offset_x = sinf(t * 14.0f) * 1.2f;
+        pose.offset_y = -2.0f;
+        pose.scale_y = 1.012f;
+        break;
+    }
+    case STATE_COLLAB_PHONE: {
+        float s = 0.5f - 0.5f * cosf(t * 2.0f);
+        pose.offset_y = -2.0f * s;
+        pose.offset_x = 1.2f * sinf(t * 1.2f);
+        break;
+    }
+    case STATE_COLLAB_BOOK: {
+        float s = 0.5f - 0.5f * cosf(t * 1.2f);
+        pose.offset_y = -1.5f * s;
+        pose.scale_y = 1.0f + 0.010f * s;
+        break;
+    }
+    case STATE_TALKING: {
+        float syl = 0.5f + 0.5f * sinf(t * 18.0f) * (0.6f + 0.4f * sinf(t * 4.3f));
+        pose.offset_y = -5.5f * syl;
+        pose.scale_y = 1.0f + 0.030f * syl;
+        pose.scale_x = 1.0f - 0.015f * syl;
+        break;
+    }
+    case STATE_IDLE:
+    default: {
+        float s = 0.5f - 0.5f * cosf(t * 1.9635f);
         pose.scale_y = 1.0f + 0.018f * s;
         pose.scale_x = 1.0f - 0.008f * s;
         pose.offset_y = -2.0f * s;
         break;
     }
-    case STATE_MUSIC: {
-        float b = fabsf(sinf(t * 6.28318f)); /* ~120 BPM bounce */
-        pose.offset_y = -10.0f * b;
-        pose.scale_y = 1.0f + 0.045f * b - 0.025f * (1.0f - b);
-        pose.scale_x = 1.0f - 0.025f * b + 0.020f * (1.0f - b);
-        pose.offset_x = 4.0f * sinf(t * 3.14159f);
-        break;
     }
-    case STATE_THINKING: {
-        pose.offset_y = -6.0f - 5.0f * sinf(t * 2.8f);
-        pose.offset_x = 3.0f * cosf(t * 1.4f);
-        pose.scale_y = 1.0f + 0.012f * cosf(t * 2.8f);
-        break;
-    }
-    case STATE_TALKING: {
-        float syl = 0.5f + 0.5f * sinf(t * 18.0f) * (0.6f + 0.4f * sinf(t * 4.3f));
-        pose.offset_y = -6.5f * syl;
-        pose.scale_y = 1.0f + 0.035f * syl;
-        pose.scale_x = 1.0f - 0.018f * syl;
-        break;
-    }
-    default:
-        break;
+
+    if (is_talking && !in_physics && state != STATE_TALKING) {
+        float talk_mod = 0.5f + 0.5f * sinf(t * 16.0f);
+        pose.offset_y -= 4.0f * talk_mod;
+        pose.scale_y += 0.025f * talk_mod;
+        pose.scale_x -= 0.012f * talk_mod;
     }
 
     return pose;
@@ -471,6 +504,8 @@ void render_compose_frame(
     kitsu_state_t state,
     int widget_frame_idx,
     uint64_t anim_time_ms,
+    bool is_talking,
+    float extra_lift_y,
     bool bubble_visible,
     const char *bubble_text,
     kitsu_rect_t *out_sprite_rect,
@@ -486,7 +521,10 @@ void render_compose_frame(
     if (mode == MODE_WIDGET) {
         const int sp_sz = KITSU_WIDGET_SPRITE_SIZE;
         int sx = surf_w - sp_sz;
-        int sy = surf_h - sp_sz;
+        int lift_px = (int)lroundf(extra_lift_y);
+        int sy = surf_h - sp_sz + lift_px;
+        if (sy < 0) sy = 0;
+        if (sy > surf_h - sp_sz) sy = surf_h - sp_sz;
 
         if (out_sprite_rect) {
             out_sprite_rect->x = sx;
@@ -519,14 +557,33 @@ void render_compose_frame(
 
     /* MODE_ASSISTANT */
     const kitsu_anim_seq_t *seq = &assets->assistant[si];
-    assistant_pose_t pose = compute_assistant_pose((kitsu_state_t)si, anim_time_ms, seq, assets->has_blink);
+    bool state_has_blink = assets->has_state_blink[si] || (si == STATE_IDLE && assets->has_blink);
+    assistant_pose_t pose = compute_assistant_pose(
+        (kitsu_state_t)si, anim_time_ms, seq, is_talking, extra_lift_y, state_has_blink
+    );
 
     const kitsu_anim_frame_t *rest_fr = (seq->frame_count > 0) ? &seq->frames[0] : NULL;
     const kitsu_anim_frame_t *draw_fr = rest_fr;
-    if (pose.use_blink && assets->assistant_blink.pixels) {
-        draw_fr = &assets->assistant_blink;
-    } else if (seq->frame_count > 0 && pose.frame_idx >= 0 && pose.frame_idx < seq->frame_count) {
+    if (seq->frame_count > 0 && pose.frame_idx >= 0 && pose.frame_idx < seq->frame_count) {
         draw_fr = &seq->frames[pose.frame_idx];
+    }
+
+    bool in_physics = (si == STATE_DRAGGED || si == STATE_FALLING || si == STATE_WALKING);
+    if (is_talking && !in_physics) {
+        bool open_mouth = ((anim_time_ms % 220ULL) < 110ULL);
+        if (open_mouth) {
+            if (assets->has_state_talking[si] && assets->assistant_talkings[si].pixels) {
+                draw_fr = &assets->assistant_talkings[si];
+            } else if (assets->assistant[STATE_TALKING].frame_count > 0) {
+                draw_fr = &assets->assistant[STATE_TALKING].frames[0];
+            }
+        }
+    } else if (pose.use_blink) {
+        if (assets->has_state_blink[si] && assets->assistant_blinks[si].pixels) {
+            draw_fr = &assets->assistant_blinks[si];
+        } else if (assets->has_blink && assets->assistant_blink.pixels) {
+            draw_fr = &assets->assistant_blink;
+        }
     }
 
     int rest_w = (rest_fr && rest_fr->w > 0) ? rest_fr->w : KITSU_ASSISTANT_MAX_W;
@@ -553,16 +610,18 @@ void render_compose_frame(
         out_sprite_rect->h = rh > 0 ? rh : 0;
     }
 
-    float lift = 1.0f + pose.offset_y * 0.025f;
-    if (lift < 0.45f) lift = 0.45f;
+    float lift = 1.0f + pose.offset_y * 0.018f;
+    if (lift < 0.25f) lift = 0.25f;
     if (lift > 1.0f) lift = 1.0f;
-    float shadow_rx = (float)rest_w * 0.34f;
-    if (shadow_rx < 28.0f) shadow_rx = 28.0f;
-    draw_ground_shadow(
-        dst_pixels, surf_w, surf_h,
-        base_cx + pose.offset_x * 0.5f, base_bottom + 2.0f,
-        shadow_rx, 7.0f, 82.0f * lift
-    );
+    float shadow_rx = (float)rest_w * 0.34f * lift;
+    if (shadow_rx < 14.0f) shadow_rx = 14.0f;
+    if (si != STATE_FALLING) {
+        draw_ground_shadow(
+            dst_pixels, surf_w, surf_h,
+            base_cx + pose.offset_x * 0.5f, base_bottom + 2.0f,
+            shadow_rx, 7.0f * lift, 82.0f * lift
+        );
+    }
 
     if (draw_fr) {
         blit_scaled_premul(
@@ -570,18 +629,6 @@ void render_compose_frame(
             base_cx + pose.offset_x, base_bottom + pose.offset_y,
             pose.scale_x, pose.scale_y
         );
-    }
-
-    if (state == STATE_THINKING && !bubble_visible) {
-        float t = (float)anim_time_ms * 0.005f;
-        for (int i = 0; i < 3; i++) {
-            float phase = sinf(t - (float)i * 0.9f);
-            float pulse = 0.5f + 0.5f * phase;
-            float dot_x = (float)sx_rest + 14.0f + (float)i * 11.0f;
-            float dot_y = (float)sy_rest + 18.0f - 3.0f * pulse;
-            uint8_t da = (uint8_t)(120.0f + 125.0f * pulse);
-            draw_soft_dot(dst_pixels, surf_w, surf_h, dot_x, dot_y, 3.2f, 245, 158, 11, da);
-        }
     }
 
     if (bubble_visible && bubble_text && bubble_text[0] != '\0') {

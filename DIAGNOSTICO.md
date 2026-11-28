@@ -1,5 +1,22 @@
 # Diagnóstico Técnico de Arquitectura y Fallos (`kitsu-widget`)
 
+## Estado de Resolución (Actualizado: 2026-11-28 — v3.0.0)
+
+| Hallazgo de la Auditoría (2026-11-26 / 2026-11-28) | Estado | Solución Implementada |
+| :--- | :--- | :--- |
+| Auditoría Extrema P0/P1 (Inyección shell, RCE `/bash`, fugas Wayland, data races C11/C++17, CI/CD, empaquetado) | **Resuelto** | Eliminado `bash -c` en Lua/skills, confirmación modal en `tool:bash`, tokens por `curl -K -` stdin y `0600` atómico, Zip Slip/path traversal bloqueados, CORS/tokens/timeouts en `sensor_premid.c`, `_Atomic bool` + `CURLOPT_XFERINFOFUNCTION` en C11, `toplevel_ctx_t`/UAF y detección `wl_output` en `wayland_ui.c`, `bilerp_premul_argb` en `png_loader.c`, `LC_NUMERIC=C` + `json.lua` estricto + `make test` (`test_c11` + `test_lua`). |
+| Sin `zwlr_layer_shell_v1` / ejecución forzada en XWayland | **Resuelto** | Motor nativo C11 (`src/wayland_ui.c`) en capa `OVERLAY` + puente GTK3 (`src/kitsu_layer_shell.c`, `lib/wayland_layer.lua`) y detección Wayland en `run.sh` / `bin/kitsu`. |
+| Sin *click-through* (`wl_surface_set_input_region`) | **Resuelto** | `update_input_region()` en `src/wayland_ui.c` restringe entrada al rectángulo del personaje y la burbuja visible. |
+| Desajuste de argumentos en `qwen_native.llama_ensure` | **Resuelto** | Corregido en `lib/ai_engine.lua` (7 argumentos), alineado puerto `9931`, límite <= 3 núcleos y `nice -n 15`, más fallback directo vía `Gio.Subprocess`. |
+| Faltaba arranque automático / modelo moderno | **Resuelto** | `bin/llama-server` compilado desde `llama.cpp` con soporte `lfm3`, modelo `models/LFM3-1.7B-Q4_K_M.gguf`, gestionado por `src/rag_llm.c` y `lib/ai_engine.lua`. |
+| Bloqueos D-Bus síncronos y alto consumo de polling | **Resuelto** | En el motor C11, `src/sensor_mpris.c` usa `sd-bus` event-driven en hilo dedicado y `src/main.c` multiplexa con `poll()` + `eventfd` + `timerfd`. |
+| Compilación en host sin `pkg-config` ni `-dev` globales | **Resuelto** | `Makefile` detecta sysroot local en `build/sysroot` y compila `build/lua/liblua.a` estática para generar `bin/kitsu-widget` y `lib/kitsu_layer_shell.so`. |
+| Modelo Qwen3 emitía `<think>` y UI mostraba `"Pensando..."` | **Resuelto** | Migrado a `LiquidAI/LFM3-1.7B` con `--reasoning off --reasoning-budget 0` y eliminados todos los textos/puntos `"Pensando..."`. |
+
+---
+
+## Auditoría Histórica (2026-11-26)
+
 **Fecha de auditoría:** 2026-11-26  
 **Entorno verificado:** Pop!_OS 24.04 Linux `7.2.15-76070215-generic` (`x86_64`, 8 hilos CPU, 15 GiB RAM), Wayland (`WAYLAND_DISPLAY=wayland-1`), escritorio **COSMIC v1.11.0** (`XDG_CURRENT_DESKTOP=COSMIC`, `XDG_SESSION_TYPE=wayland`).  
 **Capacidades verificadas en el compositor Wayland en vivo:** `zwlr_layer_shell_v1 v5`, `wl_compositor v5`, `wl_shm v2`, `wl_seat v9`, `ext_foreign_toplevel_list_v1 v1`, `zcosmic_toplevel_info_v1 v3`.

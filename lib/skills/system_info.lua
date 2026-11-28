@@ -34,7 +34,7 @@ function skill.run(args, callback)
                 ms.total_rss_mb or 0,
                 ms.widget_rss_mb or 0,
                 ms.llama_rss_mb or 0,
-                ms.budget_mb or 500,
+                ms.budget_mb or (tonumber(os.getenv("KITSU_RAM_BUDGET_MB")) or 1600),
                 ms.within_budget and "OK" or "EXCEDIDO"
             )
         end
@@ -82,8 +82,10 @@ function skill.run(args, callback)
                 lines[#lines + 1] = "  * " .. d
             end
         end
+        local os_rel = base.read_file("/etc/os-release") or ""
+        local os_name = os_rel:match('PRETTY_NAME="([^"]+)"') or "Linux"
         local kernel = (base.read_file("/proc/sys/kernel/osrelease") or ""):gsub("%s+", "")
-        lines[#lines + 1] = "- **OS:** Pop!_OS / Linux (Kernel " .. kernel .. ")"
+        lines[#lines + 1] = "- **OS:** " .. os_name .. " (Kernel " .. kernel .. ")"
         local res = table.concat(lines, "\n")
         lines = nil
         callback(true, res)

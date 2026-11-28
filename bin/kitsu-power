@@ -35,10 +35,35 @@ notify() {
     fi
 }
 
+KITSU_RUN_DIR="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/kitsu"
+KITSU_LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/kitsu"
+mkdir -p "$KITSU_RUN_DIR" "$KITSU_LOG_DIR" && chmod 700 "$KITSU_RUN_DIR" "$KITSU_LOG_DIR" 2>/dev/null || true
+
+pid_alive() {
+    local pf="$1"
+    [ -f "$pf" ] || return 1
+    local pid
+    pid="$(cat "$pf" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
+stop_pid_file() {
+    local pf="$1"
+    if [ -f "$pf" ]; then
+        local pid
+        pid="$(cat "$pf" 2>/dev/null || true)"
+        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pf"
+    fi
+}
+
 is_running() {
     systemctl --user is-active kitsu.service >/dev/null 2>&1 || \
     systemctl --user is-active qwen-widget.service >/dev/null 2>&1 || \
-    pgrep -f "lua.*main.lua" >/dev/null 2>&1
+    pid_alive "$KITSU_RUN_DIR/kitsu-widget.pid" || \
+    pid_alive "$KITSU_RUN_DIR/kitsu-gtk.pid"
 }
 
 start_widget() {
@@ -49,24 +74,28 @@ start_widget() {
     notify "Kitsu" "[INICIANDO] Activando Kitsu Desktop AI..."
     systemctl --user start kitsu.service 2>/dev/null || \
     systemctl --user start qwen-widget.service 2>/dev/null || \
-    nohup "${KITSU_DIR}/bin/kitsu" >/tmp/kitsu.log 2>&1 &
+    nohup "${KITSU_DIR}/bin/kitsu" >"${KITSU_LOG_DIR}/kitsu.log" 2>&1 &
 }
 
 stop_widget() {
     notify "Kitsu" "[DETENIENDO] Apagando Kitsu y liberando memoria..."
     systemctl --user stop kitsu.service 2>/dev/null || true
     systemctl --user stop qwen-widget.service 2>/dev/null || true
-    pkill -f "lua.*main.lua" 2>/dev/null || true
-    pkill -f "llama-server.*18080" 2>/dev/null || true
+    stop_pid_file "$KITSU_RUN_DIR/kitsu-widget.pid"
+    stop_pid_file "$KITSU_RUN_DIR/kitsu-gtk.pid"
+    pkill -TERM -x kitsu-widget 2>/dev/null || true
+    pkill -TERM -x llama-server 2>/dev/null || true
 }
 
 restart_widget() {
     notify "Kitsu" "[REINICIANDO] Recargando Kitsu..."
     systemctl --user restart kitsu.service 2>/dev/null || \
     systemctl --user restart qwen-widget.service 2>/dev/null || {
-        pkill -f "lua.*main.lua" 2>/dev/null || true
+        stop_pid_file "$KITSU_RUN_DIR/kitsu-widget.pid"
+        stop_pid_file "$KITSU_RUN_DIR/kitsu-gtk.pid"
+        pkill -TERM -x kitsu-widget 2>/dev/null || true
         sleep 0.35
-        nohup "${KITSU_DIR}/bin/kitsu" >/tmp/kitsu.log 2>&1 &
+        nohup "${KITSU_DIR}/bin/kitsu" >"${KITSU_LOG_DIR}/kitsu.log" 2>&1 &
     }
 }
 

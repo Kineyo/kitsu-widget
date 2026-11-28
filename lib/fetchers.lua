@@ -39,7 +39,8 @@ function fetchers.get_backend_status()
     if qwen_native and qwen_native.get_memory_stats then
         local ms = qwen_native.get_memory_stats()
         if ms and ms.total_rss_mb then
-            mem_str = string.format(" | RAM Total: %.0f MB / 500 MB", ms.total_rss_mb)
+            local budget = tonumber(os.getenv("KITSU_RAM_BUDGET_MB")) or 1600
+            mem_str = string.format(" | RAM Total: %.0f MB / %.0f MB", ms.total_rss_mb, budget)
         end
     end
     if provider == "cloud" then
@@ -49,8 +50,8 @@ function fetchers.get_backend_status()
             mem_str)
     end
     return string.format("[Motor Local llama.cpp] Chat: %s | Gramatica: %s%s",
-        config.chat_model or "qwen3.0-0.8b.gguf",
-        config.grammar_model or "es-grammar.gguf",
+        config.chat_model or "LFM3-1.7B-Q4_K_M.gguf",
+        config.grammar_model or "LFM3-1.7B-Q4_K_M.gguf",
         mem_str)
 end
 
@@ -62,7 +63,7 @@ local tech_tips = {
     "[Multimedia] Clic central en la burbuja abre el reproductor YT Music / Spotify",
     "[Chat IA] Usa /sys para ver diagnostico de hardware y memoria del widget",
     "[Gramatica] Selecciona cualquier texto con el cursor para corregir al instante",
-    "[Privacidad] Inferencia local embebida con llama.cpp y presupuesto <= 500 MB RAM",
+    "[Privacidad] Inferencia local embebida con llama.cpp y memoria acotada",
     function() return fetchers.get_backend_status() end,
 }
 
@@ -178,20 +179,22 @@ local function update_crypto()
 end
 
 local function update_forex()
+    local target_ccy = (config.FOREX_CURRENCY and #config.FOREX_CURRENCY >= 3)
+        and config.FOREX_CURRENCY:upper() or "MXN"
     curl_async(config.FOREX_URL or "https://open.er-api.com/v6/latest/USD", function(body)
         local ok_d, d = pcall(json.decode, body)
-        if ok_d and d and d.rates and d.rates.MXN then
-            local usd_mxn = d.rates.MXN
-            fetchers.data.forex_usd = string.format("[Divisas] USD: $%.2f MXN", usd_mxn)
-            if d.rates.EUR then
-                local eur_mxn = usd_mxn / d.rates.EUR
-                fetchers.data.forex_eur = string.format("[Divisas] EUR: $%.2f MXN", eur_mxn)
+        if ok_d and d and d.rates and d.rates[target_ccy] then
+            local usd_ccy = d.rates[target_ccy]
+            fetchers.data.forex_usd = string.format("[Divisas] USD: $%.2f %s", usd_ccy, target_ccy)
+            if d.rates.EUR and target_ccy ~= "EUR" then
+                local eur_ccy = usd_ccy / d.rates.EUR
+                fetchers.data.forex_eur = string.format("[Divisas] EUR: $%.2f %s", eur_ccy, target_ccy)
             end
         else
-            curl_async("https://api.frankfurter.app/latest?from=USD&to=MXN", function(fb)
+            curl_async("https://api.frankfurter.app/latest?from=USD&to=" .. target_ccy, function(fb)
                 local ok_f, fd = pcall(json.decode, fb)
-                if ok_f and fd and fd.rates and fd.rates.MXN then
-                    fetchers.data.forex_usd = string.format("[Divisas] USD: $%.2f MXN", fd.rates.MXN)
+                if ok_f and fd and fd.rates and fd.rates[target_ccy] then
+                    fetchers.data.forex_usd = string.format("[Divisas] USD: $%.2f %s", fd.rates[target_ccy], target_ccy)
                 end
             end)
         end
@@ -276,7 +279,7 @@ function fetchers.get_random_fact()
         if fetchers.data.forex_usd then return fetchers.data.forex_usd end
         if fetchers.data.crypto_btc then return fetchers.data.crypto_btc end
         if fetchers.data.weather then return fetchers.data.weather end
-        return fetchers.data.clock or "[Qwen Widget] En linea"
+        return fetchers.data.clock or "[Kitsu Widget] En linea"
     end
 
     local pick = candidates[math.random(1, #candidates)]

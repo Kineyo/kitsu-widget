@@ -8,7 +8,7 @@ Esta carpeta (`assets/states/`) almacena las imágenes PNG con transparencia del
 
 ---
 
-## 💻 Consola de Modificación de Estados (Prompts Base)
+## Consola de Modificación de Estados (Prompts Base)
 
 Usa la imagen base original de tu personaje como referencia (`avatar.png` o tu diseño de base) e introduce estos comandos en tu generador de imágenes o asistente de edición (ChatGPT / Midjourney Image-to-Image / ControlNet / Stable Diffusion / Gemini):
 
@@ -99,7 +99,12 @@ kitsu-gen --image-ref ./7_coding.png --prompt "Modifica este personaje programan
 
 ---
 
-## ⚡ Estados Especiales de Física
+## Estados Especiales de Física
+
+> **Activación en ambos motores (`bin/kitsu-widget` y `lib/widget.lua`):** Al **tocar** o **mantener presionado** el botón izquierdo del ratón sobre Kitsu, entra de inmediato al estado `dragged` (se alza y balancea). Al soltar, cae por gravedad (`falling`) y camina de regreso a su esquina (`walking`).
+>
+> **Orden de carga:** `KITSU_STATES_DIR` -> `KITSU_ASSISTANT_DIR` -> `assets/states/` -> `~/.config/kitsu/states/`.
+> **Metadatos (`anim.json`):** Permite ajustar `fps`, `idle_static_ms`, `music_ms`, `video_ms`, `coding_ms`, `music_coding_ms`, `collab_laptop_ms`, `collab_phone_ms`, `collab_book_ms`, `dragged_ms`, `falling_ms`, `walking_ms` y `max_height`.
 
 ### 7. Siendo Arrastrada (`dragged.png`)
 ```bash
@@ -118,27 +123,27 @@ kitsu-gen --image-ref ./avatar.png --prompt "Modifica este personaje para que es
 
 ---
 
-## 📌 Tabla de Archivos y Correspondencia
+## Tabla de Archivos y Correspondencia
 
 | Archivo | Estado del Motor | Condición de Activación |
 | :--- | :--- | :--- |
 | `1_music.png` | `music` | Reproduciendo música en YouTube Music / Spotify |
-| `1_1_music_blink.png` | `music_blink` | Parpadeo automático cada 3-4 segundos con música |
-| `1_2_music_talking.png` | `music_talking` | Cuando el modelo IA habla o manda mensajes con música |
-| `2_video.png` | `video` | Reproductor de video activo (`mpv`, `vlc`, etc.) |
+| `1_1_music_blink.png` | `music_blink` | Parpadeo automático cada ~3.6 segundos con música |
+| `1_2_music_talking.png` | `music_talking` | Cuando el modelo IA habla o muestra burbuja con música |
+| `2_video.png` | `video` | Reproductor de video o streaming activo (`mpv`, `vlc`, YouTube, Netflix, etc.) |
 | `2_1_video_blink.png` | `video_blink` | Parpadeo automático viendo video |
 | `2_2_video_talking.png` | `video_talking` | IA hablando mientras hay video |
-| `4_static.png` | `idle_static` | En reposo / sin actividad |
+| `4_static.png` | `idle` / `idle_static` | En reposo / sin actividad |
 | `4_1_static_blink.png` | `idle_static_blink` | Parpadeo natural disociando |
-| `5_1_collab_laptop.png` | `collab_laptop` | Rotación de descanso ocioso (laptop) |
+| `5_1_collab_laptop.png` | `collab_laptop` | Rotación de descanso ocioso (laptop) o Google Colab |
 | `5_2_collab_phone.png` | `collab_phone` | Rotación de descanso ocioso (celular) |
 | `5_3_collab_book.png` | `collab_book` | Rotación de descanso ocioso (libro) |
-| `6_music_coding.png` | `music_coding` | Música reproduciéndose + editor abierto (`code`, `nvim`) |
+| `6_music_coding.png` | `music_coding` | Música reproduciéndose + editor abierto (`code`, `nvim`, etc.) |
 | `6_1_music_coding_blink.png` | `music_coding_blink` | Parpadeo al escuchar música y programar |
 | `6_2_music_coding_talking.png` | `music_coding_talking` | IA hablando mientras escucha música y programa |
 | `7_coding.png` | `coding` | Editor de código activo sin música |
 | `7_1_coding_blink.png` | `coding_blink` | Parpadeo al programar |
 | `7_2_coding_talking.png` | `coding_talking` | IA hablando al programar |
-| `dragged.png` | `dragged` | Al mantener presionado el ratón y arrastrar |
+| `dragged.png` | `dragged` | Al tocar, mantener presionado o arrastrar con clic izquierdo |
 | `falling.png` | `falling` | Al soltar el clic y caer por gravedad |
 | `walking.png` | `walking` | Caminata automática hacia la esquina inferior |

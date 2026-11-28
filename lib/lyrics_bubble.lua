@@ -125,7 +125,7 @@ local function draw_bubble(self, cr)
     local ty = current_ty or math.floor(h / 2)
     local t = math.max(0, math.min(1, current_opacity))
 
-    local ease_scale = math.max(0.01, 1 - math.pow(1 - t, 3))
+    local ease_scale = math.max(0.01, 1 - (1 - t) ^ 3)
     cr:save()
     cr:translate(tx, ty)
     cr:scale(ease_scale, ease_scale)

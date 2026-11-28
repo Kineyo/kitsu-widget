@@ -18,8 +18,15 @@ dbus.on_notify    = nil     -- callback set by widget
 ----------------------------------------------------------------------
 -- Clear the badge after NOTIF_TIMEOUT_MS
 ----------------------------------------------------------------------
+local badge_timer_id = nil
+
 local function schedule_badge_clear()
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, config.NOTIF_TIMEOUT_MS, function()
+    if badge_timer_id then
+        pcall(GLib.source_remove, badge_timer_id)
+        badge_timer_id = nil
+    end
+    badge_timer_id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, config.NOTIF_TIMEOUT_MS, function()
+        badge_timer_id = nil
         dbus.has_badge = false
         dbus.notification = nil
         if dbus.on_notify then dbus.on_notify() end

@@ -1,89 +1,58 @@
-# Notas de Lanzamiento / Release Notes: Kitsu Desktop AI & Media Suite v2.4.1
+# Notas de Lanzamiento / Release Notes: Kitsu Desktop AI & Media Suite
 
-**Versión:** `v2.4.1`  
-**Fecha:** Noviembre 2026  
-**Arquitectura:** Híbrida Lua 5.3 + C/C++17 Nativo  
-**Plataformas soportadas:** Linux (Pop!_OS, Debian/Ubuntu, Arch Linux), Windows (x64), macOS (Apple Silicon / Intel)  
+**Versión actual:** `v3.0.0` (Noviembre 2026)  
+**Arquitectura:** Dual — Motor Nativo Wayland C11 + Suite Híbrida Lua 5.3 / GTK3  
 **Licencia:** MIT  
 **Repositorio Oficial:** [https://github.com/Kineyo/kitsu-widget](https://github.com/Kineyo/kitsu-widget)
 
 ---
 
-## 🚀 Resumen Ejecutivo
+## v3.0.0 (Noviembre 2026)
 
-La versión **2.4.1** de **Kitsu Desktop AI & Media Suite** consolida la transición completa a la arquitectura modular de temas, personalización estética sin ramas separadas, robustecimiento integral de seguridad en ejecución de subprocesos y un pipeline de entrega continua (CI/CD) multiplataforma en GitHub Actions.
+### 0. Endurecimiento de Seguridad, Estabilidad C11/C++17 y Suite de Pruebas
+- **Cero inyecciones `bash -c`:** `lib/text_popup.lua` y los skills (`screenshot`, `web_search`, `app_launch`) usan `Gio.Subprocess` vectorizado con `STDIN_PIPE`/`Gio.SubprocessLauncher`; `tool:bash` queda desactivado por defecto (`bash = false`) y exige diálogo modal de confirmación explícita; los prompts y payloads HTTP de `lib/ai_engine.lua` pasan por `curl -K -` (`data-raw`) vía `stdin`.
+- **Protección de credenciales y rutas:** Creación atómica `0600` para `secrets.json`, bloqueo de *path traversal* en `theme_manager.lua`, validación anti-Zip-Slip en dos fases (`unzip -Z1` + `unzip -Zl`) en `theme_downloader.lua` y CORS/tokens/timeouts estrictos en `sensor_premid.c`.
+- **Motor C11 y C++17:** Corrección de fuga/UAF en `wayland_ui.c`, soporte dinámico de escala HiDPI/`wl_output` y detección de ventana activa en Sway/Hyprland/Niri, escalado pre-multiplicado en `png_loader.c`, `_Atomic bool` + `CURLOPT_XFERINFOFUNCTION` + `LD_LIBRARY_PATH` en sensores/RAG, seguridad `async-signal-safe` en `fork()` (`qwen_native.cpp`), historial `/clear` unificado y verificación automatizada (`make test`).
 
-Esta versión introduce el nuevo motor central de temas (`theme_manager.lua`), el tema temático cyber-noir inspirado en Serial Experiments Lain (*Lain // NAVI Copland OS*), el nuevo tema predeterminado *Titanium Slate (Profesional)*, conmutación en caliente entre Modo Claro y Oscuro con contraste tipográfico estricto, selector de esquinas rectas vs redondeadas, y el descargador asíncrono seguro de temas.
+### 1. Motor Nativo Wayland C11 (`bin/kitsu-widget`)
+- **Layer-Shell Nativo (`zwlr_layer_shell_v1`):** Renderizado en capa `OVERLAY` (o `TOP` vía `KITSU_LAYER=top`) con doble buffer `wl_shm` ARGB8888 y *click-through* estricto (`wl_surface_set_input_region`).
+- **Puente GTK3 Wayland (`lib/kitsu_layer_shell.so`):** Integra las ventanas de la suite Lua/GTK3 directamente sobre `zwlr_layer_shell_v1` con soporte de arrastre sincronizado por *frame callback*.
+- **Sensores Event-Driven:** Monitor MPRIS2 por `sd-bus` (`src/sensor_mpris.c`), seguimiento de ventana activa Wayland (`ext-foreign-toplevel-list-v1` / `zcosmic_toplevel_info_v1` / `zwlr_foreign_toplevel_manager_v1`), puente navegador PreMiD en `127.0.0.1:9932/event` (`src/sensor_premid.c`) y RAG en vivo (`src/rag_llm.c`).
+- **Cerebro Lua Embebido (`lua/brain.lua`):** Recarga en caliente con `SIGHUP` y cambio de modo en vivo con `SIGUSR1`.
 
----
+### 2. Integración de `llama.cpp` + `LiquidAI/LFM3-1.7B`
+- **Compilación de `llama.cpp` con soporte `lfm3`:** Binario estático `bin/llama-server` compilado desde la rama principal de `ggml-org/llama.cpp` compatible con la arquitectura tri-híbrida `LFM3`.
+- **Modelo por defecto:** `LiquidAI/LFM3-1.7B-GGUF` (`models/LFM3-1.7B-Q4_K_M.gguf`, ~1.1 GB) servido en el puerto unificado `127.0.0.1:9931` para ambos motores.
+- **Control de CPU y Prioridad:** Límite estricto de **máximo 3 núcleos** (`-t 3 -tb 3`) y prioridad **`nice -n 15`** en `scripts/start_llama_liquid.sh`, `src/rag_llm.c`, `src/qwen_native.cpp` y `lib/ai_engine.lua`, además de `PR_SET_PDEATHSIG` para evitar procesos huérfanos.
 
-## 🌟 Novedades Principales de la Versión 2.4.1
+### 3. Eliminación de "Pensando..." y Razonamiento Oculto
+- Se eliminaron todos los textos `"Pensando..."`, puntos animados y transiciones al estado `thinking` en ambos motores.
+- `llama-server` se ejecuta con `--reasoning off --reasoning-budget 0` para que `LFM3-1.7B` genere respuestas directas en `message.content` con menor latencia.
 
-### 1. Sistema Dinámico de Temas y Personas (`themes/`)
-* **Temas Modulares sin Branches ni Forks:**
-  * El widget ahora carga dinámicamente temas empaquetados en `themes/<id>/` y temas de usuario en `~/.config/kitsu/themes/<id>/`.
-  * Cascada de resolución de recursos inteligente: tema activo de usuario → tema activo del sistema → tema default → recursos globales base.
-* **Tema Predeterminado: Titanium Slate (Profesional):**
-  * Paleta de grises neutros grafito y obsidiana, diseñada para entornos de productividad profesional sin saturación de colores.
-* **Tema Temático: Lain // NAVI (Copland OS):**
-  * Inspirado en la estética cyber-noir de *Serial Experiments Lain* y las interfaces Copland OS.
-  * Paleta monocromática estricta en escala de grises, blanco y negro sin neones estridentes.
-  * Avatar estilizado de Lain y tipografía monoespaciada/pixelada retro.
-* **Plantilla para Desarrolladores (`themes/template/`):**
-  * Incluye `theme.json`, `style.css` y `README.md` exhaustivamente comentados para guiar la creación y distribución de nuevos temas.
-* **Descargador Asíncrono de Temas (`lib/theme_downloader.lua`):**
-  * Permite descargar e instalar temas en formato `.zip` de forma transparente sin congelar la interfaz gráfica GTK3.
-
----
-
-### 2. Contraste de Color y Conmutador Claro / Oscuro
-* **Garantía de Alto Contraste:**
-  * **Modo Oscuro:** Texto renderizado en blanco puro (`#FFFFFF`, `1.0, 1.0, 1.0`).
-  * **Modo Claro:** Texto renderizado en negro puro (`#000000`, `0.0, 0.0, 0.0`).
-* **Conmutación Instantánea:**
-  * Botones dedicados en la pestaña de Configuración y en la barra de estado superior para alternar modos en tiempo real.
-* **Compatibilidad GTK3 Limpia:**
-  * Se eliminaron todas las directivas `!important` (no soportadas en GTK 3.0 CSS) y se aislaron las clases de estilo (`.chat-text`, `.chat-entry`, `.tab-btn`) para evitar colisiones visuales.
+### 4. Física de Alzado al Tocar y Animaciones Completas (`assets/states/`)
+- **Alzado inmediato:** Al tocar o mantener presionado el botón izquierdo sobre Kitsu, pasa al instante a `STATE_DRAGGED` (`dragged.png`) elevándose y balanceándose bajo el cursor; al soltar cae por gravedad (`falling.png`) y camina de regreso (`walking.png`).
+- **Estados contextuales completos:** Soporte en ambos motores para `1_music`, `2_video`, `4_static`, `5_1_collab_laptop`, `5_2_collab_phone`, `5_3_collab_book`, `6_music_coding`, `7_coding`, además de sus variantes `*_blink.png` (parpadeo natural) y `*_talking.png` (habla sincronizada).
+- **Modo `assistant` por defecto** en ambas configuraciones iniciales.
 
 ---
 
-### 3. Geometría de Ventanas y Personalizador de Avatar
-* **Selector de Esquinas Rectas vs Redondeadas:**
-  * Permite a los usuarios elegir entre el diseño moderno de bordes curvos o bordes rectos (ideal para temas industriales o retro como NAVI).
-* **Personalizador de Avatar 1:1 (`lib/avatar_customizer.lua`):**
-  * Diálogo nativo para seleccionar cualquier imagen local, con recorte centrado automático a relación de aspecto 1:1 e interpolación bilineal de alta calidad.
+## v2.4.1 (Noviembre 2026)
 
----
+### Resumen Ejecutivo
 
-### 4. Auditoría de Seguridad y Endurecimiento
-* **Cero Rutas Absolutas Hardcoded:**
-  * Se erradicaron todas las ocurrencias de rutas estáticas (`/home/alex`), resolviendo dinámicamente las rutas a través de variables de entorno y metadatos de depuración (`debug.getinfo`).
-* **Eliminación de Vulnerabilidades de Inyección en Subprocesos:**
-  * Se eliminó el uso de `bash -c` con interpolación de cadenas para la descarga de temas, gestión de capturas y notificaciones.
-  * Toda ejecución externa utiliza ahora llamadas vectorizadas con `Gio.Subprocess.new` pasando listas de argumentos independientes.
-  * Sanitización estricta por expresiones regulares en parámetros de habilidades (`app_launch.lua` y `theme_downloader.lua`).
-* **Protección de Credenciales Cloud:**
-  * El archivo `secrets.json` se almacena con permisos POSIX restrictivos `0600` gestionados directamente por el sistema de archivos GIO.
+La versión **2.4.1** consolidó el motor modular de temas, personalización estética sin ramas separadas, endurecimiento de seguridad en subprocesos y pipeline CI/CD multiplataforma en GitHub Actions.
 
----
+### Novedades de la Versión 2.4.1
 
-### 5. Motor de Inferencia Local Embebido y Multimedia
-* **Independencia de Ollama:** `llama-server` embebido con cuantización agresiva KV cache (`q4_0`) y ventana compacta de contexto para operar estrictamente bajo el límite de **500 MB de RAM**.
-* **Mini-Reproductor MPRIS2 y Karaoke LRC:** Sincronización en tiempo real de letras para Spotify y YouTube Music con desplazamiento suave.
-
----
-
-## 📦 Pipeline Multiplataforma y Artefactos de Lanzamiento
-
-El flujo automatizado de **GitHub Actions** (`.github/workflows/release.yml`) compila y empaqueta nativamente Kitsu para las siguientes plataformas:
-
-| Plataforma | Formato de Paquete | Destino / Salida |
-| :--- | :--- | :--- |
-| **Debian / Ubuntu / Pop!_OS** | `.deb` nativo | `kitsu_2.4.1_amd64.deb` |
-| **Linux Universal** | Tarball portable `.tar.gz` | `kitsu-2.4.1-linux-x86_64.tar.gz` |
-| **Arch Linux** | Pacman package `.pkg.tar.zst` | `kitsu-2.4.1-1-x86_64.pkg.tar.zst` |
-| **Windows x64** | Instalador ejecutable NSIS | `Kitsu-2.4.1-Setup-x64.exe` |
-| **Windows Portable** | Archivo `.zip` portable | `kitsu-2.4.1-windows-x64.zip` |
-| **macOS (Universal / Apple Silicon)** | Imagen de disco `.dmg` | `Kitsu-2.4.1-macOS.dmg` |
-
-Cada compilación genera de forma automática sus correspondientes sumas de verificación criptográficas `SHA256SUMS.txt`.
+1. **Sistema Dinámico de Temas (`themes/`):**
+   - Carga dinámica de temas en `themes/<id>/` y `~/.config/kitsu/themes/<id>/`.
+   - Incluye tema predeterminado (`default`), tema cyber-noir `navi_lain` y plantilla `template/`.
+   - Descargador asíncrono de temas `.zip` (`lib/theme_downloader.lua`).
+2. **Contraste y Conmutador Claro / Oscuro:**
+   - Alto contraste estricto en modos claro y oscuro con conmutación en caliente desde la UI.
+3. **Geometría y Personalizador de Avatar (`lib/avatar_customizer.lua`):**
+   - Selector de esquinas rectas vs redondeadas y recorte 1:1 automático de avatar personalizado.
+4. **Endurecimiento de Seguridad:**
+   - Eliminación de rutas absolutas heredadas y de `bash -c` con interpolación de cadenas; uso vectorizado de `Gio.Subprocess.new` y permisos `0600` para `secrets.json`.
+5. **Empaquetado Multiplataforma:**
+   - Flujo en `.github/workflows/release.yml` y `packaging/` para `.deb`, `.tar.gz`, Arch Linux, Windows NSIS y macOS `.dmg`.

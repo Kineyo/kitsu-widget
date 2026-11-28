@@ -34,8 +34,8 @@ function skill.run(args, callback)
 
     if act == "send" and payload then
         local req_body = {
-            agent     = config.AGENT_NAME or "OpenClaw-Qwen",
-            version   = config.AGENT_VERSION or "2.0-native",
+            agent     = config.AGENT_NAME or "Kitsu",
+            version   = config.AGENT_VERSION or "3.0.0-native",
             timestamp = os.time(),
             payload   = payload,
         }

@@ -22,6 +22,20 @@ typedef struct {
     char bubble_text[512];
     uint64_t bubble_expire_ms;
     bool dirty;
+    /* Touch/hold lift, gravity fall & walk-back physics */
+    bool is_lifted;
+    bool release_pending;
+    uint64_t lift_start_ms;
+    float lift_y;
+    bool is_falling;
+    uint64_t fall_start_ms;
+    int fall_from_bottom;
+    float fall_from_lift_y;
+    bool is_walking;
+    uint64_t walk_start_ms;
+    uint64_t walk_dur_ms;
+    int walk_from_right;
+    bool physics_fast_timer;
     char base_dir[PATH_MAX];
     kitsu_config_t cfg;
     kitsu_assets_t *assets;
@@ -75,6 +89,7 @@ static kitsu_mode_t apply_mode(app_ctx_t *app, kitsu_mode_t new_mode, bool persi
         wayland_ui_resize(app->ui, w, h);
     }
     if (app->tfd >= 0) {
+        app->physics_fast_timer = false;
         configure_timer(app->tfd, ms);
     }
 
@@ -273,6 +288,7 @@ int main(int argc, char **argv) {
     kitsu_queue_t queue;
     if (kitsu_queue_init(&queue) != 0) {
         fprintf(stderr, "[kitsu] ERROR: No se pudo crear eventfd\n");
+        curl_global_cleanup();
         close(sig_fd);
         return 1;
     }
@@ -280,6 +296,7 @@ int main(int argc, char **argv) {
     kitsu_assets_t *assets = calloc(1, sizeof(*assets));
     if (!assets) {
         kitsu_queue_destroy(&queue);
+        curl_global_cleanup();
         close(sig_fd);
         return 1;
     }
@@ -296,6 +313,7 @@ int main(int argc, char **argv) {
         assets_destroy(assets);
         free(assets);
         kitsu_queue_destroy(&queue);
+        curl_global_cleanup();
         close(sig_fd);
         return 1;
     }
@@ -308,6 +326,7 @@ int main(int argc, char **argv) {
         assets_destroy(assets);
         free(assets);
         kitsu_queue_destroy(&queue);
+        curl_global_cleanup();
         close(sig_fd);
         return 1;
     }
@@ -323,7 +342,7 @@ int main(int argc, char **argv) {
 
     sensor_mpris_t *mpris = sensor_mpris_start(&queue);
     sensor_premid_t *premid = sensor_premid_start(&queue, premid_port);
-    rag_llm_t *rag_llm = rag_llm_start(&queue);
+    rag_llm_t *rag_llm = rag_llm_start(&queue, app.base_dir);
     app.rag_llm = rag_llm;
     app.anim_start_ms = kitsu_now_ms();
 
@@ -354,15 +373,23 @@ int main(int argc, char **argv) {
 
     /* Initial frame draw */
     if (wayland_ui_is_configured(ui)) {
-        wayland_ui_present(ui, app.assets, app.mode, app.state, app.frame_idx, 0, app.bubble_visible, app.bubble_text);
-        app.dirty = false;
+        if (wayland_ui_present(
+                ui, app.assets, app.mode, app.state, app.frame_idx, 0,
+                app.bubble_visible, app.lift_y, app.bubble_visible, app.bubble_text)) {
+            app.dirty = false;
+        }
     }
 
     int wl_fd = wayland_ui_fd(ui);
     bool running = true;
     uint64_t last_lua_tick_ms = 0;
+    uint64_t last_widget_flip_ms = 0;
 
     while (running) {
+        if (wayland_ui_is_closed(ui)) {
+            fprintf(stderr, "[kitsu] Superficie layer-shell cerrada por el compositor.\n");
+            break;
+        }
         while (wayland_ui_prepare_read(ui) != 0) {
             wayland_ui_dispatch_pending(ui);
         }
@@ -412,6 +439,35 @@ int main(int argc, char **argv) {
             kitsu_queue_drain_efd(&queue);
             kitsu_event_t ev;
             while (kitsu_queue_pop(&queue, &ev)) {
+                if (ev.type == EVT_CLICK && ev.data.click.button == 1 && !ev.data.click.on_bubble) {
+                    uint64_t now = kitsu_now_ms();
+                    if (ev.data.click.pressed) {
+                        app.is_falling = false;
+                        app.is_walking = false;
+                        app.is_lifted = true;
+                        app.release_pending = false;
+                        app.lift_start_ms = now;
+                        if (app.mode == MODE_WIDGET && !app.physics_fast_timer) {
+                            app.physics_fast_timer = true;
+                            configure_timer(app.tfd, 50);
+                        }
+                        app.dirty = true;
+                    } else if (app.is_lifted) {
+                        if (now - app.lift_start_ms < 220ULL) {
+                            app.release_pending = true;
+                        } else {
+                            int mr = 16, mb = 20;
+                            wayland_ui_get_margins(ui, &mr, &mb);
+                            app.is_lifted = false;
+                            app.release_pending = false;
+                            app.is_falling = true;
+                            app.fall_start_ms = now;
+                            app.fall_from_bottom = mb;
+                            app.fall_from_lift_y = app.lift_y;
+                            app.dirty = true;
+                        }
+                    }
+                }
                 lua_bridge_on_event(lua, &ev);
             }
         }
@@ -423,9 +479,61 @@ int main(int argc, char **argv) {
 
             uint64_t now = kitsu_now_ms();
             if (app.mode == MODE_WIDGET) {
-                app.frame_idx ^= 1;
+                if (last_widget_flip_ms == 0 || (now - last_widget_flip_ms) >= (uint64_t)KITSU_WIDGET_FRAME_MS) {
+                    last_widget_flip_ms = now;
+                    app.frame_idx ^= 1;
+                }
             }
             app.dirty = true;
+
+            if (app.is_lifted) {
+                float p = (float)(now - app.lift_start_ms) / 140.0f;
+                if (p > 1.0f) p = 1.0f;
+                app.lift_y = -42.0f * (1.0f - (1.0f - p) * (1.0f - p));
+                if (app.release_pending && (now - app.lift_start_ms >= 220ULL)) {
+                    int mr = 16, mb = 20;
+                    wayland_ui_get_margins(ui, &mr, &mb);
+                    app.is_lifted = false;
+                    app.release_pending = false;
+                    app.is_falling = true;
+                    app.fall_start_ms = now;
+                    app.fall_from_bottom = mb;
+                    app.fall_from_lift_y = app.lift_y;
+                }
+            } else if (app.is_falling) {
+                float t = (float)(now - app.fall_start_ms) / 320.0f;
+                if (t >= 1.0f) {
+                    int mr = 16, mb = 20;
+                    wayland_ui_get_margins(ui, &mr, &mb);
+                    wayland_ui_set_margins(ui, mr, 20);
+                    app.lift_y = 0.0f;
+                    app.is_falling = false;
+                    app.is_walking = true;
+                    app.walk_start_ms = now;
+                    app.walk_from_right = mr;
+                    int dist = abs(mr - 16);
+                    uint64_t dur = (uint64_t)dist * 3ULL;
+                    if (dur < 450ULL) dur = 450ULL;
+                    if (dur > 1400ULL) dur = 1400ULL;
+                    app.walk_dur_ms = dur;
+                } else {
+                    float g = t * t;
+                    int mr = 16, mb = 20;
+                    wayland_ui_get_margins(ui, &mr, &mb);
+                    int new_b = app.fall_from_bottom + (int)((20 - app.fall_from_bottom) * g);
+                    if (new_b != mb) wayland_ui_set_margins(ui, mr, new_b);
+                    app.lift_y = app.fall_from_lift_y * (1.0f - g);
+                }
+            } else if (app.is_walking) {
+                float t = (float)(now - app.walk_start_ms) / (float)app.walk_dur_ms;
+                if (t >= 1.0f) {
+                    wayland_ui_set_margins(ui, 16, 20);
+                    app.is_walking = false;
+                } else {
+                    int new_r = app.walk_from_right + (int)((16 - app.walk_from_right) * t);
+                    wayland_ui_set_margins(ui, new_r, 20);
+                }
+            }
 
             if (app.bubble_visible && app.bubble_expire_ms > 0 && now >= app.bubble_expire_ms) {
                 app.bubble_visible = false;
@@ -433,19 +541,35 @@ int main(int argc, char **argv) {
                 app.bubble_expire_ms = 0;
             }
 
-            if (app.mode == MODE_WIDGET || last_lua_tick_ms == 0 || (now - last_lua_tick_ms) >= 250ULL) {
-                last_lua_tick_ms = now;
-                lua_bridge_on_tick(lua, now);
+            if (app.mode == MODE_WIDGET && app.physics_fast_timer &&
+                !app.is_lifted && !app.is_falling && !app.is_walking) {
+                app.physics_fast_timer = false;
+                configure_timer(app.tfd, KITSU_WIDGET_FRAME_MS);
+            }
+
+            if (app.mode != MODE_WIDGET || !app.physics_fast_timer || last_lua_tick_ms == 0 || (now - last_lua_tick_ms) >= 250ULL) {
+                if (app.mode == MODE_WIDGET && !app.physics_fast_timer) {
+                    last_lua_tick_ms = now;
+                    lua_bridge_on_tick(lua, now);
+                } else if (last_lua_tick_ms == 0 || (now - last_lua_tick_ms) >= 250ULL) {
+                    last_lua_tick_ms = now;
+                    lua_bridge_on_tick(lua, now);
+                }
             }
         }
 
         if (app.dirty && wayland_ui_is_configured(ui)) {
             uint64_t anim_time_ms = kitsu_now_ms() - app.anim_start_ms;
-            wayland_ui_present(
-                ui, app.assets, app.mode, app.state, app.frame_idx,
-                anim_time_ms, app.bubble_visible, app.bubble_text
-            );
-            app.dirty = false;
+            kitsu_state_t eff_state = app.state;
+            if (app.is_lifted) eff_state = STATE_DRAGGED;
+            else if (app.is_falling) eff_state = STATE_FALLING;
+            else if (app.is_walking) eff_state = STATE_WALKING;
+            bool eff_talking = app.bubble_visible && !app.is_lifted && !app.is_falling && !app.is_walking;
+            if (wayland_ui_present(
+                    ui, app.assets, app.mode, eff_state, app.frame_idx,
+                    anim_time_ms, eff_talking, app.lift_y, app.bubble_visible, app.bubble_text)) {
+                app.dirty = false;
+            }
         }
     }
 

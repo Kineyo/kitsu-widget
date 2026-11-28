@@ -40,7 +40,7 @@ chat.model_label      = nil
 chat.ram_label        = nil
 chat.provider_btn     = nil
 chat.on_invoke_bubble = nil
-chat.on_state_change  = nil -- function("chatting" | "thinking" | "error" | "idle")
+chat.on_state_change  = nil -- function("chatting" | "error" | "idle")
 
 local last_bx, last_by = 0, 0
 local last_bsize       = config.BUBBLE_SIZE or 72
@@ -540,14 +540,15 @@ local function update_header_badges()
             local prov = (config.cloud_provider or "openai"):upper()
             chat.provider_btn:set_label("CLOUD: " .. prov)
         else
-            local m = (config.chat_model or "qwen3.0-0.8b.gguf"):gsub("%.gguf$", "")
+            local m = (config.chat_model or "LFM3-1.7B-Q4_K_M.gguf"):gsub("%.gguf$", "")
             chat.provider_btn:set_label("LOCAL: " .. m)
         end
     end
     if chat.ram_label and qwen_native and qwen_native.get_memory_stats then
         local ms = qwen_native.get_memory_stats()
         if ms and ms.total_rss_mb then
-            chat.ram_label:set_text(string.format("%.0f/500MB", ms.total_rss_mb))
+            local budget = tonumber(os.getenv("KITSU_RAM_BUDGET_MB")) or 1600
+            chat.ram_label:set_text(string.format("%.0f/%.0fMB", ms.total_rss_mb, budget))
         end
     end
 end
@@ -580,9 +581,11 @@ local function md_to_pango(text)
     s = s:gsub("%*%*([^\n%*]+)%*%*", string.format('<span weight="bold" foreground="%s">%%1</span>', bold_color))
     s = s:gsub("__([^\n_]+)__", string.format('<span weight="bold" foreground="%s">%%1</span>', bold_color))
     s = s:gsub("(%f[%w*])%*([^\n%*]+)%*(%f[%W*])", string.format('<span style="italic" foreground="%s">%%2</span>', italic_fg))
-    s = s:gsub("(^|\n)###%s+([^\n]+)", string.format('%%1<span weight="bold" foreground="%s">%%2</span>', h3_color))
-    s = s:gsub("(^|\n)##%s+([^\n]+)", string.format('%%1<span weight="bold" size="larger" foreground="%s">%%2</span>', h2_color))
-    s = s:gsub("(^|\n)#%s+([^\n]+)", string.format('%%1<span weight="bold" size="x-large" foreground="%s">%%2</span>', h1_color))
+    s = "\n" .. s
+    s = s:gsub("\n###%s+([^\n]+)", string.format('\n<span weight="bold" foreground="%s">%%1</span>', h3_color))
+    s = s:gsub("\n##%s+([^\n]+)", string.format('\n<span weight="bold" size="larger" foreground="%s">%%1</span>', h2_color))
+    s = s:gsub("\n#%s+([^\n]+)", string.format('\n<span weight="bold" size="x-large" foreground="%s">%%1</span>', h1_color))
+    s = s:sub(2)
     return s
 end
 
@@ -602,6 +605,8 @@ local function style_prefix(prefix)
         p = p:gsub("%[Tu%]", string.format('<span weight="bold" foreground="%s">[Tu]</span>', tu_color))
     elseif p:find("%[OpenClaw%]") then
         p = p:gsub("%[OpenClaw%]", string.format('<span weight="bold" foreground="%s">[OpenClaw]</span>', openclaw_color))
+    elseif p:find("%[Kitsu IA%]") then
+        p = p:gsub("%[Kitsu IA%]", string.format('<span weight="bold" foreground="%s">[Kitsu IA]</span>', qwen_color))
     elseif p:find("%[Qwen IA%]") then
         p = p:gsub("%[Qwen IA%]", string.format('<span weight="bold" foreground="%s">[Qwen IA]</span>', qwen_color))
     elseif p:find("%[Skill%]") then
@@ -638,10 +643,18 @@ local function on_send()
     chat.entry:set_text("")
 
     if clean_text:sub(1, 1) == "/" then
-        append_colored("\n  [Tu] ", clean_text .. "\n")
+        local is_clear = (clean_text == "/clear" or clean_text == "/limpiar")
+        if not is_clear then
+            append_colored("\n  [Tu] ", clean_text .. "\n")
+        end
         local handled = openclaw.handle_slash_command(clean_text, function(res)
             GLib.idle_add(GLib.PRIORITY_DEFAULT, function()
-                append_colored("  [OpenClaw]\n  ", (res or ""):gsub("\n", "\n  ") .. "\n")
+                if res == "__KITSU_CLEAR__" then
+                    ai_engine.clear()
+                    if chat.buffer then chat.buffer:set_text("", 0) end
+                else
+                    append_colored("  [OpenClaw]\n  ", (res or ""):gsub("\n", "\n  ") .. "\n")
+                end
                 if chat.status_label then chat.status_label:set_text("LISTO") end
                 update_header_badges()
                 chat.entry:grab_focus()
@@ -654,10 +667,10 @@ local function on_send()
     chat.entry:set_sensitive(false)
     if chat.send_btn then chat.send_btn:set_sensitive(false) end
     if chat.status_label then chat.status_label:set_text("GENERANDO...") end
-    if chat.on_state_change then pcall(chat.on_state_change, "thinking") end
+    if chat.on_state_change then pcall(chat.on_state_change, "chatting") end
 
     append_colored("\n  [Tu] ", clean_text .. "\n")
-    append_colored("  [Qwen IA] ", "")
+    append_colored("  [Kitsu IA] ", "")
 
     local response_chunks = {}
     local stream_start_offset = chat.buffer:get_char_count()
@@ -684,20 +697,51 @@ local function on_send()
 
                     local tool_name, tool_args = openclaw.detect_tool_call(full_resp)
                     if tool_name then
-                        append_colored("  [Skill] ", string.format("Ejecutando %s...\n", tool_name))
-                        if chat.status_label then chat.status_label:set_text("EJECUTANDO: " .. tool_name:upper()) end
+                        local function finish_ui()
+                            chat.entry:set_sensitive(true)
+                            if chat.send_btn then chat.send_btn:set_sensitive(true) end
+                            chat.entry:grab_focus()
+                            if chat.status_label then chat.status_label:set_text("LISTO") end
+                            if chat.on_state_change then pcall(chat.on_state_change, chat.visible and "chatting" or "idle") end
+                        end
 
-                        openclaw.execute(tool_name, tool_args, function(_, res_str)
-                            GLib.idle_add(GLib.PRIORITY_DEFAULT, function()
-                                append_colored("  >> ", (res_str or ""):gsub("\n", "\n  ") .. "\n")
-                                chat.entry:set_sensitive(true)
-                                if chat.send_btn then chat.send_btn:set_sensitive(true) end
-                                chat.entry:grab_focus()
-                                if chat.status_label then chat.status_label:set_text("LISTO") end
-                                if chat.on_state_change then pcall(chat.on_state_change, chat.visible and "chatting" or "idle") end
-                                return false
+                        local function run_tool()
+                            append_colored("  [Skill] ", string.format("Ejecutando %s...\n", tool_name))
+                            if chat.status_label then chat.status_label:set_text("EJECUTANDO: " .. tool_name:upper()) end
+                            openclaw.execute(tool_name, tool_args, function(_, res_str)
+                                GLib.idle_add(GLib.PRIORITY_DEFAULT, function()
+                                    append_colored("  >> ", (res_str or ""):gsub("\n", "\n  ") .. "\n")
+                                    finish_ui()
+                                    return false
+                                end)
                             end)
-                        end)
+                        end
+
+                        if tool_name == "bash" then
+                            local cmd_preview = (tool_args and (tool_args.command or tool_args[1])) or ""
+                            local dlg = Gtk.MessageDialog {
+                                transient_for = chat.window,
+                                modal = true,
+                                message_type = Gtk.MessageType.WARNING,
+                                buttons = Gtk.ButtonsType.NONE,
+                                text = "Confirmar ejecucion de comando bash",
+                                secondary_text = cmd_preview,
+                            }
+                            dlg:add_button("Cancelar", Gtk.ResponseType.CANCEL)
+                            dlg:add_button("Ejecutar", Gtk.ResponseType.OK)
+                            dlg.on_response = function(_, resp)
+                                dlg:destroy()
+                                if resp == Gtk.ResponseType.OK then
+                                    run_tool()
+                                else
+                                    append_colored("  [Skill] ", "Ejecucion de bash cancelada por el usuario.\n")
+                                    finish_ui()
+                                end
+                            end
+                            dlg:show_all()
+                        else
+                            run_tool()
+                        end
                     else
                         chat.entry:set_sensitive(true)
                         if chat.send_btn then chat.send_btn:set_sensitive(true) end
@@ -830,7 +874,7 @@ local function build_config_view()
     card_gen:pack_start(row_inf, false, false, 2)
 
     local row_mem = Gtk.Box { orientation = Gtk.Orientation.HORIZONTAL, spacing = 6 }
-    local lbl_mem_info = Gtk.Label { label = "Presupuesto RAM (<= 500 MB):" }
+    local lbl_mem_info = Gtk.Label { label = string.format("Presupuesto RAM (<= %d MB):", tonumber(os.getenv("KITSU_RAM_BUDGET_MB")) or 1600) }
     lbl_mem_info:get_style_context():add_class("config-label")
     lbl_mem_info:set_xalign(0)
     row_mem:pack_start(lbl_mem_info, true, true, 0)
@@ -956,7 +1000,7 @@ local function build_config_view()
             if player.update_corners then player.update_corners() end
             if player.window then player.window:queue_draw() end
         end
-        return true
+        return false
     end
     chat.switch_corners = sw_corners
     row_corners:pack_end(sw_corners, false, false, 0)
@@ -1094,19 +1138,21 @@ local function build_config_view()
         if config.assistant_dir and #config.assistant_dir > 0 then
             dlg:set_filename(config.assistant_dir)
         end
-        local resp = dlg:run()
-        local folder = (resp == Gtk.ResponseType.OK) and dlg:get_filename() or nil
-        dlg:destroy()
-        if folder and #folder > 0 then
-            config.assistant_dir = folder
-            config.save()
-            local ok_w, widget = pcall(require, "widget")
-            if ok_w and widget and widget.set_mode then
-                widget.set_mode("assistant", true)
-            elseif ok_w and widget and widget.reload_assistant then
-                widget.reload_assistant()
+        dlg.on_response = function(_, resp)
+            local folder = (resp == Gtk.ResponseType.OK) and dlg:get_filename() or nil
+            dlg:destroy()
+            if folder and #folder > 0 then
+                config.assistant_dir = folder
+                config.save()
+                local ok_w, widget = pcall(require, "widget")
+                if ok_w and widget and widget.set_mode then
+                    widget.set_mode("assistant", true)
+                elseif ok_w and widget and widget.reload_assistant then
+                    widget.reload_assistant()
+                end
             end
         end
+        dlg:show_all()
     end
     row_adir:pack_end(btn_pick_adir, false, false, 0)
     card_gen:pack_start(row_adir, false, false, 2)
@@ -1130,7 +1176,7 @@ local function build_config_view()
     lbl_cmodel:get_style_context():add_class("config-label")
     row_cmodel:pack_start(lbl_cmodel, false, false, 0)
 
-    local entry_cmodel = Gtk.Entry { text = config.chat_model or "qwen3.0-0.8b.gguf" }
+    local entry_cmodel = Gtk.Entry { text = config.chat_model or "LFM3-1.7B-Q4_K_M.gguf" }
     entry_cmodel:get_style_context():add_class("config-entry")
     entry_cmodel.on_activate = function(e)
         local val = e:get_text():gsub("%s+", "")
@@ -1149,7 +1195,7 @@ local function build_config_view()
     lbl_gmodel:get_style_context():add_class("config-label")
     row_gmodel:pack_start(lbl_gmodel, false, false, 0)
 
-    local entry_gmodel = Gtk.Entry { text = config.grammar_model or "es-grammar.gguf" }
+    local entry_gmodel = Gtk.Entry { text = config.grammar_model or "LFM3-1.7B-Q4_K_M.gguf" }
     entry_gmodel:get_style_context():add_class("config-entry")
     entry_gmodel.on_activate = function(e)
         local val = e:get_text():gsub("%s+", "")
@@ -1168,7 +1214,7 @@ local function build_config_view()
     row_threads:pack_start(lbl_threads, true, true, 0)
 
     local thread_btns = {}
-    local thread_opts = { 2, 4, 8 }
+    local thread_opts = { 1, 2, 3 }
     local function update_thread_btns()
         for _, t in ipairs(thread_opts) do
             local b = thread_btns[t]
@@ -1191,7 +1237,7 @@ local function build_config_view()
     end
     update_thread_btns()
 
-    local ctx_lbl = Gtk.Label { label = "CTX 512 | KV q4_0" }
+    local ctx_lbl = Gtk.Label { label = "CTX 2048 | max 3 nucleos | nice 15" }
     ctx_lbl:get_style_context():add_class("config-desc")
     row_threads:pack_start(ctx_lbl, false, false, 4)
     card_local:pack_start(row_threads, false, false, 2)
@@ -1206,10 +1252,10 @@ local function build_config_view()
     local function refresh_dl_status()
         local st = model_mgr.status()
         if st.grammar.ready and st.chat.ready then
-            dl_status:set_text(string.format("Modelos listos: es-grammar (%.0fMB) | qwen3.0-0.8b (%.0fMB)",
-                st.grammar.size_mb, st.chat.size_mb))
+            dl_status:set_text(string.format("Modelo listo: LFM3-1.7B-Q4_K_M (%.0fMB)",
+                st.chat.size_mb))
         else
-            dl_status:set_text("Faltan modelos por defecto. Pulsa Verificar/Descargar.")
+            dl_status:set_text("Falta modelo LFM3-1.7B. Pulsa Verificar/Descargar.")
         end
     end
     refresh_dl_status()
@@ -1370,7 +1416,7 @@ local function build_config_view()
     end), false, false, 2)
 
     local writing_skills = {
-        { id = "skill_grammar",   label = "Corregir Gramatica",       desc = "Sintaxis, concordancia y puntuacion con es-grammar" },
+        { id = "skill_grammar",   label = "Corregir Gramatica",       desc = "Sintaxis, concordancia y puntuacion con LFM3-1.7B" },
         { id = "skill_spelling",  label = "Mejorar Ortografia",       desc = "Tildes, acentuacion y grafias en espanol" },
         { id = "skill_formalize", label = "Formalizar Texto",         desc = "Registro profesional, ejecutivo y cortes" },
         { id = "skill_summarize", label = "Resumir Texto",            desc = "Sintesis directa de puntos clave" },
@@ -1532,7 +1578,7 @@ function chat.build()
     chat.title_label = title
 
     -- Quick Local vs. Cloud Toggle Button
-    local prov_btn = Gtk.Button { label = "LOCAL: qwen3.0-0.8b" }
+    local prov_btn = Gtk.Button { label = "LOCAL: LFM3-1.7B" }
     prov_btn:get_style_context():add_class("model-pill")
     prov_btn:set_tooltip_text("Alternar rapidamente entre inferencia Local (llama.cpp) y Cloud API")
     prov_btn.on_clicked = function()
@@ -1681,10 +1727,9 @@ function chat.build()
     local buf = tv:get_buffer()
 
     local iter = buf:get_end_iter()
-    local welcome_md = "  **QWEN DESKTOP ASSISTANT (LUA + C/C++ + LLAMA.CPP)**\n" ..
-                       "  Motor hibrido con presupuesto estricto <= 500 MB RAM.\n" ..
-                       "  - Modelo Chat Local: `qwen3.0-0.8b.gguf`\n" ..
-                       "  - Modelo Gramatica Local: `es-grammar.gguf`\n" ..
+    local welcome_md = "  **KITSU DESKTOP ASSISTANT (LUA + C/C++ + LLAMA.CPP)**\n" ..
+                       "  Motor hibrido con llama.cpp (max 3 nucleos, nice -n 15).\n" ..
+                       "  - Modelo Local: `LFM3-1.7B-Q4_K_M.gguf`\n" ..
                        "  - Multimedia: YouTube Music + Spotify (MPRIS2)\n" ..
                        "  Escribe un mensaje o usa `/help` para comandos de OpenClaw.\n"
     local ok_w = pcall(function() buf:insert_markup(iter, md_to_pango(welcome_md), -1) end)

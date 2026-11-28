@@ -362,7 +362,8 @@ local function compute_targets(bx, by, bsize)
     local ocx, ocy = bx + bsize / 2, by + bsize / 2
     origin = { ocx, ocy }
 
-    local base = math.atan2(sh / 2 - ocy, sw / 2 - ocx)
+    local atan2 = math.atan2 or math.atan
+    local base = atan2(sh / 2 - ocy, sw / 2 - ocx)
     local n = #ITEMS
     local span = math.rad(config.LAUNCHER_SPAN_DEG or 168)
     local step = span / (n - 1)

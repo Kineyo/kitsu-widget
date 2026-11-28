@@ -19,7 +19,7 @@ mi_tema/
         ├── idle.png       # Estado de reposo
         ├── hover.png      # Cursor sobre el widget
         ├── chatting.png   # Panel de chat abierto o hablando
-        ├── thinking.png   # Inferencia de IA en progreso
+        ├── thinking.png   # (Legado / opcional; sin estado activo de pensamiento)
         ├── music.png      # Reproductor reproduciendo música
         ├── grammar.png    # Menú de corrección ortográfica activo
         └── error.png      # Fallo de conexión o proceso

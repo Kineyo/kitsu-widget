@@ -43,6 +43,8 @@ bin/lua5.3
 bin/llama-server
 bin/kitsu-bin
 bin/qwen-widget-bin
+bin/kitsu-widget
+lib/kitsu_layer_shell.so
 lua-*/
 *.o
 *.a

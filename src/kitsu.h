@@ -19,7 +19,7 @@
 #define KITSU_ASSISTANT_MAX_W      220
 #define KITSU_ASSISTANT_MAX_H      240
 #define KITSU_ASSISTANT_SURFACE_W  580
-#define KITSU_ASSISTANT_SURFACE_H  280
+#define KITSU_ASSISTANT_SURFACE_H  320
 #define KITSU_ASSISTANT_DEFAULT_FPS 20
 #define KITSU_MAX_ANIM_FRAMES      16
 
@@ -35,9 +35,17 @@ typedef enum {
 typedef enum {
     STATE_IDLE = 0,
     STATE_MUSIC = 1,
-    STATE_THINKING = 2,
-    STATE_TALKING = 3,
-    STATE_COUNT = 4
+    STATE_VIDEO = 2,
+    STATE_CODING = 3,
+    STATE_MUSIC_CODING = 4,
+    STATE_COLLAB_LAPTOP = 5,
+    STATE_COLLAB_PHONE = 6,
+    STATE_COLLAB_BOOK = 7,
+    STATE_DRAGGED = 8,
+    STATE_FALLING = 9,
+    STATE_WALKING = 10,
+    STATE_TALKING = 11,
+    STATE_COUNT = 12
 } kitsu_state_t;
 
 typedef enum {
@@ -88,6 +96,8 @@ typedef struct {
         struct {
             uint32_t button;
             bool on_bubble;
+            bool pressed;
+            bool was_drag;
         } click;
     } data;
 } kitsu_event_t;
@@ -122,8 +132,12 @@ typedef struct {
 typedef struct {
     kitsu_sprites_t widget;
     kitsu_anim_seq_t assistant[STATE_COUNT];
-    kitsu_anim_frame_t assistant_blink; /* optional blink frame for STATE_IDLE */
+    kitsu_anim_frame_t assistant_blink; /* optional global blink frame */
     bool has_blink;
+    kitsu_anim_frame_t assistant_blinks[STATE_COUNT];
+    bool has_state_blink[STATE_COUNT];
+    kitsu_anim_frame_t assistant_talkings[STATE_COUNT];
+    bool has_state_talking[STATE_COUNT];
     char assistant_source_dir[512];
 } kitsu_assets_t;
 
@@ -188,6 +202,8 @@ void render_compose_frame(
     kitsu_state_t state,
     int widget_frame_idx,
     uint64_t anim_time_ms,
+    bool is_talking,
+    float extra_lift_y,
     bool bubble_visible,
     const char *bubble_text,
     kitsu_rect_t *out_sprite_rect,
@@ -200,6 +216,8 @@ typedef struct wayland_ui wayland_ui_t;
 wayland_ui_t *wayland_ui_init(kitsu_queue_t *q, int init_w, int init_h);
 void wayland_ui_destroy(wayland_ui_t *ui);
 bool wayland_ui_resize(wayland_ui_t *ui, int new_w, int new_h);
+void wayland_ui_set_margins(wayland_ui_t *ui, int margin_right, int margin_bottom);
+void wayland_ui_get_margins(const wayland_ui_t *ui, int *out_right, int *out_bottom);
 int wayland_ui_fd(wayland_ui_t *ui);
 int wayland_ui_prepare_read(wayland_ui_t *ui);
 int wayland_ui_read_events(wayland_ui_t *ui);
@@ -207,6 +225,7 @@ void wayland_ui_cancel_read(wayland_ui_t *ui);
 int wayland_ui_dispatch_pending(wayland_ui_t *ui);
 int wayland_ui_flush(wayland_ui_t *ui);
 bool wayland_ui_is_configured(const wayland_ui_t *ui);
+bool wayland_ui_is_closed(const wayland_ui_t *ui);
 bool wayland_ui_present(
     wayland_ui_t *ui,
     const kitsu_assets_t *assets,
@@ -214,6 +233,8 @@ bool wayland_ui_present(
     kitsu_state_t state,
     int widget_frame_idx,
     uint64_t anim_time_ms,
+    bool is_talking,
+    float extra_lift_y,
     bool bubble_visible,
     const char *bubble_text
 );
@@ -230,7 +251,7 @@ void sensor_premid_stop(sensor_premid_t *p);
 
 /* RAG + Liquid AI worker thread (src/rag_llm.c) */
 typedef struct rag_llm rag_llm_t;
-rag_llm_t *rag_llm_start(kitsu_queue_t *q);
+rag_llm_t *rag_llm_start(kitsu_queue_t *q, const char *base_dir);
 void rag_llm_stop(rag_llm_t *r);
 void rag_llm_submit(rag_llm_t *r, const kitsu_ai_job_t *job);
 

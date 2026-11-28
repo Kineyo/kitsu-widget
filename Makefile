@@ -1,19 +1,35 @@
 CC       := gcc
+MULTIARCH := $(shell $(CC) -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)
 PKG_DEPS := wayland-client libcurl libsystemd
 
+HAS_PKG_CONFIG := $(shell command -v pkg-config >/dev/null 2>&1 && pkg-config --exists $(PKG_DEPS) && echo yes || echo no)
+ifeq ($(HAS_PKG_CONFIG),yes)
 PKG_CFLAGS := $(shell pkg-config --cflags $(PKG_DEPS))
 PKG_LIBS   := $(shell pkg-config --libs $(PKG_DEPS))
+WL_CLIENT_LIBS := $(shell pkg-config --libs wayland-client)
+SYSROOT_LDFLAGS :=
+else
+PKG_CFLAGS := -Ibuild/sysroot/usr/include -Ibuild/sysroot/usr/include/$(MULTIARCH)
+PKG_LIBS   := -Lbuild/sysroot/usr/lib/$(MULTIARCH) -lwayland-client -lcurl -lsystemd
+WL_CLIENT_LIBS := -Lbuild/sysroot/usr/lib/$(MULTIARCH) -lwayland-client
+SYSROOT_LDFLAGS := -Lbuild/sysroot/usr/lib/$(MULTIARCH)
+endif
+
+WAYLAND_SCANNER := $(shell command -v wayland-scanner 2>/dev/null || echo build/sysroot/usr/bin/wayland-scanner)
 
 CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
           -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE \
           -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS)
 PROTO_CFLAGS := -std=c11 -O2 -fPIC -Wall -Wno-unused-parameter -Ibuild/proto $(PKG_CFLAGS)
-LDFLAGS := $(PKG_LIBS) -lz -lm -lpthread -ldl -Wl,-E
+LDFLAGS := $(PKG_LIBS) $(SYSROOT_LDFLAGS) -lz -lm -lpthread -ldl -Wl,-E
 
 LUA_VER     := 5.3.6
 LUA_URL     := https://www.lua.org/ftp/lua-$(LUA_VER).tar.gz
+LUA_SHA256  := fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60
 LUA_DIR     := build/lua
 LUA_LIB     := $(LUA_DIR)/liblua.a
+LUA_BIN     := $(shell command -v lua5.3 2>/dev/null || echo $(LUA_DIR)/lua-$(LUA_VER)/src/lua)
+LUAC_BIN    := $(shell command -v luac5.3 2>/dev/null || echo $(LUA_DIR)/lua-$(LUA_VER)/src/luac)
 
 PROTO_DIR   := protocols
 PROTO_GEN   := build/proto
@@ -47,7 +63,7 @@ APP_OBJS := $(patsubst src/%.c,build/obj/%.o,$(APP_SRCS))
 TARGET   := bin/kitsu-widget
 LAYER_SO := lib/kitsu_layer_shell.so
 
-.PHONY: all clean distclean
+.PHONY: all clean distclean test
 
 all: $(TARGET) $(LAYER_SO)
 
@@ -57,6 +73,7 @@ $(LUA_LIB):
 		echo "[LUA] Descargando Lua $(LUA_VER)..."; \
 		curl -sSfL "$(LUA_URL)" -o $(LUA_DIR)/lua.tar.gz; \
 	fi
+	@echo "$(LUA_SHA256)  $(LUA_DIR)/lua.tar.gz" | sha256sum -c -
 	@rm -rf $(LUA_DIR)/lua-$(LUA_VER)
 	@tar xzf $(LUA_DIR)/lua.tar.gz -C $(LUA_DIR)
 	@echo "[LUA] Compilando liblua.a estática..."
@@ -69,11 +86,11 @@ $(LUA_LIB):
 
 $(PROTO_GEN)/%-client-protocol.h: $(PROTO_DIR)/%.xml
 	@mkdir -p $(PROTO_GEN)
-	wayland-scanner client-header $< $@
+	$(WAYLAND_SCANNER) client-header $< $@
 
 $(PROTO_GEN)/%-protocol.c: $(PROTO_DIR)/%.xml $(PROTO_HDRS)
 	@mkdir -p $(PROTO_GEN)
-	wayland-scanner private-code $< $@
+	$(WAYLAND_SCANNER) private-code $< $@
 
 build/obj/proto/%-protocol.o: $(PROTO_GEN)/%-protocol.c $(PROTO_HDRS)
 	@mkdir -p build/obj/proto
@@ -86,6 +103,7 @@ build/obj/%.o: src/%.c src/kitsu.h src/font_es.h $(PROTO_HDRS)
 $(TARGET): $(LUA_LIB) $(PROTO_OBJS) $(APP_OBJS)
 	@mkdir -p bin
 	$(CC) $(APP_OBJS) $(PROTO_OBJS) $(LUA_LIB) -o $@ $(LDFLAGS)
+	@chmod 755 $@
 	@echo "[BUILD] Binario listo: $@"
 
 $(LAYER_SO): src/kitsu_layer_shell.c build/obj/proto/wlr-layer-shell-unstable-v1-protocol.o build/obj/proto/xdg-shell-protocol.o
@@ -93,11 +111,27 @@ $(LAYER_SO): src/kitsu_layer_shell.c build/obj/proto/wlr-layer-shell-unstable-v1
 	$(CC) -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror=implicit-function-declaration \
 		-D_POSIX_C_SOURCE=200809L -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS) \
 		src/kitsu_layer_shell.c build/obj/proto/wlr-layer-shell-unstable-v1-protocol.o build/obj/proto/xdg-shell-protocol.o \
-		-o $@ $(shell pkg-config --libs wayland-client) -ldl
+		-o $@ $(WL_CLIENT_LIBS) -ldl
+	@chmod 755 $@
 	@echo "[BUILD] Modulo Lua Wayland listo: $@"
 
 clean:
-	rm -rf build/obj $(PROTO_GEN) $(TARGET) $(LAYER_SO)
+	rm -rf build/obj build/test_c11 $(PROTO_GEN) $(TARGET) $(LAYER_SO)
 
 distclean: clean
 	rm -rf $(LUA_DIR)
+
+test: all
+	@mkdir -p build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
+		-D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS) \
+		tests/test_c11.c src/json_mini.c src/config.c -o build/test_c11 -lm -lpthread
+	./build/test_c11
+	$(LUA_BIN) tests/test_lua.lua
+	@echo "[TEST] Verificando sintaxis Lua con luac..."
+	@set -e; for f in lua/*.lua lib/*.lua lib/skills/*.lua; do $(LUAC_BIN) -p "$$f"; done
+	@echo "[TEST] Verificando sintaxis Shell con bash -n..."
+	@set -e; for s in run.sh install.sh bin/kitsu bin/kitsu-power bin/kitsu-avatar bin/qwen-widget bin/qwen-power bin/qwen-avatar scripts/*.sh packaging/macos/build_dmg.sh; do \
+		if [ -f "$$s" ]; then bash -n "$$s"; fi; \
+	done
+	@echo "[TEST] Todas las pruebas pasaron correctamente."

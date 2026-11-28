@@ -9,6 +9,7 @@ if not ok_j then json = nil end
 
 local ok_lgi, lgi = pcall(require, "lgi")
 local GLib = ok_lgi and lgi.GLib or nil
+local Gio  = ok_lgi and lgi.Gio or nil
 
 local function ensure_dir(dir_path)
     if not dir_path or dir_path == "" then return false end
@@ -27,12 +28,42 @@ local home_user = os.getenv("HOME") or os.getenv("USERPROFILE") or "."
 local kitsu_conf_dir = home_user .. "/.config/kitsu"
 local legacy_conf_dir = home_user .. "/.config/qwen-widget"
 
--- Migracion transparente desde configuraciones anteriores si existen
-if not io.open(kitsu_conf_dir .. "/config.json", "r") and io.open(legacy_conf_dir .. "/config.json", "r") then
-    ensure_dir(kitsu_conf_dir)
-    if kitsu_conf_dir:match("^[A-Za-z0-9%_%-%./]+$") and legacy_conf_dir:match("^[A-Za-z0-9%_%-%./]+$") then
-        os.execute(string.format("cp -a '%s/'* '%s/' 2>/dev/null", legacy_conf_dir, kitsu_conf_dir))
+local function file_exists(path)
+    local f = io.open(path, "rb")
+    if f then f:close(); return true end
+    return false
+end
+
+local function copy_file(src, dst, private_mode)
+    local sf = io.open(src, "rb")
+    if not sf then return false end
+    local data = sf:read("*a")
+    sf:close()
+    if not data then return false end
+    if private_mode and Gio then
+        local ok_gio = pcall(function()
+            local gf = Gio.File.new_for_path(dst)
+            local flags = Gio.FileCreateFlags.PRIVATE + Gio.FileCreateFlags.REPLACE_DESTINATION
+            local stream = gf:replace(nil, false, flags, nil)
+            stream:write_all(data, nil)
+            stream:close(nil)
+            gf:set_attribute_uint32("unix::mode", 384, Gio.FileQueryInfoFlags.NONE) -- 0600
+        end)
+        if ok_gio then return true end
     end
+    local df = io.open(dst, "wb")
+    if not df then return false end
+    df:write(data)
+    df:close()
+    return true
+end
+
+-- Migracion transparente desde configuraciones anteriores si existen
+if not file_exists(kitsu_conf_dir .. "/config.json") and file_exists(legacy_conf_dir .. "/config.json") then
+    ensure_dir(kitsu_conf_dir)
+    copy_file(legacy_conf_dir .. "/config.json", kitsu_conf_dir .. "/config.json", false)
+    copy_file(legacy_conf_dir .. "/secrets.json", kitsu_conf_dir .. "/secrets.json", true)
+    copy_file(legacy_conf_dir .. "/custom_avatar.png", kitsu_conf_dir .. "/custom_avatar.png", false)
 end
 
 local function detect_base_dir()
@@ -59,7 +90,7 @@ config.AVATAR      = config.ASSETS_DIR .. "/avatar.jpg"
 config.custom_avatar = nil
 config.theme       = "navi_lain"
 config.theme_mode  = "dark"
-config.display_mode   = "widget" -- "widget" | "assistant"
+config.display_mode   = "assistant" -- "widget" | "assistant"
 config.assistant_dir  = nil
 config.assistant_size = 76
 config.assistant_fps  = 24
@@ -71,14 +102,14 @@ config.SECRETS_PATH = kitsu_conf_dir .. "/secrets.json"
 ----------- Configuracion de Modelos e Inferencia (llama.cpp + Cloud)
 config.inference_provider = "local"              -- "local" (llama.cpp) | "cloud"
 config.backend_mode       = "llama"              -- Embebido llama.cpp por defecto
-config.chat_model         = "qwen3.0-0.8b.gguf"  -- Modelo conversacional GGUF (0.8b)
-config.grammar_model      = "es-grammar.gguf"    -- Modelo corrector gramatical GGUF
-config.llama_model        = "qwen3.0-0.8b.gguf"
-config.ollama_model       = "qwen3.0-0.8b.gguf"  -- Alias de compatibilidad
-config.threads            = 4                    -- Hilos CPU
-config.ctx_size           = 512                  -- Contexto optimizado (<= 500 MB RAM)
+config.chat_model         = "LFM3-1.7B-Q4_K_M.gguf"  -- Modelo conversacional LiquidAI LFM3-1.7B
+config.grammar_model      = "LFM3-1.7B-Q4_K_M.gguf"  -- Modelo corrector gramatical LFM3-1.7B
+config.llama_model        = "LFM3-1.7B-Q4_K_M.gguf"
+config.ollama_model       = "LFM3-1.7B-Q4_K_M.gguf"  -- Alias de compatibilidad
+config.threads            = 3                    -- Maximo 3 nucleos CPU
+config.ctx_size           = 2048                 -- Contexto optimizado para LFM3-1.7B
 config.kv_quant           = "q4_0"               -- Cuantizacion de cache KV
-config.ram_limit          = "500MB"              -- Presupuesto estricto <= 500 MB
+config.ram_limit          = "1600MB"             -- Presupuesto RAM con LFM3-1.7B Q4_K_M
 
 ----------- Configuracion Cloud API ----------------------------------
 config.cloud_provider     = "openai"             -- "openai" | "gemini" | "anthropic" | "openrouter" | "custom"
@@ -94,7 +125,7 @@ config.skills = {
     -- Menu Global Autodesplegable al seleccionar texto (C/C++ Native Hook)
     global_text_menu = true,
 
-    -- Habilidades individuales de escritura (es-grammar.gguf)
+    -- Habilidades individuales de escritura (LFM3-1.7B)
     skill_formalize = true,
     skill_spelling  = true,
     skill_expand    = true,
@@ -105,7 +136,7 @@ config.skills = {
 
     -- Habilidades operativas del agente (OpenClaw)
     system_info      = true,
-    bash             = true,
+    bash             = false,
     media_control    = true,
     web_search       = true,
     app_launch       = true,
@@ -187,7 +218,7 @@ config.CRYPTO_FALLBACK_URL = "https://api.binance.com/api/v3/ticker/24hr?symbol=
 config.FOREX_URL           = "https://open.er-api.com/v6/latest/USD"
 
 ----------- Compatibilidad -------------------------------------------
-config.OLLAMA_URL   = "http://127.0.0.1:18089/v1/chat/completions"
+config.OLLAMA_URL   = "http://127.0.0.1:9931/v1/chat/completions"
 config.OLLAMA_MODEL = config.chat_model
 
 ----------- Animations -----------------------------------------------
@@ -224,8 +255,8 @@ config.OPENCLAW_AGENT_MODE  = true
 config.OPENCLAW_GATEWAY_URL = "http://127.0.0.1:18789"
 config.OPENCLAW_TIMEOUT_SEC = 6
 config.OPENCLAW_RETRIES     = 2
-config.AGENT_NAME           = "OpenClaw-Qwen"
-config.AGENT_VERSION        = "2.4.1-native"
+config.AGENT_NAME           = "Kitsu"
+config.AGENT_VERSION        = "3.0.0-native"
 
 ----------- Getters / Setters seguros --------------------------------
 function config.get(key, default_val)
@@ -337,7 +368,7 @@ function config.load()
         if d.chat_model         then config.chat_model         = d.chat_model end
         if d.grammar_model      then config.grammar_model      = d.grammar_model end
         if d.llama_model        then config.llama_model        = d.llama_model end
-        if d.threads            then config.threads            = tonumber(d.threads) or config.threads end
+        if d.threads            then config.threads            = math.max(1, math.min(3, tonumber(d.threads) or 3)) end
         if d.ctx_size           then config.ctx_size           = tonumber(d.ctx_size) or config.ctx_size end
         if d.kv_quant           then config.kv_quant           = d.kv_quant end
         if d.ram_limit          then config.ram_limit          = d.ram_limit end

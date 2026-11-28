@@ -382,6 +382,8 @@ static const luaL_Reg module_funcs[] = {
     {NULL, NULL}
 };
 
+int luaopen_kitsu_layer_shell(lua_State *L);
+
 int luaopen_kitsu_layer_shell(lua_State *L) {
     if (luaL_newmetatable(L, "KitsuLayerHandle")) {
         luaL_setfuncs(L, handle_meta, 0);

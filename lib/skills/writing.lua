@@ -1,6 +1,6 @@
 ----------------------------------------------------------------------
 -- lib/skills/writing.lua  –  Habilidades de Escritura y Gramatica
---                            Impulsadas por llama.cpp (es-grammar.gguf)
+--                            Impulsadas por llama.cpp (LFM3-1.7B)
 --                            y API Cloud nativa. Cero emojis.
 ----------------------------------------------------------------------
 local config    = require("config")

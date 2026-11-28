@@ -45,16 +45,24 @@ local last_track_key = ""
 local last_art_url   = ""
 local bus            = nil
 
+local function add_unique_listener(list, fn)
+    if type(fn) ~= "function" then return end
+    for _, existing in ipairs(list) do
+        if existing == fn then return end
+    end
+    table.insert(list, fn)
+end
+
 function mpris.add_track_listener(fn)
-    table.insert(mpris.track_listeners, fn)
+    add_unique_listener(mpris.track_listeners, fn)
 end
 
 function mpris.add_position_listener(fn)
-    table.insert(mpris.position_listeners, fn)
+    add_unique_listener(mpris.position_listeners, fn)
 end
 
 function mpris.add_status_listener(fn)
-    table.insert(mpris.status_listeners, fn)
+    add_unique_listener(mpris.status_listeners, fn)
 end
 
 function mpris.notify_position(pos, len)
@@ -110,7 +118,9 @@ local function load_artwork(art_url)
             return
         end
     elseif art_url:find("^https?://") then
-        local tmp_file = "/tmp/qwen_widget_album_art.jpg"
+        local cache_dir = (os.getenv("XDG_CACHE_HOME") or ((os.getenv("HOME") or ".") .. "/.cache")) .. "/kitsu"
+        GLib.mkdir_with_parents(cache_dir, 448) -- 0700
+        local tmp_file = cache_dir .. "/album_art.jpg"
         exec_async({"curl", "-sL", "-m", "8", art_url, "-o", tmp_file}, function()
             local ok, pb = pcall(GdkPixbuf.Pixbuf.new_from_file_at_scale, tmp_file, size, size, true)
             if ok and pb then
@@ -125,56 +135,124 @@ local function load_artwork(art_url)
     if mpris.on_art_loaded then mpris.on_art_loaded(nil) end
 end
 
+local function reset_stopped_state()
+    local old_status = mpris.track.status
+    local had_track = (#(mpris.track.title or "") > 0) or (old_status ~= "Stopped")
+    if not had_track then return end
+
+    last_track_key = ""
+    mpris.active_bus        = nil
+    mpris.track.player_bus  = nil
+    mpris.track.title       = ""
+    mpris.track.artist      = ""
+    mpris.track.album       = ""
+    mpris.track.art_url     = ""
+    mpris.track.length      = 0
+    mpris.track.position    = 0
+    mpris.track.status      = "Stopped"
+    load_artwork("")
+
+    if mpris.on_track_change then pcall(mpris.on_track_change, mpris.track) end
+    for _, fn in ipairs(mpris.track_listeners) do pcall(fn, mpris.track) end
+
+    if old_status ~= "Stopped" then
+        if mpris.on_status_change then pcall(mpris.on_status_change, "Stopped") end
+        for _, fn in ipairs(mpris.status_listeners) do pcall(fn, "Stopped") end
+    end
+end
+
+local function apply_media_state(title, artist, album, art_url, length_sec, pos_sec, vol, status, source, bus_name, player_name, has_spotify, has_ytmusic)
+    title  = (title or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    artist = (artist or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if #artist == 0 and title:find(" %- ") then
+        local a, t = title:match("^(.-) %- (.*)$")
+        if a and t then artist = a; title = t end
+    end
+
+    local old_status = mpris.track.status
+    local key = title .. "|" .. artist .. "|" .. (source or "")
+    local changed = (key ~= last_track_key and #title > 0)
+    last_track_key = key
+
+    mpris.active_bus        = bus_name
+    mpris.track.player_bus  = bus_name
+    mpris.track.source      = source or "ytmusic"
+    mpris.track.player_name = player_name or (source == "spotify" and "Spotify" or "YouTube Music")
+    mpris.track.has_spotify = (has_spotify == true)
+    mpris.track.has_ytmusic = (has_ytmusic == true)
+    mpris.track.title       = title
+    mpris.track.artist      = artist
+    mpris.track.album       = album or ""
+    mpris.track.art_url     = art_url or ""
+    mpris.track.length      = tonumber(length_sec) or 0
+    if not mpris.is_seeking and pos_sec and pos_sec > 0 then
+        mpris.track.position = tonumber(pos_sec) or mpris.track.position
+    end
+    if vol and vol >= 0 then
+        mpris.track.volume = tonumber(vol) or 1.0
+    end
+    mpris.track.status = status or "Stopped"
+
+    load_artwork(mpris.track.art_url)
+
+    if changed then
+        if mpris.on_track_change then pcall(mpris.on_track_change, mpris.track) end
+        for _, fn in ipairs(mpris.track_listeners) do pcall(fn, mpris.track) end
+    end
+
+    if old_status ~= mpris.track.status then
+        if mpris.on_status_change then pcall(mpris.on_status_change, mpris.track.status) end
+        for _, fn in ipairs(mpris.status_listeners) do pcall(fn, mpris.track.status) end
+    end
+end
+
 function mpris.refresh()
     local pref = config.music_source or "auto"
     if qwen_native and qwen_native.media_get_state then
         local st = qwen_native.media_get_state(pref)
         if st and st.found then
-            local title  = (st.title or ""):gsub("^%s+", ""):gsub("%s+$", "")
-            local artist = (st.artist or ""):gsub("^%s+", ""):gsub("%s+$", "")
-            if #artist == 0 and title:find(" %- ") then
-                local a, t = title:match("^(.-) %- (.*)$")
-                if a and t then artist = a; title = t end
-            end
-
-            local old_status = mpris.track.status
-            local key = title .. "|" .. artist .. "|" .. (st.source or "")
-            local changed = (key ~= last_track_key and #title > 0)
-            last_track_key = key
-
-            mpris.active_bus        = st.bus_name
-            mpris.track.player_bus  = st.bus_name
-            mpris.track.source      = st.source or "ytmusic"
-            mpris.track.player_name = st.player_name or (st.source == "spotify" and "Spotify" or "YouTube Music")
-            mpris.track.has_spotify = (st.has_spotify == true)
-            mpris.track.has_ytmusic = (st.has_ytmusic == true)
-            mpris.track.title       = title
-            mpris.track.artist      = artist
-            mpris.track.album       = st.album or ""
-            mpris.track.art_url     = st.art_url or ""
-            mpris.track.length      = tonumber(st.length) or 0
-            if not mpris.is_seeking and st.position and st.position > 0 then
-                mpris.track.position = tonumber(st.position) or mpris.track.position
-            end
-            if st.volume and st.volume >= 0 then
-                mpris.track.volume = tonumber(st.volume) or 1.0
-            end
-            mpris.track.status = st.status or "Stopped"
-
-            load_artwork(mpris.track.art_url)
-
-            if changed then
-                if mpris.on_track_change then pcall(mpris.on_track_change, mpris.track) end
-                for _, fn in ipairs(mpris.track_listeners) do pcall(fn, mpris.track) end
-            end
-
-            if old_status ~= mpris.track.status then
-                if mpris.on_status_change then pcall(mpris.on_status_change, mpris.track.status) end
-                for _, fn in ipairs(mpris.status_listeners) do pcall(fn, mpris.track.status) end
-            end
+            apply_media_state(
+                st.title, st.artist, st.album, st.art_url,
+                st.length, st.position, st.volume, st.status,
+                st.source, st.bus_name, st.player_name,
+                st.has_spotify, st.has_ytmusic
+            )
             return
         end
+        reset_stopped_state()
+        return
     end
+
+    -- Fallback sin qwen_native usando playerctl asincrono
+    exec_async({
+        "playerctl", "metadata", "--format",
+        "{{status}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:artUrl}}\t{{mpris:length}}\t{{position}}\t{{playerName}}"
+    }, function(out)
+        if not out or #out == 0 then
+            reset_stopped_state()
+            return
+        end
+        local line = out:match("^([^\r\n]+)") or ""
+        local parts = {}
+        for field in (line .. "\t"):gmatch("([^\t]*)\t") do
+            parts[#parts + 1] = field
+        end
+        local st_str = parts[1]
+        if not st_str or #st_str == 0 or st_str == "Stopped" then
+            reset_stopped_state()
+            return
+        end
+        local len_s = (tonumber(parts[6]) or 0) / 1000000.0
+        local pos_s = (tonumber(parts[7]) or 0) / 1000000.0
+        local pname = parts[8] or "Media Player"
+        local src   = pname:lower():find("spotify") and "spotify" or "ytmusic"
+        apply_media_state(
+            parts[2], parts[3], parts[4], parts[5],
+            len_s, pos_s, 1.0, st_str,
+            src, nil, pname,
+            src == "spotify", src ~= "spotify"
+        )
+    end)
 end
 
 function mpris.get_position()
@@ -198,17 +276,29 @@ function mpris.set_source(src)
     mpris.refresh()
 end
 
-function mpris.play_pause()
+local function dispatch_media_cmd(native_act, pctl_act, delay_ms)
     local pref = config.music_source or "auto"
     if qwen_native and qwen_native.media_control then
-        qwen_native.media_control("play_pause", 0, pref)
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, function()
+        qwen_native.media_control(native_act, 0, pref)
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay_ms or 120, function()
             mpris.refresh()
             return false
         end)
         return
     end
-    exec_async({"playerctl", "play-pause"}, function() mpris.refresh() end)
+    exec_async({"playerctl", pctl_act}, function() mpris.refresh() end)
+end
+
+function mpris.play()
+    dispatch_media_cmd("play", "play", 120)
+end
+
+function mpris.pause()
+    dispatch_media_cmd("pause", "pause", 120)
+end
+
+function mpris.play_pause()
+    dispatch_media_cmd("play_pause", "play-pause", 120)
 end
 
 function mpris.next()

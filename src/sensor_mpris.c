@@ -1,6 +1,7 @@
 #include "kitsu.h"
 
 #include <poll.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,7 @@ struct sensor_mpris {
     kitsu_queue_t *queue;
     pthread_t thread;
     int stop_efd;
-    bool running;
+    _Atomic bool running;
     char last_status[32];
     char last_title[256];
     char last_artist[256];
@@ -312,12 +313,12 @@ static void *mpris_thread_main(void *arg) {
     scan_active_players(m, bus);
     fprintf(stderr, "[kitsu-mpris] Suscrito a PropertiesChanged en /org/mpris/MediaPlayer2 (event-driven)\n");
 
-    while (m->running) {
+    while (atomic_load(&m->running)) {
         int r;
         while ((r = sd_bus_process(bus, NULL)) > 0) {
-            if (!m->running) break;
+            if (!atomic_load(&m->running)) break;
         }
-        if (r < 0 || !m->running) break;
+        if (r < 0 || !atomic_load(&m->running)) break;
 
         int bus_fd = sd_bus_get_fd(bus);
         int events = sd_bus_get_events(bus);
@@ -360,7 +361,7 @@ sensor_mpris_t *sensor_mpris_start(kitsu_queue_t *q) {
         free(m);
         return NULL;
     }
-    m->running = true;
+    atomic_store(&m->running, true);
     if (pthread_create(&m->thread, NULL, mpris_thread_main, m) != 0) {
         close(m->stop_efd);
         free(m);
@@ -371,7 +372,7 @@ sensor_mpris_t *sensor_mpris_start(kitsu_queue_t *q) {
 
 void sensor_mpris_stop(sensor_mpris_t *m) {
     if (!m) return;
-    m->running = false;
+    atomic_store(&m->running, false);
     uint64_t one = 1;
     ssize_t w = write(m->stop_efd, &one, sizeof(one));
     (void)w;

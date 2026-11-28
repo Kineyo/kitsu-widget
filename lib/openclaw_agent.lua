@@ -153,6 +153,10 @@ function agent.handle_slash_command(text, callback)
         end)
         return true
 
+    elseif cmd == "clear" or cmd == "limpiar" then
+        callback("__KITSU_CLEAR__")
+        return true
+
     elseif cmd == "model" or cmd == "modelo" then
         if #arg_str > 0 then
             config.chat_model  = arg_str
@@ -163,8 +167,8 @@ function agent.handle_slash_command(text, callback)
         else
             callback(string.format(
                 "**[Modelos Configurados]**\n- Chat Local: `%s`\n- Gramatica Local: `%s`\n- Proveedor Activo: `%s`",
-                config.chat_model or "qwen3.0-0.8b.gguf",
-                config.grammar_model or "es-grammar.gguf",
+                config.chat_model or "LFM3-1.7B-Q4_K_M.gguf",
+                config.grammar_model or "LFM3-1.7B-Q4_K_M.gguf",
                 config.inference_provider or "local"
             ))
         end
@@ -212,7 +216,7 @@ function agent.get_system_prompt()
     end
 
     local tools_str = table.concat(tool_lines, "\n")
-    return string.format([[Eres OpenClaw-Qwen, un asistente de escritorio local ultraligero impulsado por llama.cpp.
+    return string.format([[Eres Kitsu (OpenClaw), un asistente de escritorio local ultraligero impulsado por llama.cpp.
 Habilidades activas del sistema:
 %s
 

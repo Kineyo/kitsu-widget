@@ -70,8 +70,12 @@ int main(int argc, char** argv) {
     std::string root_dir = exe_dir + "/..";
 
 #if !defined(_WIN32)
-    if (!file_exists(root_dir + "/lib/main.lua") && file_exists("/opt/qwen-widget/lib/main.lua")) {
-        root_dir = "/opt/qwen-widget";
+    if (!file_exists(root_dir + "/lib/main.lua")) {
+        if (file_exists("/opt/kitsu/lib/main.lua")) {
+            root_dir = "/opt/kitsu";
+        } else if (file_exists("/opt/qwen-widget/lib/main.lua")) {
+            root_dir = "/opt/qwen-widget";
+        }
     }
 
     std::string lua_path =
@@ -81,13 +85,25 @@ int main(int argc, char** argv) {
         root_dir + "/lib/?.so;" +
         "/usr/lib/x86_64-linux-gnu/lua/5.3/?.so;" +
         "/usr/lib/x86_64-linux-gnu/lua/5.3/?/corelgilua51.so;" +
+        "/usr/lib/aarch64-linux-gnu/lua/5.3/?.so;" +
+        "/usr/lib/aarch64-linux-gnu/lua/5.3/?/corelgilua51.so;" +
+        "/usr/lib64/lua/5.3/?.so;" +
         "/usr/lib/lua/5.3/?.so;;";
 
+    setenv("KITSU_DIR", root_dir.c_str(), 1);
+    setenv("KITSU_ROOT", root_dir.c_str(), 1);
     setenv("QWEN_WIDGET_DIR", root_dir.c_str(), 1);
     setenv("QWEN_WIDGET_ROOT", root_dir.c_str(), 1);
     setenv("LUA_PATH", lua_path.c_str(), 1);
     setenv("LUA_CPATH", lua_cpath.c_str(), 1);
-    setenv("GDK_BACKEND", "x11", 0);
+#if defined(__linux__)
+    const char* wl_dpy = getenv("WAYLAND_DISPLAY");
+    if (wl_dpy && wl_dpy[0] && file_exists(root_dir + "/lib/kitsu_layer_shell.so")) {
+        setenv("GDK_BACKEND", "wayland", 0);
+    } else {
+        setenv("GDK_BACKEND", "x11", 0);
+    }
+#endif
 
     const char* old_ld = getenv("LD_LIBRARY_PATH");
     std::string new_ld = root_dir + "/lib/native:" + root_dir + "/lib";
@@ -103,13 +119,14 @@ int main(int argc, char** argv) {
     std::string script = root_dir + "/lib/main.lua";
     std::vector<std::string> candidates = {
         root_dir + "/bin/lua5.3",
+        "/opt/kitsu/bin/lua5.3",
         "/opt/qwen-widget/bin/lua5.3",
         "/usr/bin/lua5.3",
         "/usr/local/bin/lua5.3"
     };
     const char* home = getenv("HOME");
     if (home && home[0]) {
-        candidates.insert(candidates.begin() + 2, std::string(home) + "/.local/bin/lua5.3");
+        candidates.insert(candidates.begin() + 3, std::string(home) + "/.local/bin/lua5.3");
     }
 
     for (const auto& cand : candidates) {
@@ -137,12 +154,25 @@ int main(int argc, char** argv) {
     execvp("luajit", args.data());
     execvp("lua", args.data());
 
-    fprintf(stderr, "[qwen-widget-bin] Error: Lua 5.3 runtime not found.\n");
+    fprintf(stderr, "[kitsu-bin] Error: Lua 5.3 runtime not found.\n");
     return 1;
 #else
     std::string script = root_dir + "\\lib\\main.lua";
     std::string lua_exe = root_dir + "\\bin\\lua53.exe";
-    std::string cmd = "\"" + lua_exe + "\" \"" + script + "\"";
-    return system(cmd.c_str());
+    std::string lua_path = root_dir + "\\lib\\?.lua;" + root_dir + "\\?.lua;;";
+    std::string lua_cpath = root_dir + "\\lib\\?.dll;" + root_dir + "\\bin\\?.dll;;";
+    _putenv_s("KITSU_DIR", root_dir.c_str());
+    _putenv_s("KITSU_ROOT", root_dir.c_str());
+    _putenv_s("LUA_PATH", lua_path.c_str());
+    _putenv_s("LUA_CPATH", lua_cpath.c_str());
+
+    std::vector<const char*> args;
+    args.push_back(lua_exe.c_str());
+    args.push_back(script.c_str());
+    for (int i = 1; i < argc; ++i) {
+        args.push_back(argv[i]);
+    }
+    args.push_back(nullptr);
+    return static_cast<int>(_spawnv(_P_WAIT, lua_exe.c_str(), const_cast<char* const*>(args.data())));
 #endif
 }

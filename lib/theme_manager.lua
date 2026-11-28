@@ -38,6 +38,9 @@ function M.find_theme_dir(theme_id)
     if not theme_id or type(theme_id) ~= "string" or #theme_id == 0 then
         return nil
     end
+    if not theme_id:match("^[A-Za-z0-9_%-]+$") then
+        return nil
+    end
 
     local user_dir = M.get_user_themes_dir() .. "/" .. theme_id
     local f_user = io.open(user_dir .. "/theme.json", "r")

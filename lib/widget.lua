@@ -1,7 +1,7 @@
 ----------------------------------------------------------------------
 -- widget.lua  –  Main Floating Bubble with State Machine Sprites,
 --                Real-Time Docked Panel Tracking (Player, Chat, Lyrics,
---                Bubbles), and Strict <= 500 MB RAM Controller.
+--                Bubbles), and RAM Controller (KITSU_RAM_BUDGET_MB).
 --                Zero emojis anywhere.
 ----------------------------------------------------------------------
 local lgi    = require("lgi")
@@ -33,7 +33,7 @@ if not ok_native then qwen_native = nil end
 
 local widget = {}
 widget.window = nil
-widget.state  = "idle" -- "idle" | "hover" | "chatting" | "thinking" | "music" | "grammar" | "error"
+widget.state  = "idle" -- "idle" | "hover" | "chatting" | "music" | "grammar" | "error"
 
 local sprites          = {}
 local wx, wy           = 0, 0
@@ -56,6 +56,7 @@ local idle_timer_id = nil
 local is_falling = false
 local is_walking = false
 local is_dragged = false
+local press_start_ms = 0
 local last_active_action_ms = 0
 
 local function get_widget_dims()
@@ -181,7 +182,7 @@ function widget.reload_assistant()
 end
 
 function widget.set_state(new_state)
-    if new_state == "idle" then
+    if new_state == "idle" or new_state == "thinking" then
         active_override_state = nil
     else
         active_override_state = new_state
@@ -511,8 +512,6 @@ local function on_draw(self, cr)
             gc = config.ACCENT_PINK
         elseif st == "grammar" then
             gc = { 0.20, 0.83, 0.60 }
-        elseif st == "thinking" then
-            gc = { 0.96, 0.72, 0.18 }
         elseif st == "error" then
             gc = { 0.94, 0.27, 0.27 }
         end
@@ -641,7 +640,7 @@ function widget.build()
 
     -- Preload all state sprites from assets/sprites/ and assistant PNG sequences
     local s = config.BUBBLE_SIZE or 72
-    for _, st in ipairs({ "idle", "hover", "chatting", "thinking", "music", "grammar", "error" }) do
+    for _, st in ipairs({ "idle", "hover", "chatting", "music", "grammar", "error" }) do
         sprites[st] = utils.load_sprite(st, s)
     end
     if config.display_mode == "assistant" then
@@ -708,8 +707,17 @@ function widget.build()
         if event.button == 1 and (event.type == 5 or event.type == Gdk.EventType["2BUTTON_PRESS"]) then
             dragging = false
             was_drag = false
-            lyrics_bubble.hide()
-            show_next_data()
+            is_dragged = false
+            if config.display_mode == "assistant" then
+                bubbles.hide()
+                lyrics_bubble.hide()
+                chat.build(win)
+                chat.toggle(wx, wy, cur_sz, snap_edge)
+                refresh_effective_state()
+            else
+                lyrics_bubble.hide()
+                show_next_data()
+            end
             return true
         end
 
@@ -719,6 +727,13 @@ function widget.build()
             was_drag = false
             drag_ox = event.x
             drag_oy = event.y
+            press_start_ms = math.floor(GLib.get_monotonic_time() / 1000)
+            if config.display_mode == "assistant" then
+                is_dragged = true
+                is_falling = false
+                is_walking = false
+                refresh_effective_state()
+            end
             pcall(function()
                 local gwin = win:get_window()
                 if gwin then
@@ -784,8 +799,34 @@ function widget.build()
                 end
             end)
             local did_drag = was_drag
+            local held_ms = math.floor(GLib.get_monotonic_time() / 1000) - press_start_ms
             dragging = false
             was_drag = false
+            if config.display_mode == "assistant" then
+                if did_drag or held_ms >= 220 then
+                    is_dragged = false
+                    snap_to_edge(win, wx, wy)
+                else
+                    local collab_cycle = { "idle_static", "collab_phone", "collab_book", "collab_laptop" }
+                    local next_idx = 1
+                    for ci, st_name in ipairs(collab_cycle) do
+                        if idle_collab_state == st_name then
+                            next_idx = (ci % #collab_cycle) + 1
+                            break
+                        end
+                    end
+                    idle_collab_state = collab_cycle[next_idx]
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, function()
+                        if not dragging then
+                            is_dragged = false
+                            animate_fall_and_walk(win, wx, wy)
+                        end
+                        return false
+                    end)
+                end
+                return true
+            end
+
             if is_dragged then
                 is_dragged = false
             end
@@ -965,16 +1006,16 @@ function widget.start()
     dbus_l.start()
     mpris.start()
 
-    -- Verify & auto-download default GGUF models (es-grammar + qwen3.0-0.8b) on first run
+    -- Verify & auto-download default GGUF models (LFM3-1.7B-Q4_K_M) on first run
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, function()
         local st = model_mgr.status()
         if not st.grammar.ready or not st.chat.ready then
             local cw, ch = get_widget_dims()
-            bubbles.show("[Instalacion IA] Descargando modelos locales por defecto (es-grammar y qwen3.0-0.8b)...", wx, wy, math.max(cw, ch), snap_edge, 10000)
+            bubbles.show("[Instalacion IA] Descargando modelo local LiquidAI LFM3-1.7B...", wx, wy, math.max(cw, ch), snap_edge, 10000)
             model_mgr.ensure_defaults(nil, function(ok_all)
                 if ok_all then
                     local cw2, ch2 = get_widget_dims()
-                    bubbles.show("[Modelos Listos] es-grammar.gguf y qwen3.0-0.8b.gguf verificados.", wx, wy, math.max(cw2, ch2), snap_edge, 6000)
+                    bubbles.show("[Modelo Listo] LFM3-1.7B-Q4_K_M.gguf verificado.", wx, wy, math.max(cw2, ch2), snap_edge, 6000)
                 end
             end)
         end
@@ -994,12 +1035,13 @@ function widget.start()
         text_popup.start_watcher()
     end
 
-    -- Strict <= 500 MB RAM hygiene timer (Lua GC + C++ malloc_trim/mmap guard)
+    -- RAM hygiene timer (Lua GC + C++ malloc_trim/mmap guard)
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20000, function()
         collectgarbage("step", 120)
         if qwen_native and qwen_native.get_memory_stats then
             local ms = qwen_native.get_memory_stats()
-            if ms and ms.total_rss_mb and ms.total_rss_mb > 420 then
+            local rss_trim_mb = math.max(420, (tonumber(os.getenv("KITSU_RAM_BUDGET_MB")) or 1600) * 0.85)
+            if ms and ms.total_rss_mb and ms.total_rss_mb > rss_trim_mb then
                 pcall(qwen_native.trim_memory)
                 collectgarbage("collect")
             end

@@ -7,12 +7,16 @@ on:
       - master
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag personalizado para el release (opcional, ej. v2.4.1)'
+        description: 'Tag personalizado para el release (opcional, ej. v3.0.0)'
         required: false
-        default: 'v2.4.1'
+        default: 'v3.0.0'
       is_prerelease:
         description: 'Marcar como Pre-release'
         type: boolean
@@ -27,10 +31,39 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # 0. Fast CI Verification (Build C11, C++17, Lua/Shell syntax & Unit Tests)
+  # ---------------------------------------------------------------------------
+  ci-verify:
+    name: CI Verify (C11, C++17 & Tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ gcc make pkg-config \
+            libwayland-dev wayland-protocols libcurl4-openssl-dev libsystemd-dev zlib1g-dev \
+            libglib2.0-dev libx11-dev libxfixes-dev libxi-dev lua5.3
+
+      - name: Compile C11 Wayland engine & run tests
+        run: |
+          make all
+          make test
+
+      - name: Compile C++17 suite extensions
+        run: |
+          cmake -S . -B build-ci -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-ci -j"$(nproc)"
+
+  # ---------------------------------------------------------------------------
   # 1. Linux (Debian / Ubuntu / Pop!_OS .deb + Universal .tar.gz)
   # ---------------------------------------------------------------------------
   build-debian-and-universal:
     name: Linux (.deb Debian/Ubuntu + Universal .tar.gz)
+    needs: ci-verify
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -40,26 +73,30 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake g++ gcc make pkg-config \
+            libwayland-dev wayland-protocols libcurl4-openssl-dev libsystemd-dev zlib1g-dev \
             libglib2.0-dev libx11-dev libxfixes-dev libxi-dev \
             lua5.3 liblua5.3-dev lua-lgi gir1.2-gtk-3.0 curl unzip python3 patchelf
 
-      - name: Fetch embedded llama.cpp runtime (Linux x86_64)
+      - name: Fetch latest llama.cpp runtime (Linux x86_64)
         run: |
           mkdir -p bin lib/native dist
-          curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/b5092/llama-b5092-bin-ubuntu-x64.zip" -o /tmp/llama.zip
-          python3 -c "import zipfile; zipfile.ZipFile('/tmp/llama.zip').extractall('/tmp/llama_out')"
-          cp -f /tmp/llama_out/build/bin/llama-server bin/llama-server
-          chmod +x bin/llama-server
-          cp -a /tmp/llama_out/build/bin/lib*.so* lib/native/ || true
+          LLAMA_URL=$(curl -sSL "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" \
+            | python3 -c 'import sys,json; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if "ubuntu-x64" in a["name"] and (a["name"].endswith(".zip") or a["name"].endswith(".tar.gz"))), ""))')
+          curl -sSL "$LLAMA_URL" -o /tmp/llama.pkg
+          mkdir -p /tmp/llama_out
+          if [[ "$LLAMA_URL" == *.zip ]]; then
+            python3 -c "import zipfile; zipfile.ZipFile('/tmp/llama.pkg').extractall('/tmp/llama_out')"
+          else
+            tar -xf /tmp/llama.pkg -C /tmp/llama_out
+          fi
+          find /tmp/llama_out -type f -name "llama-server" -exec cp -f {} bin/llama-server \;
+          chmod 755 bin/llama-server
+          find /tmp/llama_out -type f -name "lib*.so*" -exec cp -af {} lib/native/ \; || true
 
-      - name: Build native C/C++ modules & generate .deb and .tar.gz
+      - name: Build native modules & generate .deb and .tar.gz
         run: |
           chmod +x scripts/build_packages.sh
           ./scripts/build_packages.sh
-
-      - name: List dist contents
-        run: |
-          ls -la dist || true
 
       - name: Generate Linux SHA256 checksums
         run: |
@@ -81,13 +118,15 @@ jobs:
   # ---------------------------------------------------------------------------
   build-archlinux:
     name: Arch Linux (.pkg.tar.zst)
+    needs: ci-verify
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     container:
       image: archlinux:base-devel
     steps:
       - name: Install Arch dependencies
         run: |
-          pacman -Syu --noconfirm git cmake gcc pkgconf lua53 gtk3 glib2 libx11 libxfixes libxi curl unzip python
+          pacman -Syu --noconfirm git cmake gcc pkgconf lua53 gtk3 glib2 libx11 libxfixes libxi curl unzip python wayland wayland-protocols
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -95,21 +134,24 @@ jobs:
       - name: Build Arch package (.pkg.tar.zst)
         run: |
           mkdir -p bin lib/native dist
-          curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/b5092/llama-b5092-bin-ubuntu-x64.zip" -o /tmp/llama.zip
-          python -c "import zipfile; zipfile.ZipFile('/tmp/llama.zip').extractall('/tmp/llama_out')"
-          cp -f /tmp/llama_out/build/bin/llama-server bin/llama-server
-          chmod +x bin/llama-server
-          cp -a /tmp/llama_out/build/bin/lib*.so* lib/native/ || true
-          
+          LLAMA_URL=$(curl -sSL "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" \
+            | python -c 'import sys,json; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if "ubuntu-x64" in a["name"] and (a["name"].endswith(".zip") or a["name"].endswith(".tar.gz"))), ""))')
+          curl -sSL "$LLAMA_URL" -o /tmp/llama.pkg
+          mkdir -p /tmp/llama_out
+          if [[ "$LLAMA_URL" == *.zip ]]; then
+            python -c "import zipfile; zipfile.ZipFile('/tmp/llama.pkg').extractall('/tmp/llama_out')"
+          else
+            tar -xf /tmp/llama.pkg -C /tmp/llama_out
+          fi
+          find /tmp/llama_out -type f -name "llama-server" -exec cp -f {} bin/llama-server \;
+          chmod 755 bin/llama-server
+          find /tmp/llama_out -type f -name "lib*.so*" -exec cp -af {} lib/native/ \; || true
+
           useradd -m builder && chown -R builder:builder .
           su builder -c "git config --global --add safe.directory '*'; cd packaging/arch && makepkg -f --nodeps"
           cp packaging/arch/*.pkg.tar.zst dist/ 2>/dev/null || true
           cp packaging/arch/PKGBUILD dist/ 2>/dev/null || true
           cd dist && sha256sum *.pkg.tar.zst > SHA256SUMS-arch.txt 2>/dev/null || true
-
-      - name: List dist contents
-        run: |
-          ls -la dist || true
 
       - name: Upload Arch Linux artifacts
         uses: actions/upload-artifact@v4
@@ -126,6 +168,8 @@ jobs:
   # ---------------------------------------------------------------------------
   build-windows:
     name: Windows (.exe NSIS Installer & Portable .zip)
+    needs: ci-verify
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -137,18 +181,15 @@ jobs:
           choco install nsis -y
           echo "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Fetch embedded llama.cpp runtime (Windows x64)
+      - name: Fetch latest llama.cpp runtime (Windows x64)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path bin, lib\native, dist
-          $url = "https://github.com/ggml-org/llama.cpp/releases/download/b5092/llama-b5092-bin-win-avx2-x64.zip"
-          Invoke-WebRequest -Uri $url -OutFile llama-win.zip
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+          $asset = $rel.assets | Where-Object { $_.name -match "win-cpu-x64|win-avx2-x64" -and $_.name -match "\.zip$" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile llama-win.zip
           Expand-Archive -Path llama-win.zip -DestinationPath llama_tmp -Force
-          if (Test-Path "llama_tmp\build\bin\llama-server.exe") {
-            Copy-Item "llama_tmp\build\bin\llama-server.exe" -Destination "bin\llama-server.exe" -Force
-          } elseif (Test-Path "llama_tmp\llama-server.exe") {
-            Copy-Item "llama_tmp\llama-server.exe" -Destination "bin\llama-server.exe" -Force
-          }
+          Get-ChildItem -Path "llama_tmp" -Filter "llama-server.exe" -Recurse | Select-Object -First 1 | Copy-Item -Destination "bin\llama-server.exe" -Force
           Get-ChildItem -Path "llama_tmp" -Filter "*.dll" -Recurse | Copy-Item -Destination "lib\native\" -Force
 
       - name: Configure and compile C/C++ native modules
@@ -156,8 +197,7 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release
-          
-          # Copiar binarios compilados donde NSIS y la app los esperan
+
           Get-ChildItem -Path build -Filter "*kitsu-bin.exe" -Recurse | Select-Object -First 1 | ForEach-Object {
             Copy-Item $_.FullName -Destination "bin\kitsu-bin.exe" -Force
             Copy-Item $_.FullName -Destination "bin\qwen-widget-bin.exe" -Force
@@ -185,22 +225,17 @@ jobs:
           } else {
             makensis packaging/windows/installer.nsi
           }
-          if (Test-Path "dist\Kitsu-2.4.1-Setup-x64.exe") {
-            Copy-Item "dist\Kitsu-2.4.1-Setup-x64.exe" -Destination "dist\QwenWidget-2.4.1-Setup-x64.exe" -Force
+          if (Test-Path "dist\Kitsu-3.0.0-Setup-x64.exe") {
+            Copy-Item "dist\Kitsu-3.0.0-Setup-x64.exe" -Destination "dist\QwenWidget-3.0.0-Setup-x64.exe" -Force
           }
 
       - name: Create Portable Windows .zip
         shell: pwsh
         run: |
-          Compress-Archive -Path bin, lib, assets, themes, README.md, LICENSE -DestinationPath "dist\kitsu-2.4.1-windows-x64.zip" -Force
-          Copy-Item "dist\kitsu-2.4.1-windows-x64.zip" -Destination "dist\qwen-widget-2.4.1-windows-x64.zip" -Force
+          Compress-Archive -Path bin, lib, lua, assets, themes, README.md, LICENSE -DestinationPath "dist\kitsu-3.0.0-windows-x64.zip" -Force
+          Copy-Item "dist\kitsu-3.0.0-windows-x64.zip" -Destination "dist\qwen-widget-3.0.0-windows-x64.zip" -Force
           cd dist
           Get-ChildItem -File -Include *.exe, *.zip | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $($_.Path | Split-Path -Leaf)" } | Out-File -Encoding utf8 "SHA256SUMS-windows.txt"
-
-      - name: List dist contents
-        shell: pwsh
-        run: |
-          Get-ChildItem dist
 
       - name: Upload Windows Installer and Portable
         uses: actions/upload-artifact@v4
@@ -217,18 +252,26 @@ jobs:
   # ---------------------------------------------------------------------------
   build-macos:
     name: macOS (.dmg & .pkg)
+    needs: ci-verify
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch embedded llama.cpp runtime (macOS arm64 Metal)
+      - name: Fetch latest llama.cpp runtime (macOS arm64 Metal)
         run: |
-          mkdir -p bin lib/native dist
-          curl -sL "https://github.com/ggml-org/llama.cpp/releases/download/b5092/llama-b5092-bin-macos-arm64.zip" -o /tmp/llama-mac.zip
-          unzip -q /tmp/llama-mac.zip -d /tmp/llama_mac
+          mkdir -p bin lib/native dist /tmp/llama_mac
+          LLAMA_URL=$(curl -sSL "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" \
+            | python3 -c 'import sys,json; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if "macos-arm64" in a["name"] and (a["name"].endswith(".zip") or a["name"].endswith(".tar.gz"))), ""))')
+          curl -sSL "$LLAMA_URL" -o /tmp/llama-mac.pkg
+          if [[ "$LLAMA_URL" == *.zip ]]; then
+            unzip -q /tmp/llama-mac.pkg -d /tmp/llama_mac
+          else
+            tar -xf /tmp/llama-mac.pkg -C /tmp/llama_mac
+          fi
           find /tmp/llama_mac -type f -name "llama-server" -exec cp -f {} bin/llama-server \; || true
-          chmod +x bin/llama-server || true
+          chmod 755 bin/llama-server || true
           find /tmp/llama_mac -type f -name "*.dylib" -exec cp -f {} lib/native/ \; 2>/dev/null || true
 
       - name: Build C/C++ native layer & macOS DMG/PKG
@@ -238,10 +281,6 @@ jobs:
           chmod +x packaging/macos/build_dmg.sh
           ./packaging/macos/build_dmg.sh
           cd dist && shasum -a 256 *.dmg > SHA256SUMS-macos.txt 2>/dev/null || true
-
-      - name: List dist contents
-        run: |
-          ls -la dist || true
 
       - name: Upload macOS Installers
         uses: actions/upload-artifact@v4
@@ -259,12 +298,13 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs:
+      - ci-verify
       - build-debian-and-universal
       - build-archlinux
       - build-windows
       - build-macos
     runs-on: ubuntu-latest
-    if: always() && !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -274,22 +314,16 @@ jobs:
         with:
           path: release-assets
 
-      - name: Show downloaded assets
-        run: |
-          find release-assets -type f | sort
-
       - name: Prepare release files and consolidated checksums
         id: prep
         run: |
           mkdir -p final-release
           find release-assets/ -type f \( -name "*.deb" -o -name "*.tar.gz" -o -name "*.pkg.tar.zst" -o -name "*.exe" -o -name "*.zip" -o -name "*.dmg" -o -name "*.pkg" -o -name "PKGBUILD" \) -exec cp -f {} final-release/ \;
-          
+
           cd final-release
           sha256sum * > SHA256SUMS.txt 2>/dev/null || true
-          echo "=== ARCHIVOS LISTOS PARA EL RELEASE ==="
           ls -lh
-          
-          # Determinar Tag y Titulo del Release
+
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ github.event.inputs.tag_name }}" ]]; then
             RELEASE_TAG="${{ github.event.inputs.tag_name }}"
             RELEASE_NAME="Kitsu ${RELEASE_TAG}"
@@ -299,11 +333,11 @@ jobs:
             RELEASE_NAME="Kitsu ${RELEASE_TAG}"
             PRERELEASE="false"
           else
-            RELEASE_TAG="v2.4.1"
-            RELEASE_NAME="Kitsu v2.4.1"
+            RELEASE_TAG="v3.0.0"
+            RELEASE_NAME="Kitsu v3.0.0"
             PRERELEASE="false"
           fi
-          
+
           echo "release_tag=${RELEASE_TAG}" >> $GITHUB_OUTPUT
           echo "release_name=${RELEASE_NAME}" >> $GITHUB_OUTPUT
           echo "is_prerelease=${PRERELEASE}" >> $GITHUB_OUTPUT

@@ -94,6 +94,7 @@ elseif env_adir and #env_adir > 0 then
 end
 
 Gtk.init()
+pcall(os.setlocale, "C", "numeric")
 
 pcall(function()
     local s = Gtk.Settings.get_default()
@@ -113,8 +114,8 @@ io.stderr:write(string.format(
     native_ver,
     config.display_mode or "widget",
     theme_mgr.active_theme_id or "default",
-    config.chat_model or "qwen3.0-0.8b.gguf",
-    config.grammar_model or "es-grammar.gguf"
+    config.chat_model or "LFM3-1.7B-Q4_K_M.gguf",
+    config.grammar_model or "LFM3-1.7B-Q4_K_M.gguf"
 ))
 io.stderr:write("[kitsu] Base dir: " .. base_dir .. "\n")
 
@@ -136,4 +137,4 @@ end)
 Gtk.main()
 
 ai_engine.stop_local()
-io.stderr:write("[qwen-widget] Exited cleanly.\n")
+io.stderr:write("[kitsu-widget] Exited cleanly.\n")

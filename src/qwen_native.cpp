@@ -16,7 +16,7 @@
  *  2. Window Coordinate Tracking, Screen Clamping & Smooth Interpolation.
  *  3. Native Media IPC (MPRIS2 via GDBus on Linux for YouTube Music & Spotify,
  *     SMTC on Windows, MediaRemote on macOS).
- *  4. Native llama.cpp Inference Bridge & Strict Memory Controller (<= 500 MB).
+ *  4. Native llama.cpp Inference Bridge & Memory Controller (KITSU_RAM_BUDGET_MB).
  */
 
 #include <algorithm>
@@ -37,10 +37,13 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char **environ;
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -63,9 +66,11 @@
 typedef int pid_t;
 #elif defined(__APPLE__)
 #include <ApplicationServices/ApplicationServices.h>
+#include <crt_externs.h>
 #include <mach/mach.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -319,6 +324,10 @@ static int l_stop_selection_hook(lua_State *L) {
     return 1;
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+extern char **environ;
+#endif
+
 static int l_poll_selection(lua_State *L) {
     std::lock_guard<std::mutex> lk(g_sel_mutex);
     if (!g_sel_event.pending) {
@@ -330,6 +339,8 @@ static int l_poll_selection(lua_State *L) {
     lua_newtable(L);
     lua_pushstring(L, g_sel_event.type.c_str());
     lua_setfield(L, -2, "type");
+    lua_pushboolean(L, (g_sel_event.type == "clipboard") ? 1 : 0);
+    lua_setfield(L, -2, "clipboard_copied");
     lua_pushlstring(L, g_sel_event.text.data(), g_sel_event.text.size());
     lua_setfield(L, -2, "text");
     lua_pushinteger(L, g_sel_event.x);
@@ -845,10 +856,18 @@ static int l_media_control(lua_State *L) {
         /* Also adjust PulseAudio/PipeWire sink volume as fallback if browser player ignores MPRIS volume */
         if (!res) {
             int pct = static_cast<int>(std::round(clamped_vol * 100.0));
-            char cmd[128];
-            std::snprintf(cmd, sizeof(cmd), "pactl set-sink-volume @DEFAULT_SINK@ %d%% >/dev/null 2>&1 &", pct);
-            int rc = std::system(cmd);
-            (void)rc;
+            char vol_arg[32];
+            std::snprintf(vol_arg, sizeof(vol_arg), "%d%%", pct);
+            char *pactl_argv[] = {
+                const_cast<char *>("pactl"),
+                const_cast<char *>("set-sink-volume"),
+                const_cast<char *>("@DEFAULT_SINK@"),
+                vol_arg,
+                nullptr
+            };
+            g_spawn_async(nullptr, pactl_argv, nullptr,
+                          static_cast<GSpawnFlags>(G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+                          nullptr, nullptr, nullptr, nullptr);
         }
     }
 
@@ -865,12 +884,12 @@ static int l_media_control(lua_State *L) {
 }
 
 /* ==========================================================================
- * 4. NATIVE LLAMA.CPP BRIDGE & STRICT <= 500 MB MEMORY CONTROLLER
+ * 4. NATIVE LLAMA.CPP BRIDGE & MEMORY CONTROLLER (KITSU_RAM_BUDGET_MB)
  * ========================================================================== */
 static std::mutex g_llama_mutex;
 static pid_t g_llama_pid = -1;
 static std::string g_llama_model;
-static int g_llama_port = 18089;
+static int g_llama_port = 9931;
 
 static double read_proc_rss_mb(pid_t pid, double *out_anon_mb = nullptr) {
 #if defined(__linux__)
@@ -911,6 +930,17 @@ static double read_proc_rss_mb(pid_t pid, double *out_anon_mb = nullptr) {
     }
     if (pid > 0) CloseHandle(h);
     return mb;
+#elif defined(__APPLE__)
+    if (out_anon_mb) *out_anon_mb = 0.0;
+    if (pid <= 0) {
+        mach_task_basic_info_data_t info;
+        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                      reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+            return static_cast<double>(info.resident_size) / (1024.0 * 1024.0);
+        }
+    }
+    return 25.0;
 #else
     if (out_anon_mb) *out_anon_mb = 0.0;
     return 25.0;
@@ -990,9 +1020,9 @@ static LlamaCleanupGuard g_cleanup_guard;
 static int l_llama_ensure(lua_State *L) {
     const char *server_bin = luaL_checkstring(L, 1);
     const char *model_path = luaL_checkstring(L, 2);
-    int port = static_cast<int>(luaL_optinteger(L, 3, 18089));
-    int ctx_size = static_cast<int>(luaL_optinteger(L, 4, 512));
-    int threads = static_cast<int>(luaL_optinteger(L, 5, 4));
+    int port = static_cast<int>(luaL_optinteger(L, 3, 9931));
+    int ctx_size = static_cast<int>(luaL_optinteger(L, 4, 2048));
+    int threads = static_cast<int>(luaL_optinteger(L, 5, 3));
     const char *native_lib_dir = luaL_optstring(L, 6, "");
     const char *guard_so_path = luaL_optstring(L, 7, "");
 
@@ -1007,48 +1037,90 @@ static int l_llama_ensure(lua_State *L) {
     /* Stop any existing instance so two models never coexist in RAM */
     stop_llama_locked();
 
-    /* Clamp context size & threads for strict <= 500 MB RAM budget */
-    ctx_size = std::max(256, std::min(ctx_size, 2048));
-    threads = std::max(1, std::min(threads, 8));
+    /* Clamp context size & threads (max 3 CPU cores) */
+    ctx_size = std::max(256, std::min(ctx_size, 4096));
+    threads = std::max(1, std::min(threads, 3));
 
 #if defined(__linux__) || defined(__APPLE__)
+    /* Prepare argv, envp and FD bounds BEFORE fork() so child only invokes async-signal-safe calls */
+    std::string s_ctx = std::to_string(ctx_size);
+    std::string s_thr = std::to_string(threads);
+    std::string s_port = std::to_string(port);
+
+    std::string ld_val;
+    bool set_ld = false;
+    if (native_lib_dir && std::strlen(native_lib_dir) > 0) {
+        const char *old_ld = std::getenv("LD_LIBRARY_PATH");
+        ld_val = native_lib_dir;
+        if (old_ld && std::strlen(old_ld) > 0) {
+            ld_val += ":";
+            ld_val += old_ld;
+        }
+        set_ld = true;
+    }
+    bool set_preload = false;
+    const char *enable_guard = std::getenv("KITSU_ENABLE_MMAP_GUARD");
+    if (enable_guard && enable_guard[0] == '1' &&
+        guard_so_path && std::strlen(guard_so_path) > 0 && access(guard_so_path, R_OK) == 0) {
+        set_preload = true;
+    }
+
+    std::vector<std::string> env_store;
+#if defined(__APPLE__)
+    char **env_ptr = *_NSGetEnviron();
+#else
+    char **env_ptr = environ;
+#endif
+    if (env_ptr) {
+        for (char **e = env_ptr; *e != nullptr; ++e) {
+            if (set_ld && std::strncmp(*e, "LD_LIBRARY_PATH=", 16) == 0) continue;
+            if (set_preload && std::strncmp(*e, "LD_PRELOAD=", 11) == 0) continue;
+            env_store.emplace_back(*e);
+        }
+    }
+    if (set_ld) env_store.push_back("LD_LIBRARY_PATH=" + ld_val);
+    if (set_preload) env_store.push_back(std::string("LD_PRELOAD=") + guard_so_path);
+
+    std::vector<char *> envp_vec;
+    envp_vec.reserve(env_store.size() + 1);
+    for (auto &es : env_store) envp_vec.push_back(const_cast<char *>(es.c_str()));
+    envp_vec.push_back(nullptr);
+
+    const char *argv_child[] = {
+        server_bin,
+        "-m", model_path,
+        "-c", s_ctx.c_str(),
+        "-t", s_thr.c_str(),
+        "-tb", s_thr.c_str(),
+        "-b", "256",
+        "-ub", "128",
+        "-np", "1",
+        "--reasoning", "off",
+        "--reasoning-budget", "0",
+        "--no-warmup",
+        "--port", s_port.c_str(),
+        "--host", "127.0.0.1",
+        nullptr
+    };
+    long max_fd_long = sysconf(_SC_OPEN_MAX);
+    int max_fd = (max_fd_long > 3 && max_fd_long < 1024) ? static_cast<int>(max_fd_long) : 1024;
+
     pid_t pid = fork();
     if (pid == 0) {
-        /* Child process: configure environment & exec llama-server */
-        if (native_lib_dir && std::strlen(native_lib_dir) > 0) {
-            const char *old_ld = std::getenv("LD_LIBRARY_PATH");
-            std::string new_ld = native_lib_dir;
-            if (old_ld && std::strlen(old_ld) > 0) {
-                new_ld += ":";
-                new_ld += old_ld;
-            }
-            setenv("LD_LIBRARY_PATH", new_ld.c_str(), 1);
-        }
-        if (guard_so_path && std::strlen(guard_so_path) > 0 && access(guard_so_path, R_OK) == 0) {
-            setenv("LD_PRELOAD", guard_so_path, 1);
-        }
-
+#if defined(__linux__)
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+        setpriority(PRIO_PROCESS, 0, 15);
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);
             dup2(devnull, STDERR_FILENO);
-            close(devnull);
+            if (devnull > STDERR_FILENO) close(devnull);
         }
-
-        std::string s_ctx = std::to_string(ctx_size);
-        std::string s_thr = std::to_string(threads);
-        std::string s_port = std::to_string(port);
-
-        execl(server_bin, server_bin,
-              "-m", model_path,
-              "-c", s_ctx.c_str(),
-              "-t", s_thr.c_str(),
-              "-b", "128",
-              "-ub", "64",
-              "-np", "1",
-              "--port", s_port.c_str(),
-              "--host", "127.0.0.1",
-              static_cast<char *>(nullptr));
+        for (int fd = 3; fd < max_fd; ++fd) {
+            close(fd);
+        }
+        execve(server_bin, const_cast<char *const *>(argv_child), envp_vec.data());
         _exit(127);
     } else if (pid > 0) {
         g_llama_pid = pid;
@@ -1062,7 +1134,9 @@ static int l_llama_ensure(lua_State *L) {
     std::string s_ctx = std::to_string(ctx_size);
     std::string s_thr = std::to_string(threads);
     std::string s_port = std::to_string(port);
-    std::string cmd = "\"" + std::string(server_bin) + "\" -m \"" + std::string(model_path) + "\" -c " + s_ctx + " -t " + s_thr + " -b 128 -ub 64 -np 1 --port " + s_port + " --host 127.0.0.1";
+    std::string cmd = "\"" + std::string(server_bin) + "\" -m \"" + std::string(model_path) + "\" -c " + s_ctx +
+        " -t " + s_thr + " -tb " + s_thr + " -b 256 -ub 128 -np 1 --reasoning off --reasoning-budget 0 --no-warmup --port " +
+        s_port + " --host 127.0.0.1";
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof(si));
@@ -1070,7 +1144,8 @@ static int l_llama_ensure(lua_State *L) {
     si.dwFlags |= STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     ZeroMemory(&pi, sizeof(pi));
-    if (CreateProcessA(NULL, const_cast<char*>(cmd.c_str()), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (CreateProcessA(NULL, const_cast<char*>(cmd.c_str()), NULL, NULL, FALSE,
+                       CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi)) {
         g_llama_pid = static_cast<pid_t>(pi.dwProcessId);
         g_llama_model = model_path;
         g_llama_port = port;
@@ -1107,6 +1182,8 @@ static int l_llama_status(lua_State *L) {
     lua_newtable(L);
     lua_pushboolean(L, alive ? 1 : 0);
     lua_setfield(L, -2, "running");
+    lua_pushboolean(L, alive ? 1 : 0);
+    lua_setfield(L, -2, "ready");
     lua_pushinteger(L, static_cast<lua_Integer>(g_llama_pid));
     lua_setfield(L, -2, "pid");
     lua_pushstring(L, g_llama_model.c_str());
@@ -1122,7 +1199,8 @@ static int l_trim_memory(lua_State *L) {
     malloc_trim(0);
 #endif
     std::lock_guard<std::mutex> lk(g_llama_mutex);
-    if (!g_llama_model.empty()) {
+    const char *enable_guard = std::getenv("KITSU_ENABLE_MMAP_GUARD");
+    if (enable_guard && enable_guard[0] == '1' && !g_llama_model.empty()) {
         int fd = open(g_llama_model.c_str(), O_RDONLY);
         if (fd >= 0) {
             posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
@@ -1151,8 +1229,14 @@ static int l_get_memory_stats(lua_State *L) {
     double total_rss = widget_rss + llama_rss;
     double total_anon = widget_anon + llama_anon;
 
-    /* Enforce strict <= 500 MB budget automatically */
-    if (total_rss > 460.0) {
+    double budget_mb = 1600.0;
+    const char *env_budget = std::getenv("KITSU_RAM_BUDGET_MB");
+    if (env_budget && env_budget[0]) {
+        double v = std::strtod(env_budget, nullptr);
+        if (v >= 256.0) budget_mb = v;
+    }
+
+    if (total_rss > budget_mb * 0.92) {
 #if defined(__linux__) && defined(__GLIBC__)
         malloc_trim(0);
 #endif
@@ -1170,9 +1254,9 @@ static int l_get_memory_stats(lua_State *L) {
     lua_setfield(L, -2, "total_rss_mb");
     lua_pushnumber(L, total_anon);
     lua_setfield(L, -2, "total_anon_mb");
-    lua_pushnumber(L, 500.0);
+    lua_pushnumber(L, budget_mb);
     lua_setfield(L, -2, "budget_mb");
-    lua_pushboolean(L, (total_rss <= 500.0) ? 1 : 0);
+    lua_pushboolean(L, (total_rss <= budget_mb) ? 1 : 0);
     lua_setfield(L, -2, "within_budget");
     return 1;
 }
@@ -1230,7 +1314,7 @@ static const luaL_Reg qwen_native_funcs[] = {
     {"media_get_state",      l_media_get_state},
     {"media_control",        l_media_control},
 
-    /* 4. Native llama.cpp Bridge & Memory Controller (<= 500 MB) */
+    /* 4. Native llama.cpp Bridge & Memory Controller */
     {"llama_ensure",         l_llama_ensure},
     {"llama_stop",           l_llama_stop},
     {"llama_status",         l_llama_status},
@@ -1250,9 +1334,9 @@ static const luaL_Reg qwen_native_funcs[] = {
 
 extern "C" KITSU_EXPORT int luaopen_qwen_native(lua_State *L) {
     luaL_newlib(L, qwen_native_funcs);
-    lua_pushstring(L, "2.4.1-native-cpp17");
+    lua_pushstring(L, "3.0.0-native-cpp17");
     lua_setfield(L, -2, "VERSION");
-    lua_pushstring(L, "2.4.1-native-cpp17");
+    lua_pushstring(L, "3.0.0-native-cpp17");
     lua_setfield(L, -2, "version");
     return 1;
 }

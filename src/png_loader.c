@@ -79,6 +79,8 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
     uint8_t palette[256][3];
     uint8_t pal_alpha[256];
     int palette_len = 0;
+    bool has_trns_key = false;
+    uint16_t trns_r = 0, trns_g = 0, trns_b = 0;
     memset(palette, 0, sizeof(palette));
     memset(pal_alpha, 255, sizeof(pal_alpha));
 
@@ -97,8 +99,8 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
             uint8_t comp = data[10], filt = data[11], inter = data[12];
             bool ct_ok = (color_type == 0 || color_type == 2 || color_type == 3 ||
                           color_type == 4 || color_type == 6);
-            if (w <= 0 || h <= 0 || w > 8192 || h > 2048 ||
-                (uint64_t)w * (uint64_t)h > 8192ULL * 2048ULL ||
+            if (w <= 0 || h <= 0 || w > 8192 || h > 4096 ||
+                (uint64_t)w * (uint64_t)h > 8192ULL * 4096ULL ||
                 bit_depth != 8 || comp != 0 || filt != 0 || inter != 0 || !ct_ok) {
                 free(idat);
                 free(file_buf);
@@ -123,8 +125,21 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
                 for (size_t i = 0; i < n; i++) {
                     pal_alpha[i] = data[i];
                 }
+            } else if (color_type == 0 && len >= 2) {
+                trns_r = (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
+                has_trns_key = true;
+            } else if (color_type == 2 && len >= 6) {
+                trns_r = (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
+                trns_g = (uint16_t)(((uint16_t)data[2] << 8) | data[3]);
+                trns_b = (uint16_t)(((uint16_t)data[4] << 8) | data[5]);
+                has_trns_key = true;
             }
         } else if (memcmp(type, "IDAT", 4) == 0 && len > 0) {
+            if ((uint64_t)idat_len + (uint64_t)len > (uint64_t)fsz * 2ULL) {
+                free(idat);
+                free(file_buf);
+                return false;
+            }
             if (idat_len + len > idat_cap) {
                 size_t ncap = idat_cap ? idat_cap * 2 : 65536;
                 while (ncap < idat_len + len) ncap *= 2;
@@ -186,7 +201,11 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
             case 2: cur[x] = (uint8_t)(val + b); break;
             case 3: cur[x] = (uint8_t)(val + (((int)a + (int)b) >> 1)); break;
             case 4: cur[x] = (uint8_t)(val + paeth_pred(a, b, c)); break;
-            default: cur[x] = val; break;
+            default:
+                free(recon);
+                free(rgba);
+                free(raw);
+                return false;
             }
         }
 
@@ -202,7 +221,8 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
                 rgba[di + 0] = cur[si + 0];
                 rgba[di + 1] = cur[si + 1];
                 rgba[di + 2] = cur[si + 2];
-                rgba[di + 3] = 255;
+                rgba[di + 3] = (has_trns_key && cur[si + 0] == trns_r &&
+                                cur[si + 1] == trns_g && cur[si + 2] == trns_b) ? 0 : 255;
             } else if (color_type == 4) {
                 rgba[di + 0] = cur[si + 0];
                 rgba[di + 1] = cur[si + 0];
@@ -212,7 +232,7 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
                 rgba[di + 0] = cur[si];
                 rgba[di + 1] = cur[si];
                 rgba[di + 2] = cur[si];
-                rgba[di + 3] = 255;
+                rgba[di + 3] = (has_trns_key && cur[si] == trns_r) ? 0 : 255;
             } else { /* color_type == 3 */
                 uint8_t idx = cur[si];
                 if (idx < palette_len) {
@@ -247,12 +267,45 @@ static inline uint32_t premul_argb(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
 
 static void state_ring_color(kitsu_state_t st, uint8_t *r, uint8_t *g, uint8_t *b) {
     switch (st) {
-    case STATE_IDLE:     *r = 139; *g = 92;  *b = 246; break;
-    case STATE_MUSIC:    *r = 236; *g = 72;  *b = 153; break;
-    case STATE_THINKING: *r = 245; *g = 158; *b = 11;  break;
-    case STATE_TALKING:  *r = 6;   *g = 182; *b = 212; break;
-    default:             *r = 139; *g = 92;  *b = 246; break;
+    case STATE_IDLE:          *r = 139; *g = 92;  *b = 246; break;
+    case STATE_MUSIC:         *r = 236; *g = 72;  *b = 153; break;
+    case STATE_MUSIC_CODING:  *r = 236; *g = 72;  *b = 153; break;
+    case STATE_VIDEO:         *r = 99;  *g = 102; *b = 241; break;
+    case STATE_CODING:        *r = 16;  *g = 185; *b = 129; break;
+    case STATE_TALKING:       *r = 6;   *g = 182; *b = 212; break;
+    default:                  *r = 139; *g = 92;  *b = 246; break;
     }
+}
+
+static inline uint32_t bilerp_premul_argb(
+    const uint8_t *p00, const uint8_t *p10,
+    const uint8_t *p01, const uint8_t *p11,
+    float wx, float wy
+) {
+    float w00 = (1.0f - wx) * (1.0f - wy);
+    float w10 = wx * (1.0f - wy);
+    float w01 = (1.0f - wx) * wy;
+    float w11 = wx * wy;
+
+    float a00 = (float)p00[3] / 255.0f;
+    float a10 = (float)p10[3] / 255.0f;
+    float a01 = (float)p01[3] / 255.0f;
+    float a11 = (float)p11[3] / 255.0f;
+
+    float fa = (float)p00[3] * w00 + (float)p10[3] * w10 + (float)p01[3] * w01 + (float)p11[3] * w11;
+    float fr = (float)p00[0] * a00 * w00 + (float)p10[0] * a10 * w10 + (float)p01[0] * a01 * w01 + (float)p11[0] * a11 * w11;
+    float fg = (float)p00[1] * a00 * w00 + (float)p10[1] * a10 * w10 + (float)p01[1] * a01 * w01 + (float)p11[1] * a11 * w11;
+    float fb = (float)p00[2] * a00 * w00 + (float)p10[2] * a10 * w10 + (float)p01[2] * a01 * w01 + (float)p11[2] * a11 * w11;
+
+    uint32_t ia = (uint32_t)lroundf(fa);
+    uint32_t ir = (uint32_t)lroundf(fr);
+    uint32_t ig = (uint32_t)lroundf(fg);
+    uint32_t ib = (uint32_t)lroundf(fb);
+    if (ia > 255u) ia = 255u;
+    if (ir > ia) ir = ia;
+    if (ig > ia) ig = ia;
+    if (ib > ia) ib = ia;
+    return (ia << 24) | (ir << 16) | (ig << 8) | ib;
 }
 
 static void scale_to_argb_frame(const raw_rgba_t *src, uint32_t *dst, int y_shift) {
@@ -283,17 +336,7 @@ static void scale_to_argb_frame(const raw_rgba_t *src, uint32_t *dst, int y_shif
             const uint8_t *p01 = src->rgba + ((size_t)y1 * (size_t)src->w + (size_t)x0) * 4;
             const uint8_t *p11 = src->rgba + ((size_t)y1 * (size_t)src->w + (size_t)x1) * 4;
 
-            float w00 = (1.0f - wx) * (1.0f - wy);
-            float w10 = wx * (1.0f - wy);
-            float w01 = (1.0f - wx) * wy;
-            float w11 = wx * wy;
-
-            uint8_t r = (uint8_t)(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11);
-            uint8_t g = (uint8_t)(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11);
-            uint8_t b = (uint8_t)(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11);
-            uint8_t a = (uint8_t)(p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11);
-
-            dst[y * sz + x] = premul_argb(r, g, b, a);
+            dst[y * sz + x] = bilerp_premul_argb(p00, p10, p01, p11, wx, wy);
         }
     }
 }
@@ -349,17 +392,7 @@ static bool scale_subrect_aspect(
             const uint8_t *p01 = src->rgba + ((size_t)y1 * (size_t)src->w + (size_t)x0) * 4;
             const uint8_t *p11 = src->rgba + ((size_t)y1 * (size_t)src->w + (size_t)x1) * 4;
 
-            float w00 = (1.0f - wx) * (1.0f - wy);
-            float w10 = wx * (1.0f - wy);
-            float w01 = (1.0f - wx) * wy;
-            float w11 = wx * wy;
-
-            uint8_t r = (uint8_t)(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11);
-            uint8_t g = (uint8_t)(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11);
-            uint8_t b = (uint8_t)(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11);
-            uint8_t a = (uint8_t)(p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11);
-
-            pixels[(size_t)y * (size_t)dw + (size_t)x] = premul_argb(r, g, b, a);
+            pixels[(size_t)y * (size_t)dw + (size_t)x] = bilerp_premul_argb(p00, p10, p01, p11, wx, wy);
         }
     }
 
@@ -471,14 +504,7 @@ static void decorate_frame_overlay(uint32_t *buf, kitsu_state_t st, int frame_id
     }
 
     /* Animated 2-FPS badge indicator in bottom-left of sprite */
-    if (st == STATE_THINKING) {
-        for (int i = 0; i < 3; i++) {
-            float bx = 18.0f + (float)i * 8.0f;
-            float by = (float)sz - 16.0f + ((frame_idx == (i % 2)) ? -2.5f : 0.0f);
-            uint8_t a = (frame_idx == (i % 2)) ? 245 : 140;
-            blend_dot(buf, sz, bx, by, 2.7f, rr, rg, rb, a);
-        }
-    } else if (st == STATE_MUSIC) {
+    if (st == STATE_MUSIC || st == STATE_MUSIC_CODING) {
         float h1 = frame_idx ? 9.0f : 5.0f;
         float h2 = frame_idx ? 5.0f : 10.0f;
         float h3 = frame_idx ? 11.0f : 6.0f;
@@ -497,8 +523,16 @@ static void decorate_frame_overlay(uint32_t *buf, kitsu_state_t st, int frame_id
 }
 
 void sprites_load_all(kitsu_sprites_t *sp, const char *base_dir) {
-    const char *names[STATE_COUNT] = {"idle", "music", "thinking", "talking"};
-    const char *alt_names[STATE_COUNT] = {"idle", "music", "thinking", "chatting"};
+    const char *names[STATE_COUNT] = {
+        "idle", "music", "video", "coding", "music_coding",
+        "collab_laptop", "collab_phone", "collab_book",
+        "dragged", "falling", "walking", "talking"
+    };
+    const char *alt_names[STATE_COUNT] = {
+        "idle", "music", "hover", "grammar", "music",
+        "idle", "hover", "idle",
+        "hover", "hover", "idle", "chatting"
+    };
     const char *dir = (base_dir && base_dir[0]) ? base_dir : ".";
 
     for (int s = 0; s < STATE_COUNT; s++) {
@@ -506,18 +540,13 @@ void sprites_load_all(kitsu_sprites_t *sp, const char *base_dir) {
         char path[512];
         bool ok0 = false, ok1 = false;
 
-        const char *cands0[4] = {
-            "%s/assets/sprites/%s_0.png",
-            "%s/themes/navi_lain/assets/sprites/%s.png",
-            "%s/assets/sprites/%s.png",
-            "%s/assets/sprites/idle.png"
-        };
         for (int c = 0; c < 4 && !ok0; c++) {
             const char *nm = (c == 0) ? names[s] : alt_names[s];
-            if (c == 3) {
-                snprintf(path, sizeof(path), cands0[c], dir);
-            } else {
-                snprintf(path, sizeof(path), cands0[c], dir, nm);
+            switch (c) {
+            case 0: snprintf(path, sizeof(path), "%s/assets/sprites/%s_0.png", dir, nm); break;
+            case 1: snprintf(path, sizeof(path), "%s/themes/navi_lain/assets/sprites/%s.png", dir, nm); break;
+            case 2: snprintf(path, sizeof(path), "%s/assets/sprites/%s.png", dir, nm); break;
+            default: snprintf(path, sizeof(path), "%s/assets/sprites/idle.png", dir); break;
             }
             ok0 = load_png_rgba(path, &raw0);
         }
@@ -547,10 +576,18 @@ void sprites_load_all(kitsu_sprites_t *sp, const char *base_dir) {
 }
 
 static void load_anim_meta(const char *assistant_dir, int default_max_h, assistant_anim_meta_t *meta) {
-    meta->duration_ms[STATE_IDLE]     = 450;
-    meta->duration_ms[STATE_MUSIC]    = 180;
-    meta->duration_ms[STATE_THINKING] = 300;
-    meta->duration_ms[STATE_TALKING]  = 140;
+    meta->duration_ms[STATE_IDLE]          = 450;
+    meta->duration_ms[STATE_MUSIC]         = 180;
+    meta->duration_ms[STATE_VIDEO]         = 300;
+    meta->duration_ms[STATE_CODING]        = 220;
+    meta->duration_ms[STATE_MUSIC_CODING]  = 180;
+    meta->duration_ms[STATE_COLLAB_LAPTOP] = 350;
+    meta->duration_ms[STATE_COLLAB_PHONE]  = 350;
+    meta->duration_ms[STATE_COLLAB_BOOK]   = 450;
+    meta->duration_ms[STATE_DRAGGED]       = 140;
+    meta->duration_ms[STATE_FALLING]       = 100;
+    meta->duration_ms[STATE_WALKING]       = 120;
+    meta->duration_ms[STATE_TALKING]       = 140;
     for (int s = 0; s < STATE_COUNT; s++) {
         meta->sheet_frames[s] = 0;
     }
@@ -568,8 +605,16 @@ static void load_anim_meta(const char *assistant_dir, int default_max_h, assista
     fclose(f);
     buf[n] = '\0';
 
-    const char *ms_keys[STATE_COUNT] = {"idle_ms", "music_ms", "thinking_ms", "talking_ms"};
-    const char *fr_keys[STATE_COUNT] = {"idle_frames", "music_frames", "thinking_frames", "talking_frames"};
+    const char *ms_keys[STATE_COUNT] = {
+        "idle_static_ms", "music_ms", "video_ms", "coding_ms", "music_coding_ms",
+        "collab_laptop_ms", "collab_phone_ms", "collab_book_ms",
+        "dragged_ms", "falling_ms", "walking_ms", "talking_ms"
+    };
+    const char *fr_keys[STATE_COUNT] = {
+        "idle_static_frames", "music_frames", "video_frames", "coding_frames", "music_coding_frames",
+        "collab_laptop_frames", "collab_phone_frames", "collab_book_frames",
+        "dragged_frames", "falling_frames", "walking_frames", "talking_frames"
+    };
     for (int s = 0; s < STATE_COUNT; s++) {
         int val = 0;
         if (json_extract_int(buf, ms_keys[s], &val)) {
@@ -588,7 +633,7 @@ static void load_anim_meta(const char *assistant_dir, int default_max_h, assista
 
 static int try_load_numbered_pattern(
     const char *dir,
-    const char *fmt,
+    bool subdir,
     const char *name,
     int start_idx,
     int max_w,
@@ -598,7 +643,11 @@ static int try_load_numbered_pattern(
     int loaded = 0;
     char path[768];
     for (int i = 0; i < KITSU_MAX_ANIM_FRAMES; i++) {
-        snprintf(path, sizeof(path), fmt, dir, name, start_idx + i);
+        if (subdir) {
+            snprintf(path, sizeof(path), "%s/%s/%d.png", dir, name, start_idx + i);
+        } else {
+            snprintf(path, sizeof(path), "%s/%s_%d.png", dir, name, start_idx + i);
+        }
         raw_rgba_t raw = {0};
         if (!load_png_rgba(path, &raw)) {
             break;
@@ -678,13 +727,13 @@ static int load_assistant_state_from_dir(
     for (int ni = 0; ni < 2; ni++) {
         const char *nm = names_to_try[ni];
         if (!nm) continue;
-        int n = try_load_numbered_pattern(dir, "%s/%s_%d.png", nm, 0, max_w, max_h, seq);
+        int n = try_load_numbered_pattern(dir, false, nm, 0, max_w, max_h, seq);
         if (n > 0) return n;
-        n = try_load_numbered_pattern(dir, "%s/%s_%d.png", nm, 1, max_w, max_h, seq);
+        n = try_load_numbered_pattern(dir, false, nm, 1, max_w, max_h, seq);
         if (n > 0) return n;
-        n = try_load_numbered_pattern(dir, "%s/%s/%d.png", nm, 0, max_w, max_h, seq);
+        n = try_load_numbered_pattern(dir, true, nm, 0, max_w, max_h, seq);
         if (n > 0) return n;
-        n = try_load_numbered_pattern(dir, "%s/%s/%d.png", nm, 1, max_w, max_h, seq);
+        n = try_load_numbered_pattern(dir, true, nm, 1, max_w, max_h, seq);
         if (n > 0) return n;
     }
 
@@ -716,34 +765,42 @@ static int load_assistant_state_from_dir(
 static void resolve_assistant_dirs(
     const char *base_dir,
     const kitsu_config_t *cfg,
-    char dirs[4][512],
+    char dirs[6][512],
     int *out_count,
     char *primary_out,
     size_t primary_cap
 ) {
+    char user_states[512] = "";
     char user_dir[512] = "";
     const char *xdg = getenv("XDG_CONFIG_HOME");
     const char *home = getenv("HOME");
     if (xdg && xdg[0]) {
+        snprintf(user_states, sizeof(user_states), "%.480s/kitsu/states", xdg);
         snprintf(user_dir, sizeof(user_dir), "%.480s/kitsu-widget/assistant", xdg);
     } else if (home && home[0]) {
+        snprintf(user_states, sizeof(user_states), "%.480s/.config/kitsu/states", home);
         snprintf(user_dir, sizeof(user_dir), "%.480s/.config/kitsu-widget/assistant", home);
     }
 
+    char repo_states[512];
     char repo_dir[512];
+    snprintf(repo_states, sizeof(repo_states), "%.490s/assets/states", base_dir);
     snprintf(repo_dir, sizeof(repo_dir), "%.490s/assets/assistant", base_dir);
 
+    const char *env_states = getenv("KITSU_STATES_DIR");
     const char *env_dir = getenv("KITSU_ASSISTANT_DIR");
     const char *cfg_dir = (cfg && cfg->assistant_dir[0]) ? cfg->assistant_dir : NULL;
-    const char *raw_cands[4] = {
+    const char *raw_cands[6] = {
+        (env_states && env_states[0]) ? env_states : NULL,
         (env_dir && env_dir[0]) ? env_dir : NULL,
         cfg_dir,
-        user_dir[0] ? user_dir : NULL,
-        repo_dir
+        repo_states,
+        user_states[0] ? user_states : NULL,
+        user_dir[0] ? user_dir : repo_dir
     };
 
     int cnt = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 6; i++) {
         if (!raw_cands[i] || !raw_cands[i][0]) continue;
         bool dup = false;
         for (int j = 0; j < cnt; j++) {
@@ -782,6 +839,16 @@ void assets_destroy(kitsu_assets_t *assets) {
         }
         assets->assistant[s].frame_count = 0;
         assets->assistant[s].has_custom_frames = false;
+        free(assets->assistant_blinks[s].pixels);
+        assets->assistant_blinks[s].pixels = NULL;
+        assets->assistant_blinks[s].w = 0;
+        assets->assistant_blinks[s].h = 0;
+        assets->has_state_blink[s] = false;
+        free(assets->assistant_talkings[s].pixels);
+        assets->assistant_talkings[s].pixels = NULL;
+        assets->assistant_talkings[s].w = 0;
+        assets->assistant_talkings[s].h = 0;
+        assets->has_state_talking[s] = false;
     }
     free(assets->assistant_blink.pixels);
     assets->assistant_blink.pixels = NULL;
@@ -791,13 +858,37 @@ void assets_destroy(kitsu_assets_t *assets) {
     assets->assistant_source_dir[0] = '\0';
 }
 
+static bool load_named_frame_from_dirs(
+    char cand_dirs[6][512], int cand_count,
+    const char *n1, const char *n2,
+    int max_w, int max_h,
+    kitsu_anim_frame_t *out
+) {
+    const char *names[2] = { n1, n2 };
+    for (int ci = 0; ci < cand_count; ci++) {
+        if (!is_dir_exists(cand_dirs[ci])) continue;
+        for (int ni = 0; ni < 2; ni++) {
+            if (!names[ni] || !names[ni][0]) continue;
+            char path[768];
+            snprintf(path, sizeof(path), "%.511s/%s.png", cand_dirs[ci], names[ni]);
+            raw_rgba_t raw = {0};
+            if (load_png_rgba(path, &raw)) {
+                bool ok = scale_subrect_aspect(&raw, 0, 0, raw.w, raw.h, max_w, max_h, out);
+                free(raw.rgba);
+                if (ok) return true;
+            }
+        }
+    }
+    return false;
+}
+
 void assets_load_all(kitsu_assets_t *assets, const char *base_dir, const kitsu_config_t *cfg) {
     if (!assets) return;
     const char *dir = (base_dir && base_dir[0]) ? base_dir : ".";
 
     sprites_load_all(&assets->widget, dir);
 
-    char cand_dirs[4][512];
+    char cand_dirs[6][512];
     int cand_count = 0;
     char primary_dir[512];
     resolve_assistant_dirs(dir, cfg, cand_dirs, &cand_count, primary_dir, sizeof(primary_dir));
@@ -811,8 +902,32 @@ void assets_load_all(kitsu_assets_t *assets, const char *base_dir, const kitsu_c
     int max_h = meta.max_height;
     if (max_h > KITSU_ASSISTANT_MAX_H) max_h = KITSU_ASSISTANT_MAX_H;
 
-    const char *names[STATE_COUNT] = {"idle", "music", "thinking", "talking"};
-    const char *alt_names[STATE_COUNT] = {"idle", "music", "thinking", "chatting"};
+    const char *names[STATE_COUNT] = {
+        "4_static", "1_music", "2_video", "7_coding", "6_music_coding",
+        "5_1_collab_laptop", "5_2_collab_phone", "5_3_collab_book",
+        "dragged", "falling", "walking", "talking"
+    };
+    const char *alt_names[STATE_COUNT] = {
+        "idle", "music", "video", "coding", "music_coding",
+        "collab_laptop", "collab_phone", "collab_book",
+        "drag", "fall", "walk", "1_2_music_talking"
+    };
+    const char *blink_names1[STATE_COUNT] = {
+        "4_1_static_blink", "1_1_music_blink", "2_1_video_blink", "7_1_coding_blink", "6_1_music_coding_blink",
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    };
+    const char *blink_names2[STATE_COUNT] = {
+        "idle_blink", "music_blink", "video_blink", "coding_blink", "music_coding_blink",
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    };
+    const char *talk_names1[STATE_COUNT] = {
+        "talking", "1_2_music_talking", "2_2_video_talking", "7_2_coding_talking", "6_2_music_coding_talking",
+        "talking", "talking", "talking", NULL, NULL, NULL, "talking"
+    };
+    const char *talk_names2[STATE_COUNT] = {
+        "1_2_music_talking", "music_talking", "video_talking", "coding_talking", "music_coding_talking",
+        "1_2_music_talking", "1_2_music_talking", "1_2_music_talking", NULL, NULL, NULL, "chatting"
+    };
 
     for (int s = 0; s < STATE_COUNT; s++) {
         kitsu_anim_seq_t *seq = &assets->assistant[s];
@@ -831,18 +946,19 @@ void assets_load_all(kitsu_assets_t *assets, const char *base_dir, const kitsu_c
 
         /* Caso D: fallbacks seguros con alpha transparente */
         if (loaded == 0) {
-            char fb_dirs[4][512];
+            char fb_dirs[5][512];
             int fb_cnt = 0;
             if (primary_dir[0] && is_dir_exists(primary_dir)) {
                 snprintf(fb_dirs[fb_cnt++], 512, "%.511s", primary_dir);
             }
+            snprintf(fb_dirs[fb_cnt++], 512, "%.490s/assets/assistant", dir);
             snprintf(fb_dirs[fb_cnt++], 512, "%.470s/themes/navi_lain/assets/sprites", dir);
             snprintf(fb_dirs[fb_cnt++], 512, "%.485s/assets/sprites", dir);
 
             for (int fi = 0; fi < fb_cnt && loaded == 0; fi++) {
                 char path[768];
-                const char *tries[3] = {names[s], alt_names[s], "idle"};
-                for (int ti = 0; ti < 3 && loaded == 0; ti++) {
+                const char *tries[4] = {names[s], alt_names[s], "4_static", "idle"};
+                for (int ti = 0; ti < 4 && loaded == 0; ti++) {
                     snprintf(path, sizeof(path), "%.511s/%s.png", fb_dirs[fi], tries[ti]);
                     raw_rgba_t raw = {0};
                     if (load_png_rgba(path, &raw)) {
@@ -869,32 +985,46 @@ void assets_load_all(kitsu_assets_t *assets, const char *base_dir, const kitsu_c
 
         seq->frame_count = loaded;
         seq->has_custom_frames = (loaded > 1);
-    }
 
-    /* Parpadeo opcional (idle_blink.png / blink.png) */
-    assets->has_blink = false;
-    for (int ci = 0; ci < cand_count && !assets->has_blink; ci++) {
-        if (!is_dir_exists(cand_dirs[ci])) continue;
-        const char *blink_names[2] = {"idle_blink.png", "blink.png"};
-        for (int bi = 0; bi < 2 && !assets->has_blink; bi++) {
-            char path[768];
-            snprintf(path, sizeof(path), "%.511s/%s", cand_dirs[ci], blink_names[bi]);
-            raw_rgba_t raw = {0};
-            if (load_png_rgba(path, &raw)) {
-                if (scale_subrect_aspect(&raw, 0, 0, raw.w, raw.h, max_w, max_h, &assets->assistant_blink)) {
-                    assets->has_blink = true;
-                }
-                free(raw.rgba);
-            }
+        assets->has_state_blink[s] = false;
+        if (blink_names1[s] || blink_names2[s]) {
+            assets->has_state_blink[s] = load_named_frame_from_dirs(
+                cand_dirs, cand_count, blink_names1[s], blink_names2[s],
+                max_w, max_h, &assets->assistant_blinks[s]
+            );
+        }
+
+        assets->has_state_talking[s] = false;
+        if (talk_names1[s] || talk_names2[s]) {
+            assets->has_state_talking[s] = load_named_frame_from_dirs(
+                cand_dirs, cand_count, talk_names1[s], talk_names2[s],
+                max_w, max_h, &assets->assistant_talkings[s]
+            );
         }
     }
 
+    /* Parpadeo global opcional (4_1_static_blink.png / idle_blink.png / blink.png) */
+    assets->has_blink = load_named_frame_from_dirs(
+        cand_dirs, cand_count, "4_1_static_blink", "idle_blink",
+        max_w, max_h, &assets->assistant_blink
+    );
+    if (!assets->has_blink) {
+        assets->has_blink = load_named_frame_from_dirs(
+            cand_dirs, cand_count, "blink", NULL,
+            max_w, max_h, &assets->assistant_blink
+        );
+    }
+
     fprintf(stderr,
-            "[kitsu-assets] Cargados widget (112px) y asistente (%s: idle=%d music=%d think=%d talk=%d blink=%d)\n",
+            "[kitsu-assets] Asistente (%s: idle=%d music=%d video=%d code=%d mc=%d drag=%d fall=%d walk=%d blink=%d)\n",
             assets->assistant_source_dir,
             assets->assistant[STATE_IDLE].frame_count,
             assets->assistant[STATE_MUSIC].frame_count,
-            assets->assistant[STATE_THINKING].frame_count,
-            assets->assistant[STATE_TALKING].frame_count,
+            assets->assistant[STATE_VIDEO].frame_count,
+            assets->assistant[STATE_CODING].frame_count,
+            assets->assistant[STATE_MUSIC_CODING].frame_count,
+            assets->assistant[STATE_DRAGGED].frame_count,
+            assets->assistant[STATE_FALLING].frame_count,
+            assets->assistant[STATE_WALKING].frame_count,
             assets->has_blink ? 1 : 0);
 }

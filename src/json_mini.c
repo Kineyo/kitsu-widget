@@ -18,19 +18,36 @@ uint64_t kitsu_now_ms(void) {
 
 const char *kitsu_state_name(kitsu_state_t st) {
     switch (st) {
-    case STATE_IDLE:     return "idle";
-    case STATE_MUSIC:    return "music";
-    case STATE_THINKING: return "thinking";
-    case STATE_TALKING:  return "talking";
-    default:             return "idle";
+    case STATE_IDLE:          return "idle";
+    case STATE_MUSIC:         return "music";
+    case STATE_VIDEO:         return "video";
+    case STATE_CODING:        return "coding";
+    case STATE_MUSIC_CODING:  return "music_coding";
+    case STATE_COLLAB_LAPTOP: return "collab_laptop";
+    case STATE_COLLAB_PHONE:  return "collab_phone";
+    case STATE_COLLAB_BOOK:   return "collab_book";
+    case STATE_DRAGGED:       return "dragged";
+    case STATE_FALLING:       return "falling";
+    case STATE_WALKING:       return "walking";
+    case STATE_TALKING:       return "talking";
+    default:                  return "idle";
     }
 }
 
 kitsu_state_t kitsu_state_from_name(const char *name) {
     if (!name) return STATE_IDLE;
-    if (strcmp(name, "music") == 0)    return STATE_MUSIC;
-    if (strcmp(name, "thinking") == 0) return STATE_THINKING;
-    if (strcmp(name, "talking") == 0)  return STATE_TALKING;
+    if (strcmp(name, "idle") == 0 || strcmp(name, "idle_static") == 0) return STATE_IDLE;
+    if (strcmp(name, "music") == 0)         return STATE_MUSIC;
+    if (strcmp(name, "video") == 0)         return STATE_VIDEO;
+    if (strcmp(name, "coding") == 0)        return STATE_CODING;
+    if (strcmp(name, "music_coding") == 0)  return STATE_MUSIC_CODING;
+    if (strcmp(name, "collab_laptop") == 0) return STATE_COLLAB_LAPTOP;
+    if (strcmp(name, "collab_phone") == 0)  return STATE_COLLAB_PHONE;
+    if (strcmp(name, "collab_book") == 0)   return STATE_COLLAB_BOOK;
+    if (strcmp(name, "dragged") == 0)       return STATE_DRAGGED;
+    if (strcmp(name, "falling") == 0)       return STATE_FALLING;
+    if (strcmp(name, "walking") == 0)       return STATE_WALKING;
+    if (strcmp(name, "talking") == 0 || strcmp(name, "chatting") == 0) return STATE_TALKING;
     return STATE_IDLE;
 }
 
@@ -187,11 +204,11 @@ static const char *decode_json_string_at(const char *p, char *out, size_t out_ca
             case '"':  if (di + 1 < out_cap) out[di++] = '"'; p++; break;
             case '\\': if (di + 1 < out_cap) out[di++] = '\\'; p++; break;
             case '/':  if (di + 1 < out_cap) out[di++] = '/'; p++; break;
-            case 'b':  if (di + 1 < out_cap) out[di++] = ' '; p++; break;
-            case 'f':  if (di + 1 < out_cap) out[di++] = ' '; p++; break;
+            case 'b':  if (di + 1 < out_cap) out[di++] = '\b'; p++; break;
+            case 'f':  if (di + 1 < out_cap) out[di++] = '\f'; p++; break;
             case 'n':  if (di + 1 < out_cap) out[di++] = '\n'; p++; break;
-            case 'r':  p++; break;
-            case 't':  if (di + 1 < out_cap) out[di++] = ' '; p++; break;
+            case 'r':  if (di + 1 < out_cap) out[di++] = '\r'; p++; break;
+            case 't':  if (di + 1 < out_cap) out[di++] = '\t'; p++; break;
             case 'u': {
                 p++;
                 int h0 = hex_val(p[0]), h1 = p[0] ? hex_val(p[1]) : -1;
@@ -250,8 +267,20 @@ static const char *find_json_key(const char *json, const char *key) {
     if (!json || !key) return NULL;
     size_t klen = strlen(key);
     const char *p = json;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    bool is_root_obj = (*p == '{');
+    int depth = 0;
+    const char *fallback = NULL;
+
+    p = json;
     while (*p != '\0') {
-        if (*p == '"') {
+        if (*p == '{' || *p == '[') {
+            depth++;
+            p++;
+        } else if (*p == '}' || *p == ']') {
+            if (depth > 0) depth--;
+            p++;
+        } else if (*p == '"') {
             const char *start = p + 1;
             const char *end = skip_json_string(start);
             /* Match exact key if no escapes inside */
@@ -262,7 +291,10 @@ static const char *find_json_key(const char *json, const char *key) {
                 if (*q == ':') {
                     q++;
                     while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-                    return q;
+                    if (!is_root_obj || depth == 1) {
+                        return q;
+                    }
+                    if (!fallback) fallback = q;
                 }
             }
             p = end;
@@ -270,7 +302,7 @@ static const char *find_json_key(const char *json, const char *key) {
             p++;
         }
     }
-    return NULL;
+    return fallback;
 }
 
 bool json_extract_string(const char *json, const char *key, char *out, size_t out_cap) {
@@ -438,7 +470,8 @@ void lrc_strip_timestamps(const char *src, char *dst, size_t dst_cap, int max_li
         while (tlen > 0 && (p[off + tlen - 1] == '\r' || p[off + tlen - 1] == ' ')) tlen--;
 
         if (tlen > 0) {
-            if (lines > 0 && di + 3 < dst_cap) {
+            if (lines > 0) {
+                if (di + 4 >= dst_cap) break;
                 dst[di++] = ' ';
                 dst[di++] = '/';
                 dst[di++] = ' ';

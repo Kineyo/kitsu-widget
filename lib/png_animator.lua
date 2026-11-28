@@ -42,7 +42,6 @@ local ALL_STATES = {
     "idle",
     "hover",
     "chatting",
-    "thinking",
     "grammar",
     "error",
 }
@@ -63,7 +62,6 @@ local STATE_FILENAMES = {
     idle          = { "idle", "4_static" },
     hover         = { "hover" },
     chatting      = { "chatting", "talking" },
-    thinking      = { "thinking" },
     grammar       = { "grammar" },
     error         = { "error" },
 }
@@ -100,7 +98,6 @@ local DEFAULT_DURATIONS = {
     idle          = 420,
     hover         = 280,
     chatting      = 120,
-    thinking      = 280,
     grammar       = 240,
     error         = 260,
 }
@@ -308,9 +305,9 @@ local function load_state_frames(cand_dirs, state_name, hint_frames, target_size
         idle_static   = "idle",
         collab_laptop = "idle",
         collab_phone  = "hover",
-        collab_book   = "thinking",
+        collab_book   = "chatting",
         music_coding  = "music",
-        coding        = "thinking",
+        coding        = "hover",
         dragged       = "error",
         falling       = "error",
         walking       = "idle",
@@ -330,7 +327,7 @@ end
 
 function png_animator.get_window_size()
     local sz = png_animator.get_target_size()
-    return sz + 4, sz + 8
+    return sz + 12, sz + 26
 end
 
 function png_animator.get_active_dir()
@@ -399,10 +396,10 @@ local function compute_pose(state, is_talking, is_hovered, elapsed_ms)
     local ox, oy, sx, sy = 0, 0, 1.0, 1.0
 
     if eff == "dragged" then
-        -- Colgando cómicamente suspendida por el cursor
-        local swing = math.sin(t * 7.5) * 4.0
+        -- Levantada y colgando cómicamente suspendida por el cursor
+        local swing = math.sin(t * 7.5) * 4.5
         ox = swing
-        oy = -6.0
+        oy = -18.0
         sx = 0.94
         sy = 1.06
     elseif eff == "falling" then
@@ -448,10 +445,6 @@ local function compute_pose(state, is_talking, is_hovered, elapsed_ms)
         local s = 0.5 - 0.5 * math.cos(t * 1.2)
         oy = -1.0 * s
         sy = 1.0 + 0.008 * s
-    elseif eff == "thinking" then
-        oy = -3.0 - 2.0 * math.sin(t * 2.8)
-        ox = 1.8 * math.cos(t * 1.4)
-        sy = 1.0 + 0.012 * math.cos(t * 2.8)
     elseif is_hovered then
         local s = 0.5 - 0.5 * math.cos(t * 2.4)
         oy = -3.0 - 1.2 * s
@@ -540,17 +533,6 @@ function png_animator.draw(cr, win_w, win_h, state, is_talking, is_hovered, elap
         Gdk.cairo_set_source_pixbuf(cr, pb, -pw * 0.5, -ph)
         cr:paint()
         cr:restore()
-    end
-
-    -- Indicador discreto de pensamiento (3 puntos sutiles)
-    if state == "thinking" then
-        local t = (elapsed_ms or 0) * 0.006
-        for i = 0, 2 do
-            local dot_y = 12 + math.sin(t + i * 1.05) * 3
-            cr:arc(base_cx - 8 + i * 8, dot_y, 2.2, 0, 2 * math.pi)
-            cr:set_source_rgba(0.96, 0.68, 0.22, 0.88)
-            cr:fill()
-        end
     end
 end
 

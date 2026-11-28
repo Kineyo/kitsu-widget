@@ -18,9 +18,18 @@ export PATH="$HOME/.local/bin:$PATH"
 
 stop_previous() {
     # Cerrar ambas variantes si quedaron corriendo o suspendidas
-    pkill -CONT -x kitsu-widget 2>/dev/null || true
-    pkill -TERM -x kitsu-widget 2>/dev/null || true
-    pkill -f "lua.*main.lua" 2>/dev/null || true
+    KITSU_RUN_DIR="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/kitsu"
+    mkdir -p "$KITSU_RUN_DIR" && chmod 700 "$KITSU_RUN_DIR" 2>/dev/null || true
+    for pf in "$KITSU_RUN_DIR/kitsu-widget.pid" "$KITSU_RUN_DIR/kitsu-gtk.pid"; do
+        if [ -f "$pf" ]; then
+            old_pid="$(cat "$pf" 2>/dev/null || true)"
+            if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+                kill -CONT "$old_pid" 2>/dev/null || true
+                kill -TERM "$old_pid" 2>/dev/null || true
+            fi
+            rm -f "$pf"
+        fi
+    done
     sleep 0.25
 }
 
@@ -65,9 +74,13 @@ run_suite() {
     if [ "$FOREGROUND" -eq 1 ]; then
         exec "$EXEC_BIN" "${ARGS[@]}"
     else
-        nohup "$EXEC_BIN" "${ARGS[@]}" >/tmp/kitsu.log 2>&1 &
+        local KITSU_LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/kitsu"
+        local KITSU_RUN_DIR="${XDG_RUNTIME_DIR:-$KITSU_LOG_DIR}/kitsu"
+        mkdir -p "$KITSU_LOG_DIR" "$KITSU_RUN_DIR" && chmod 700 "$KITSU_LOG_DIR" "$KITSU_RUN_DIR" 2>/dev/null || true
+        nohup "$EXEC_BIN" "${ARGS[@]}" >"${KITSU_LOG_DIR}/kitsu.log" 2>&1 &
+        echo $! > "${KITSU_RUN_DIR}/kitsu-gtk.pid"
         disown
-        echo "  [OK] Kitsu Desktop AI iniciado (PID: $!, log: /tmp/kitsu.log)"
+        echo "  [OK] Kitsu Desktop AI iniciado (PID: $!, log: ${KITSU_LOG_DIR}/kitsu.log)"
     fi
 }
 
@@ -77,9 +90,13 @@ run_wayland_beta() {
     fi
     stop_previous
     export KITSU_DIR="$SCRIPT_DIR"
-    nohup "${SCRIPT_DIR}/bin/kitsu-widget" "$@" >/tmp/kitsu-widget.log 2>&1 &
+    local KITSU_LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/kitsu"
+    local KITSU_RUN_DIR="${XDG_RUNTIME_DIR:-$KITSU_LOG_DIR}/kitsu"
+    mkdir -p "$KITSU_LOG_DIR" "$KITSU_RUN_DIR" && chmod 700 "$KITSU_LOG_DIR" "$KITSU_RUN_DIR" 2>/dev/null || true
+    nohup "${SCRIPT_DIR}/bin/kitsu-widget" "$@" >"${KITSU_LOG_DIR}/kitsu-widget.log" 2>&1 &
+    echo $! > "${KITSU_RUN_DIR}/kitsu-widget.pid"
     disown
-    echo "  [OK] kitsu-widget (beta) iniciado (PID: $!, log: /tmp/kitsu-widget.log)"
+    echo "  [OK] kitsu-widget (Wayland) iniciado (PID: $!, log: ${KITSU_LOG_DIR}/kitsu-widget.log)"
 }
 
 case "${1:-}" in

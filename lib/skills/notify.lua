@@ -11,7 +11,7 @@ local skill = {
 }
 
 function skill.run(args, callback)
-    local title = "Qwen Desktop Widget"
+    local title = "Kitsu Desktop AI"
     local msg = "Aviso del asistente"
     if type(args) == "table" then
         title = args.title or title

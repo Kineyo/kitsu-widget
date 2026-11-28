@@ -307,6 +307,8 @@ void lua_bridge_on_event(lua_bridge_t *lb, const kitsu_event_t *ev) {
         lua_newtable(L);
         lua_pushinteger(L, (lua_Integer)ev->data.click.button); lua_setfield(L, -2, "button");
         lua_pushboolean(L, ev->data.click.on_bubble ? 1 : 0); lua_setfield(L, -2, "on_bubble");
+        lua_pushboolean(L, ev->data.click.pressed ? 1 : 0); lua_setfield(L, -2, "pressed");
+        lua_pushboolean(L, ev->data.click.was_drag ? 1 : 0); lua_setfield(L, -2, "was_drag");
         call_hook(lb, "on_click", 1);
         break;
 

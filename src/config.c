@@ -27,7 +27,7 @@ static void ensure_parent_dir(const char *file_path) {
 void kitsu_config_default(kitsu_config_t *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->mode = MODE_WIDGET;
+    cfg->mode = MODE_ASSISTANT;
     cfg->assistant_dir[0] = '\0';
     cfg->assistant_fps = KITSU_ASSISTANT_DEFAULT_FPS;
     cfg->assistant_max_h = 220;
