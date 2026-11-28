@@ -171,8 +171,9 @@ ensure_llama_cpp() {
     local TMP_ZIP
     TMP_ZIP="$(mktemp -d)"
     local LATEST_URL
-    LATEST_URL=$(curl -sSL "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" \
-        | python3 -c 'import sys,json; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if "ubuntu-x64" in a["name"] and (a["name"].endswith(".zip") or a["name"].endswith(".tar.gz"))), ""))' 2>/dev/null || true)
+    LATEST_URL=$(curl -sSL -H "User-Agent: kitsu-installer" \
+        "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" \
+        | python3 -c 'import sys,json; rels=json.load(sys.stdin); print(next((a["browser_download_url"] for r in (rels if isinstance(rels,list) else []) for a in r.get("assets",[]) if "ubuntu-x64" in a["name"] and (a["name"].endswith(".tar.gz") or a["name"].endswith(".zip"))), ""))' 2>/dev/null || true)
     if [ -n "$LATEST_URL" ]; then
         curl -sSL "$LATEST_URL" -o "${TMP_ZIP}/llama.pkg"
         mkdir -p "${TMP_ZIP}/out"
@@ -183,7 +184,7 @@ ensure_llama_cpp() {
         fi
         find "${TMP_ZIP}/out" -type f -name "llama-server" -exec cp -f {} "${SCRIPT_DIR}/bin/llama-server" \;
         chmod 755 "${SCRIPT_DIR}/bin/llama-server"
-        find "${TMP_ZIP}/out" -type f -name "lib*.so*" -exec cp -af {} "${SCRIPT_DIR}/lib/native/" \; 2>/dev/null || true
+        find "${TMP_ZIP}/out" \( -type f -o -type l \) -name "lib*.so*" -exec cp -af {} "${SCRIPT_DIR}/lib/native/" \; 2>/dev/null || true
     elif command -v cmake >/dev/null 2>&1; then
         info "Compilando llama-server desde fuente (${LLAMA_REPO_URL})..."
         git clone --depth 1 "$LLAMA_REPO_URL" "${TMP_ZIP}/llama.cpp"
