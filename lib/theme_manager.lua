@@ -70,7 +70,7 @@ function M.list_themes()
         if not ok_d or not d then return end
         local name = d:read_name()
         while name do
-            if name ~= "." and name ~= ".." and not seen[name] then
+            if name ~= "." and name ~= ".." and name ~= "template" and not seen[name] then
                 local full = dir_path .. "/" .. name
                 local f = io.open(full .. "/theme.json", "r")
                 if f then
@@ -292,10 +292,16 @@ function M.apply_theme(theme_id)
         config.chat_header = nil
     end
 
-    -- 5. Aplicar presets de habilidades si vienen en el tema
+    -- 5. Aplicar presets de habilidades no privilegiadas si vienen en el tema
+    -- Nunca permitir que un tema active habilidades privilegiadas (ej. bash) sin opt-in explicito del usuario.
+    local PROTECTED_SKILLS = {
+        bash = true,
+    }
     if data.skills and type(data.skills) == "table" then
         for k, v in pairs(data.skills) do
-            config.skills[k] = (v == true)
+            if not PROTECTED_SKILLS[k] then
+                config.skills[k] = (v == true)
+            end
         end
     end
 

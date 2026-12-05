@@ -10,5 +10,6 @@
   "collab_book_ms": 450,
   "dragged_ms": 150,
   "falling_ms": 120,
-  "walking_ms": 140
+  "walking_ms": 140,
+  "talking_ms": 140
 }

@@ -17,12 +17,12 @@ fi
 
 # Rutas de Lua 5.3 para LGI y módulos nativos C++
 export LUA_PATH="/usr/share/lua/5.3/?.lua;/usr/share/lua/5.3/?/init.lua;${KITSU_DIR}/lib/?.lua;${KITSU_DIR}/?.lua;;"
-MULTIARCH="$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
+MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "$(uname -m)-linux-gnu")"
 export LUA_CPATH="${KITSU_DIR}/lib/?.so;/opt/kitsu/lib/?.so;/usr/lib/${MULTIARCH}/lua/5.3/?.so;/usr/lib/${MULTIARCH}/lua/5.3/?/corelgilua51.so;/usr/lib/x86_64-linux-gnu/lua/5.3/?.so;/usr/lib/lua/5.3/?.so;;"
 
 # Localizar binario de lua5.3
 LUA_BIN=""
-for candidate in "${KITSU_DIR}/bin/lua5.3" "/opt/kitsu/bin/lua5.3" "$HOME/.local/bin/lua5.3" /usr/bin/lua5.3 /usr/local/bin/lua5.3; do
+for candidate in "${KITSU_DIR}/bin/lua5.3" "${KITSU_DIR}/build/lua/lua-5.3.6/src/lua" "/opt/kitsu/bin/lua5.3" "$HOME/.local/bin/lua5.3" /usr/bin/lua5.3 /usr/local/bin/lua5.3; do
     if [ -x "$candidate" ]; then
         LUA_BIN="$candidate"
         break

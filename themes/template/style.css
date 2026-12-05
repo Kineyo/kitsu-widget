@@ -96,7 +96,7 @@
     font-size: 12px;
 }
 
-/* Píldora indicadora de modelo (ej. LOCAL: qwen3.0-0.8b) */
+/* Píldora indicadora de modelo (ej. LOCAL: LFM3-1.7B) */
 .model-pill {
     background-color: #1D2027;
     background-image: none;
@@ -181,4 +181,29 @@ button.popup-item,
 .popup-item {
     border-radius: 8px;
     padding: 6px 14px;
+}
+
+/* --------------------------------------------------------------------------
+   4. MODO CLARO (.theme-light) Y ESQUINAS RECTAS (.sharp-corners)
+   -------------------------------------------------------------------------- */
+.theme-light .chat-text,
+.theme-light .chat-text text,
+.theme-light .chat-header {
+    color: #000000;
+}
+
+.theme-light .chat-entry {
+    background-color: #FFFFFF;
+    color: #000000;
+    border-color: #CBD5E1;
+    caret-color: #000000;
+}
+
+.sharp-corners .chat-entry,
+.sharp-corners .send-btn,
+.sharp-corners .model-pill,
+.sharp-corners .chat-close-btn,
+.sharp-corners .player-btn,
+.sharp-corners .popup-item {
+    border-radius: 0px;
 }

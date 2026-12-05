@@ -73,6 +73,7 @@ typedef struct {
             char artist[256];
             char album[256];
             char player[64];
+            char bus_name[128];
         } mpris;
         struct {
             char title[512];
@@ -139,6 +140,7 @@ typedef struct {
     kitsu_anim_frame_t assistant_talkings[STATE_COUNT];
     bool has_state_talking[STATE_COUNT];
     char assistant_source_dir[512];
+    int assistant_anim_fps; /* optional fps from anim.json (0 = unset) */
 } kitsu_assets_t;
 
 typedef struct {
@@ -175,10 +177,12 @@ bool kitsu_config_save(const kitsu_config_t *cfg);
 int kitsu_queue_init(kitsu_queue_t *q);
 void kitsu_queue_destroy(kitsu_queue_t *q);
 bool kitsu_queue_push(kitsu_queue_t *q, const kitsu_event_t *ev);
+bool kitsu_queue_push_priority(kitsu_queue_t *q, const kitsu_event_t *ev);
 bool kitsu_queue_pop(kitsu_queue_t *q, kitsu_event_t *out);
 void kitsu_queue_drain_efd(kitsu_queue_t *q);
 
 /* JSON, URL & text helpers (src/json_mini.c) */
+void utf8_sanitize_inplace(char *s, size_t max_bytes);
 size_t json_escape(const char *src, char *dst, size_t dst_cap);
 bool json_extract_string(const char *json, const char *key, char *out, size_t out_cap);
 bool json_extract_int(const char *json, const char *key, int *out);

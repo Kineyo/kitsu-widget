@@ -141,15 +141,30 @@ local function refresh_effective_state()
     else
         -- Detección contextual inteligente de estados de usuario
         local is_playing = (mpris.track and mpris.track.status == "Playing")
-        local is_ide = utils.is_process_running and (utils.is_process_running("code") or utils.is_process_running("codium") or utils.is_process_running("nvim"))
-        local is_video = utils.is_process_running and (utils.is_process_running("mpv") or utils.is_process_running("vlc") or utils.is_process_running("celluloid"))
+        local mpris_player = (mpris.track and (mpris.track.player or mpris.track.source or "") or ""):lower()
+        local is_video_mpris = mpris_player:find("mpv", 1, true)
+            or mpris_player:find("vlc", 1, true)
+            or mpris_player:find("celluloid", 1, true)
+            or mpris_player:find("totem", 1, true)
+        local is_ide = utils.is_process_running and (
+            utils.is_process_running("code")
+            or utils.is_process_running("codium")
+            or utils.is_process_running("vscodium")
+            or utils.is_process_running("nvim")
+        )
+        local is_video = utils.is_process_running and (
+            utils.is_process_running("mpv")
+            or utils.is_process_running("vlc")
+            or utils.is_process_running("celluloid")
+        )
+        local is_music_playing = is_playing and not is_video_mpris
 
-        if is_playing and is_ide then
+        if is_music_playing and is_ide then
             widget.state = "music_coding"
-        elseif is_playing then
-            widget.state = "music"
-        elseif is_video then
+        elseif is_video or (is_playing and is_video_mpris) then
             widget.state = "video"
+        elseif is_music_playing then
+            widget.state = "music"
         elseif is_ide then
             widget.state = "coding"
         else
@@ -182,7 +197,7 @@ function widget.reload_assistant()
 end
 
 function widget.set_state(new_state)
-    if new_state == "idle" or new_state == "thinking" then
+    if new_state == "idle" then
         active_override_state = nil
     else
         active_override_state = new_state
@@ -220,7 +235,7 @@ local function animate_fall_and_walk(win, from_x, from_y)
         local start_y = from_y
         local fall_anim
         fall_anim = animator.new({
-            duration = 380,
+            duration = 680,
             ease = function(t) return t * t end, -- Aceleración cuadrática de gravedad
             on_update = function(t)
                 local cy = utils.lerp(start_y, floor_y, t)
@@ -231,15 +246,24 @@ local function animate_fall_and_walk(win, from_x, from_y)
             on_complete = function()
                 is_falling = false
                 wy = floor_y
-                -- Fase 2: Caminata hacia la esquina más cercana
+                -- Fase 2: Caminata pausada hacia la esquina más cercana
                 local target_x = (wx < (sw / 2)) and m or (sw - bw - m)
                 snap_edge = (wx < (sw / 2)) and "left" or "right"
+                local start_x = wx
+                local dist = math.abs(target_x - start_x)
+                if dist <= 2 then
+                    wx = target_x
+                    is_walking = false
+                    wayland_layer.move(win, wx, wy)
+                    reposition_all_docked(snap_edge)
+                    refresh_effective_state()
+                    if active_snap_anim == fall_anim then active_snap_anim = nil end
+                    return
+                end
                 is_walking = true
                 refresh_effective_state()
 
-                local start_x = wx
-                local dist = math.abs(target_x - start_x)
-                local walk_duration = math.max(300, math.min(1800, math.floor(dist * 3.5)))
+                local walk_duration = math.max(1000, math.min(5500, math.floor(dist * 10.0)))
 
                 local walk_anim
                 walk_anim = animator.new({
@@ -267,15 +291,23 @@ local function animate_fall_and_walk(win, from_x, from_y)
         active_snap_anim = fall_anim
         fall_anim:start()
     else
-        -- Ya está cerca del borde/suelo: caminata directa
+        -- Ya está cerca del borde/suelo: caminata directa pausada
         local target_x = (from_x < (sw / 2)) and m or (sw - bw - m)
         snap_edge = (from_x < (sw / 2)) and "left" or "right"
+        local start_x = from_x
+        local dist = math.abs(target_x - start_x)
+        if dist <= 2 then
+            wx = target_x
+            is_walking = false
+            wayland_layer.move(win, wx, wy)
+            reposition_all_docked(snap_edge)
+            refresh_effective_state()
+            return
+        end
         is_walking = true
         refresh_effective_state()
 
-        local start_x = from_x
-        local dist = math.abs(target_x - start_x)
-        local walk_duration = math.max(250, math.min(1400, math.floor(dist * 3.0)))
+        local walk_duration = math.max(1000, math.min(5500, math.floor(dist * 10.0)))
 
         local walk_anim
         walk_anim = animator.new({
@@ -640,7 +672,7 @@ function widget.build()
 
     -- Preload all state sprites from assets/sprites/ and assistant PNG sequences
     local s = config.BUBBLE_SIZE or 72
-    for _, st in ipairs({ "idle", "hover", "chatting", "music", "grammar", "error" }) do
+    for _, st in ipairs({ "idle", "hover", "chatting", "thinking", "music", "grammar", "error" }) do
         sprites[st] = utils.load_sprite(st, s)
     end
     if config.display_mode == "assistant" then
@@ -658,15 +690,21 @@ function widget.build()
     win.on_draw = on_draw
 
     win.on_grab_broken_event = function()
-        pcall(function()
-            local gwin = win:get_window()
-            if gwin then
-                local seat = gwin:get_display():get_default_seat()
-                if seat then seat:ungrab() end
-            end
-        end)
+        if not wayland_layer.is_active() then
+            pcall(function()
+                local gwin = win:get_window()
+                if gwin then
+                    local seat = gwin:get_display():get_default_seat()
+                    if seat then seat:ungrab() end
+                end
+            end)
+        end
         dragging = false
         was_drag = false
+        if is_dragged then
+            is_dragged = false
+            refresh_effective_state()
+        end
         return false
     end
 
@@ -689,6 +727,17 @@ function widget.build()
         local gdk_win = win:get_window()
         if gdk_win then
             gdk_win:set_cursor(nil)
+        end
+        if dragging and wayland_layer.is_active() then
+            local did_drag = was_drag
+            dragging = false
+            was_drag = false
+            if is_dragged then
+                is_dragged = false
+            end
+            if did_drag then
+                snap_to_edge(win, wx, wy)
+            end
         end
         refresh_effective_state()
         return false
@@ -734,13 +783,15 @@ function widget.build()
                 is_walking = false
                 refresh_effective_state()
             end
-            pcall(function()
-                local gwin = win:get_window()
-                if gwin then
-                    local seat = gwin:get_display():get_default_seat()
-                    if seat then seat:grab(gwin, Gdk.SeatCapabilities.POINTER, false, nil, nil, nil) end
-                end
-            end)
+            if not wayland_layer.is_active() then
+                pcall(function()
+                    local gwin = win:get_window()
+                    if gwin then
+                        local seat = gwin:get_display():get_default_seat()
+                        if seat then seat:grab(gwin, Gdk.SeatCapabilities.POINTER, false, nil, nil, nil) end
+                    end
+                end)
+            end
             return true
         elseif event.button == 2 then
             if not config.skills or config.skills.player ~= false then
@@ -791,13 +842,15 @@ function widget.build()
 
     win.on_button_release_event = function(_, event)
         if event.button == 1 then
-            pcall(function()
-                local gwin = win:get_window()
-                if gwin then
-                    local seat = gwin:get_display():get_default_seat()
-                    if seat then seat:ungrab() end
-                end
-            end)
+            if not wayland_layer.is_active() then
+                pcall(function()
+                    local gwin = win:get_window()
+                    if gwin then
+                        local seat = gwin:get_display():get_default_seat()
+                        if seat then seat:ungrab() end
+                    end
+                end)
+            end
             local did_drag = was_drag
             local held_ms = math.floor(GLib.get_monotonic_time() / 1000) - press_start_ms
             dragging = false
@@ -1050,15 +1103,33 @@ function widget.start()
     end)
 
     -- Temporizador ocioso y rotación estocástica de actividades Collab (Teléfono, Libro, Laptop, Disociación)
+    local last_poll_ide = nil
+    local last_poll_video = nil
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 8000, function()
         if is_dragged or is_falling or is_walking then
             return true
         end
 
         local is_playing = (mpris.track and mpris.track.status == "Playing")
-        local is_ide = utils.is_process_running and (utils.is_process_running("code") or utils.is_process_running("codium") or utils.is_process_running("nvim"))
+        local is_ide = utils.is_process_running and (
+            utils.is_process_running("code")
+            or utils.is_process_running("codium")
+            or utils.is_process_running("vscodium")
+            or utils.is_process_running("nvim")
+        ) or false
+        local is_video = utils.is_process_running and (
+            utils.is_process_running("mpv")
+            or utils.is_process_running("vlc")
+            or utils.is_process_running("celluloid")
+        ) or false
 
-        if not is_playing and not is_ide and not is_hovered and not chat.visible and not is_talking_state then
+        if is_ide ~= last_poll_ide or is_video ~= last_poll_video then
+            last_poll_ide = is_ide
+            last_poll_video = is_video
+            refresh_effective_state()
+        end
+
+        if not is_playing and not is_ide and not is_video and not is_hovered and not chat.visible and not is_talking_state then
             idle_collab_counter = idle_collab_counter + 1
             -- Cada ~16-24 segundos alterna aleatoriamente una actividad
             if idle_collab_counter >= 2 then

@@ -14,10 +14,10 @@ ARCH="amd64"
 export PATH="$HOME/.local/bin:$PATH"
 
 echo "[1/4] Compiling C11 Wayland engine & C/C++ native extensions..."
-mkdir -p "${ROOT_DIR}/build" "${DIST_DIR}"
+mkdir -p "${ROOT_DIR}/build" "${ROOT_DIR}/build-cmake" "${DIST_DIR}"
 make -C "${ROOT_DIR}" all >/dev/null
-cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
-cmake --build "${ROOT_DIR}/build" -j"$(nproc 2>/dev/null || echo 2)" >/dev/null
+cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build-cmake" -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build "${ROOT_DIR}/build-cmake" -j"$(nproc 2>/dev/null || echo 2)" >/dev/null
 
 # Locate lua5.3 runtime to bundle inside packages
 LUA_BIN=""

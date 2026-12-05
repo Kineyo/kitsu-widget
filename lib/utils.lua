@@ -308,48 +308,69 @@ function utils.clamp(v, lo, hi)
     return v
 end
 
-function utils.is_process_running(proc_name)
-    if not proc_name or #proc_name == 0 then return false end
-    if not GLib.file_test("/proc", GLib.FileTest.IS_DIR) then return false end
-    local ok, ret = pcall(function()
-        local dir = GLib.Dir.open("/proc")
-        if not dir then return false end
-        local found = false
-        while true do
-            local entry = dir:read_name()
-            if not entry then break end
-            if entry:match("^%d+$") then
-                local comm_ok, comm = pcall(function()
+local proc_cache_ms = 0
+local proc_cache_set = nil
+local PROC_CACHE_TTL_MS = 2000
+
+local function refresh_proc_cache()
+    local now_ms = math.floor(GLib.get_monotonic_time() / 1000)
+    if proc_cache_set and (now_ms - proc_cache_ms) < PROC_CACHE_TTL_MS then
+        return proc_cache_set
+    end
+    local set = {}
+    if GLib.file_test("/proc", GLib.FileTest.IS_DIR) then
+        pcall(function()
+            local dir = GLib.Dir.open("/proc")
+            if not dir then return end
+            while true do
+                local entry = dir:read_name()
+                if not entry then break end
+                if entry:match("^%d+$") then
                     local f = io.open("/proc/" .. entry .. "/comm", "r")
-                    if not f then return nil end
-                    local c = f:read("*l")
-                    f:close()
-                    return c
-                end)
-                if comm_ok and comm then
-                    if comm == proc_name then
-                        found = true
-                        break
-                    elseif #proc_name > 15 and comm == proc_name:sub(1, 15) then
-                        local cf = io.open("/proc/" .. entry .. "/cmdline", "rb")
-                        if cf then
-                            local raw = cf:read(512) or ""
-                            cf:close()
-                            local argv0 = raw:match("^([^%z]+)") or ""
-                            local base = argv0:match("([^/]+)$") or argv0
-                            if base == proc_name then
-                                found = true
-                                break
+                    if f then
+                        local c = f:read("*l")
+                        f:close()
+                        if c and #c > 0 then
+                            local lc = c:lower()
+                            set[lc] = true
+                            if lc == "electron" or lc == "codium" or lc == "vscodium" or #lc >= 15 then
+                                local cf = io.open("/proc/" .. entry .. "/cmdline", "rb")
+                                if cf then
+                                    local raw = cf:read(512) or ""
+                                    cf:close()
+                                    local argv0 = raw:match("^([^%z]+)") or ""
+                                    local base = (argv0:match("([^/]+)$") or argv0):lower()
+                                    if #base > 0 then
+                                        set[base] = true
+                                    end
+                                    local lraw = raw:lower()
+                                    if lraw:find("vscodium", 1, true) or lraw:find("/codium", 1, true) then
+                                        set["codium"] = true
+                                        set["vscodium"] = true
+                                    end
+                                end
                             end
                         end
                     end
                 end
             end
-        end
-        dir:close()
-        return found
-    end)
-    return ok and ret == true
+            dir:close()
+        end)
+    end
+    proc_cache_set = set
+    proc_cache_ms = now_ms
+    return set
+end
+
+function utils.is_process_running(proc_name)
+    if not proc_name or #proc_name == 0 then return false end
+    local set = refresh_proc_cache()
+    local target = proc_name:lower()
+    if set[target] then return true end
+    if target == "codium" or target == "vscodium" then
+        return set["codium"] == true or set["vscodium"] == true or set["codium-bin"] == true
+    end
+    return false
 end
 
 return utils

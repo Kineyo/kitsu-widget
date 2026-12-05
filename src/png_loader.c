@@ -17,6 +17,7 @@ typedef struct {
     uint32_t duration_ms[STATE_COUNT];
     int sheet_frames[STATE_COUNT];
     int max_height;
+    int fps;
 } assistant_anim_meta_t;
 
 static uint32_t read_be32(const uint8_t *p) {
@@ -67,6 +68,7 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
 
     static const uint8_t png_sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     if (memcmp(file_buf, png_sig, 8) != 0) {
+        fprintf(stderr, "[kitsu-png] WARN: Firma PNG invalida (%s)\n", path);
         free(file_buf);
         return false;
     }
@@ -102,6 +104,9 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
             if (w <= 0 || h <= 0 || w > 8192 || h > 4096 ||
                 (uint64_t)w * (uint64_t)h > 8192ULL * 4096ULL ||
                 bit_depth != 8 || comp != 0 || filt != 0 || inter != 0 || !ct_ok) {
+                fprintf(stderr,
+                        "[kitsu-png] WARN: PNG no soportado (%dx%d depth=%u ct=%d inter=%u: %s)\n",
+                        w, h, (unsigned)bit_depth, color_type, (unsigned)inter, path);
                 free(idat);
                 free(file_buf);
                 return false;
@@ -111,7 +116,7 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
             else if (color_type == 4) bpp = 2;
             else bpp = 1;
             ihdr_seen = true;
-        } else if (memcmp(type, "PLTE", 4) == 0 && len >= 3 && (len % 3) == 0) {
+        } else if (ihdr_seen && memcmp(type, "PLTE", 4) == 0 && len >= 3 && (len % 3) == 0) {
             palette_len = (int)(len / 3);
             if (palette_len > 256) palette_len = 256;
             for (int i = 0; i < palette_len; i++) {
@@ -119,7 +124,7 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
                 palette[i][1] = data[i * 3 + 1];
                 palette[i][2] = data[i * 3 + 2];
             }
-        } else if (memcmp(type, "tRNS", 4) == 0 && len > 0) {
+        } else if (ihdr_seen && memcmp(type, "tRNS", 4) == 0 && len > 0) {
             if (color_type == 3) {
                 size_t n = len > 256 ? 256 : len;
                 for (size_t i = 0; i < n; i++) {
@@ -158,6 +163,7 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
     free(file_buf);
 
     if (!ihdr_seen || !idat || idat_len == 0 || (color_type == 3 && palette_len == 0)) {
+        fprintf(stderr, "[kitsu-png] WARN: PNG incompleto o sin IHDR/IDAT/PLTE (%s)\n", path);
         free(idat);
         return false;
     }
@@ -170,6 +176,7 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
     int zrc = uncompress(raw, &raw_cap, idat, (uLong)idat_len);
     free(idat);
     if (zrc != Z_OK || raw_cap < (uLongf)((stride + 1) * (size_t)h)) {
+        fprintf(stderr, "[kitsu-png] WARN: Error zlib (%d) decodificando %s\n", zrc, path);
         free(raw);
         return false;
     }
@@ -202,6 +209,7 @@ static bool load_png_rgba(const char *path, raw_rgba_t *out) {
             case 3: cur[x] = (uint8_t)(val + (((int)a + (int)b) >> 1)); break;
             case 4: cur[x] = (uint8_t)(val + paeth_pred(a, b, c)); break;
             default:
+                fprintf(stderr, "[kitsu-png] WARN: Filtro PNG invalido (%u) en %s\n", (unsigned)ftype, path);
                 free(recon);
                 free(rgba);
                 free(raw);
@@ -320,7 +328,8 @@ static void scale_to_argb_frame(const raw_rgba_t *src, uint32_t *dst, int y_shif
         int y0 = (int)floorf(fy);
         int y1 = y0 + 1;
         float wy = fy - (float)y0;
-        if (y0 < 0) y0 = 0;
+        if (y0 < 0) { y0 = 0; wy = 0.0f; }
+        else if (y0 >= src->h) { y0 = src->h - 1; wy = 0.0f; }
         if (y1 >= src->h) y1 = src->h - 1;
 
         for (int x = 0; x < sz; x++) {
@@ -328,7 +337,8 @@ static void scale_to_argb_frame(const raw_rgba_t *src, uint32_t *dst, int y_shif
             int x0 = (int)floorf(fx);
             int x1 = x0 + 1;
             float wx = fx - (float)x0;
-            if (x0 < 0) x0 = 0;
+            if (x0 < 0) { x0 = 0; wx = 0.0f; }
+            else if (x0 >= src->w) { x0 = src->w - 1; wx = 0.0f; }
             if (x1 >= src->w) x1 = src->w - 1;
 
             const uint8_t *p00 = src->rgba + ((size_t)y0 * (size_t)src->w + (size_t)x0) * 4;
@@ -377,6 +387,7 @@ static bool scale_subrect_aspect(
         int y1 = y0 + 1;
         float wy = fy - (float)y0;
         if (y0 < src_y) { y0 = src_y; wy = 0.0f; }
+        else if (y0 > max_y) { y0 = max_y; wy = 0.0f; }
         if (y1 > max_y) y1 = max_y;
 
         for (int x = 0; x < dw; x++) {
@@ -385,6 +396,7 @@ static bool scale_subrect_aspect(
             int x1 = x0 + 1;
             float wx = fx - (float)x0;
             if (x0 < src_x) { x0 = src_x; wx = 0.0f; }
+            else if (x0 > max_x) { x0 = max_x; wx = 0.0f; }
             if (x1 > max_x) x1 = max_x;
 
             const uint8_t *p00 = src->rgba + ((size_t)y0 * (size_t)src->w + (size_t)x0) * 4;
@@ -488,14 +500,20 @@ static void decorate_frame_overlay(uint32_t *buf, kitsu_state_t st, int frame_id
                     uint32_t dst_px = buf[y * sz + x];
                     uint32_t da = (dst_px >> 24) & 0xFF;
                     if (da > 20) {
-                        uint32_t sa = 95;
+                        uint32_t sa = 95u;
                         uint32_t inv = 255u - sa;
-                        uint32_t dr = (dst_px >> 16) & 0xFF;
-                        uint32_t dg = (dst_px >> 8) & 0xFF;
-                        uint32_t db = dst_px & 0xFF;
-                        uint32_t nr = (rr * sa + dr * inv) / 255u;
-                        uint32_t ng = (rg * sa + dg * inv) / 255u;
-                        uint32_t nb = (rb * sa + db * inv) / 255u;
+                        uint32_t dr = (dst_px >> 16) & 0xFFu;
+                        uint32_t dg = (dst_px >> 8) & 0xFFu;
+                        uint32_t db = dst_px & 0xFFu;
+                        uint32_t pr = ((uint32_t)rr * da + 127u) / 255u;
+                        uint32_t pg = ((uint32_t)rg * da + 127u) / 255u;
+                        uint32_t pb = ((uint32_t)rb * da + 127u) / 255u;
+                        uint32_t nr = (pr * sa + dr * inv + 127u) / 255u;
+                        uint32_t ng = (pg * sa + dg * inv + 127u) / 255u;
+                        uint32_t nb = (pb * sa + db * inv + 127u) / 255u;
+                        if (nr > da) nr = da;
+                        if (ng > da) ng = da;
+                        if (nb > da) nb = da;
                         buf[y * sz + x] = (da << 24) | (nr << 16) | (ng << 8) | nb;
                     }
                 }
@@ -528,6 +546,11 @@ void sprites_load_all(kitsu_sprites_t *sp, const char *base_dir) {
         "collab_laptop", "collab_phone", "collab_book",
         "dragged", "falling", "walking", "talking"
     };
+    const char *state_pngs[STATE_COUNT] = {
+        "4_static", "1_music", "2_video", "7_coding", "6_music_coding",
+        "5_1_collab_laptop", "5_2_collab_phone", "5_3_collab_book",
+        "dragged", "falling", "walking", "4_2_static_talking"
+    };
     const char *alt_names[STATE_COUNT] = {
         "idle", "music", "hover", "grammar", "music",
         "idle", "hover", "idle",
@@ -540,12 +563,13 @@ void sprites_load_all(kitsu_sprites_t *sp, const char *base_dir) {
         char path[512];
         bool ok0 = false, ok1 = false;
 
-        for (int c = 0; c < 4 && !ok0; c++) {
-            const char *nm = (c == 0) ? names[s] : alt_names[s];
+        for (int c = 0; c < 6 && !ok0; c++) {
             switch (c) {
-            case 0: snprintf(path, sizeof(path), "%s/assets/sprites/%s_0.png", dir, nm); break;
-            case 1: snprintf(path, sizeof(path), "%s/themes/navi_lain/assets/sprites/%s.png", dir, nm); break;
-            case 2: snprintf(path, sizeof(path), "%s/assets/sprites/%s.png", dir, nm); break;
+            case 0: snprintf(path, sizeof(path), "%s/assets/sprites/%s_0.png", dir, names[s]); break;
+            case 1: snprintf(path, sizeof(path), "%s/assets/sprites/%s.png", dir, names[s]); break;
+            case 2: snprintf(path, sizeof(path), "%s/assets/states/%s.png", dir, state_pngs[s]); break;
+            case 3: snprintf(path, sizeof(path), "%s/assets/sprites/%s.png", dir, alt_names[s]); break;
+            case 4: snprintf(path, sizeof(path), "%s/themes/navi_lain/assets/sprites/%s.png", dir, alt_names[s]); break;
             default: snprintf(path, sizeof(path), "%s/assets/sprites/idle.png", dir); break;
             }
             ok0 = load_png_rgba(path, &raw0);
@@ -592,6 +616,7 @@ static void load_anim_meta(const char *assistant_dir, int default_max_h, assista
         meta->sheet_frames[s] = 0;
     }
     meta->max_height = clamp_int(default_max_h, 96, 260);
+    meta->fps = 0;
 
     if (!assistant_dir || !assistant_dir[0]) return;
 
@@ -628,6 +653,11 @@ static void load_anim_meta(const char *assistant_dir, int default_max_h, assista
     int mh = 0;
     if (json_extract_int(buf, "max_height", &mh)) {
         meta->max_height = clamp_int(mh, 96, 260);
+    }
+
+    int anim_fps = 0;
+    if (json_extract_int(buf, "fps", &anim_fps) && anim_fps > 0) {
+        meta->fps = clamp_int(anim_fps, 5, 60);
     }
 }
 
@@ -765,7 +795,7 @@ static int load_assistant_state_from_dir(
 static void resolve_assistant_dirs(
     const char *base_dir,
     const kitsu_config_t *cfg,
-    char dirs[6][512],
+    char dirs[7][512],
     int *out_count,
     char *primary_out,
     size_t primary_cap
@@ -790,17 +820,18 @@ static void resolve_assistant_dirs(
     const char *env_states = getenv("KITSU_STATES_DIR");
     const char *env_dir = getenv("KITSU_ASSISTANT_DIR");
     const char *cfg_dir = (cfg && cfg->assistant_dir[0]) ? cfg->assistant_dir : NULL;
-    const char *raw_cands[6] = {
+    const char *raw_cands[7] = {
         (env_states && env_states[0]) ? env_states : NULL,
         (env_dir && env_dir[0]) ? env_dir : NULL,
         cfg_dir,
         repo_states,
         user_states[0] ? user_states : NULL,
-        user_dir[0] ? user_dir : repo_dir
+        user_dir[0] ? user_dir : NULL,
+        repo_dir
     };
 
     int cnt = 0;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         if (!raw_cands[i] || !raw_cands[i][0]) continue;
         bool dup = false;
         for (int j = 0; j < cnt; j++) {
@@ -856,10 +887,11 @@ void assets_destroy(kitsu_assets_t *assets) {
     assets->assistant_blink.h = 0;
     assets->has_blink = false;
     assets->assistant_source_dir[0] = '\0';
+    assets->assistant_anim_fps = 0;
 }
 
 static bool load_named_frame_from_dirs(
-    char cand_dirs[6][512], int cand_count,
+    char cand_dirs[7][512], int cand_count,
     const char *n1, const char *n2,
     int max_w, int max_h,
     kitsu_anim_frame_t *out
@@ -888,7 +920,7 @@ void assets_load_all(kitsu_assets_t *assets, const char *base_dir, const kitsu_c
 
     sprites_load_all(&assets->widget, dir);
 
-    char cand_dirs[6][512];
+    char cand_dirs[7][512];
     int cand_count = 0;
     char primary_dir[512];
     resolve_assistant_dirs(dir, cfg, cand_dirs, &cand_count, primary_dir, sizeof(primary_dir));
@@ -897,6 +929,7 @@ void assets_load_all(kitsu_assets_t *assets, const char *base_dir, const kitsu_c
     int default_max_h = (cfg && cfg->assistant_max_h > 0) ? cfg->assistant_max_h : 220;
     assistant_anim_meta_t meta;
     load_anim_meta(primary_dir, default_max_h, &meta);
+    assets->assistant_anim_fps = meta.fps;
 
     int max_w = KITSU_ASSISTANT_MAX_W;
     int max_h = meta.max_height;
@@ -905,12 +938,12 @@ void assets_load_all(kitsu_assets_t *assets, const char *base_dir, const kitsu_c
     const char *names[STATE_COUNT] = {
         "4_static", "1_music", "2_video", "7_coding", "6_music_coding",
         "5_1_collab_laptop", "5_2_collab_phone", "5_3_collab_book",
-        "dragged", "falling", "walking", "talking"
+        "dragged", "falling", "walking", "4_2_static_talking"
     };
     const char *alt_names[STATE_COUNT] = {
         "idle", "music", "video", "coding", "music_coding",
         "collab_laptop", "collab_phone", "collab_book",
-        "drag", "fall", "walk", "1_2_music_talking"
+        "drag", "fall", "walk", "talking"
     };
     const char *blink_names1[STATE_COUNT] = {
         "4_1_static_blink", "1_1_music_blink", "2_1_video_blink", "7_1_coding_blink", "6_1_music_coding_blink",
@@ -921,12 +954,16 @@ void assets_load_all(kitsu_assets_t *assets, const char *base_dir, const kitsu_c
         NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     const char *talk_names1[STATE_COUNT] = {
-        "talking", "1_2_music_talking", "2_2_video_talking", "7_2_coding_talking", "6_2_music_coding_talking",
-        "talking", "talking", "talking", NULL, NULL, NULL, "talking"
+        "4_2_static_talking", "1_2_music_talking", "2_2_video_talking",
+        "7_2_coding_talking", "6_2_music_coding_talking",
+        "4_2_static_talking", "4_2_static_talking", "4_2_static_talking",
+        NULL, NULL, NULL, "4_2_static_talking"
     };
     const char *talk_names2[STATE_COUNT] = {
-        "1_2_music_talking", "music_talking", "video_talking", "coding_talking", "music_coding_talking",
-        "1_2_music_talking", "1_2_music_talking", "1_2_music_talking", NULL, NULL, NULL, "chatting"
+        "talking", "music_talking", "video_talking",
+        "coding_talking", "music_coding_talking",
+        "talking", "talking", "talking",
+        NULL, NULL, NULL, "chatting"
     };
 
     for (int s = 0; s < STATE_COUNT; s++) {

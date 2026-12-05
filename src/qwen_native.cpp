@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -35,11 +36,16 @@
 #include "lua.hpp"
 
 #if defined(__linux__)
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -66,12 +72,16 @@ extern char **environ;
 typedef int pid_t;
 #elif defined(__APPLE__)
 #include <ApplicationServices/ApplicationServices.h>
+#include <arpa/inet.h>
 #include <crt_externs.h>
 #include <mach/mach.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -148,38 +158,37 @@ static std::string read_x11_selection(Display *dpy, Window target_win, Atom sele
 
     auto start = now_ms();
     while (now_ms() - start < 120) {
-        if (XPending(dpy) > 0) {
-            XEvent ev;
-            XNextEvent(dpy, &ev);
-            if (ev.type == SelectionNotify) {
-                if (ev.xselection.property == None) {
-                    return "";
-                }
-                Atom actual_type = None;
-                int actual_format = 0;
-                unsigned long nitems = 0, bytes_after = 0;
-                unsigned char *prop_data = nullptr;
-                if (XGetWindowProperty(dpy, target_win, prop_atom, 0, 16384, True, AnyPropertyType,
-                                       &actual_type, &actual_format, &nitems, &bytes_after, &prop_data) == Success) {
-                    std::string result;
-                    if (prop_data && actual_type != incr_atom && nitems > 0) {
-                        result.assign(reinterpret_cast<char *>(prop_data), nitems);
-                    }
-                    if (prop_data) XFree(prop_data);
-                    return result;
-                }
+        XEvent ev;
+        if (XCheckTypedWindowEvent(dpy, target_win, SelectionNotify, &ev)) {
+            if (ev.xselection.property == None) {
                 return "";
             }
-        } else {
-            usleep(2000);
+            Atom actual_type = None;
+            int actual_format = 0;
+            unsigned long nitems = 0, bytes_after = 0;
+            unsigned char *prop_data = nullptr;
+            if (XGetWindowProperty(dpy, target_win, prop_atom, 0, 16384, True, AnyPropertyType,
+                                   &actual_type, &actual_format, &nitems, &bytes_after, &prop_data) == Success) {
+                std::string result;
+                if (prop_data && actual_type != incr_atom && nitems > 0) {
+                    result.assign(reinterpret_cast<char *>(prop_data), nitems);
+                }
+                if (prop_data) XFree(prop_data);
+                return result;
+            }
+            return "";
         }
+        usleep(2000);
     }
     return "";
 }
 
 static void selection_hook_loop() {
     Display *dpy = XOpenDisplay(nullptr);
-    if (!dpy) return;
+    if (!dpy) {
+        g_hook_running.store(false);
+        return;
+    }
 
     Window root = DefaultRootWindow(dpy);
     Window dummy = XCreateSimpleWindow(dpy, root, -10, -10, 1, 1, 0, 0, 0);
@@ -265,27 +274,38 @@ static void selection_hook_loop() {
                     txt.clear();
                 }
 
-                if (txt.size() >= 2 && txt.size() <= 20000 && txt != g_last_primary_text) {
-                    g_last_primary_text = txt;
-                    Window r_root = None, r_child = None;
-                    int rx = 0, ry = 0, wx = 0, wy = 0;
-                    unsigned int mask = 0;
-                    XQueryPointer(dpy, root, &r_root, &r_child, &rx, &ry, &wx, &wy, &mask);
+                if (txt.size() >= 2 && txt.size() <= 20000) {
+                    bool changed = false;
+                    {
+                        std::lock_guard<std::mutex> lk(g_sel_mutex);
+                        changed = (txt != g_last_primary_text);
+                    }
+                    if (changed) {
+                        Window r_root = None, r_child = None;
+                        int rx = 0, ry = 0, wx = 0, wy = 0;
+                        unsigned int mask = 0;
+                        XQueryPointer(dpy, root, &r_root, &r_child, &rx, &ry, &wx, &wy, &mask);
 
+                        std::lock_guard<std::mutex> lk(g_sel_mutex);
+                        if (txt != g_last_primary_text) {
+                            g_last_primary_text = txt;
+                            g_sel_event.pending = true;
+                            g_sel_event.type = "selection";
+                            g_sel_event.text = txt;
+                            g_sel_event.x = rx;
+                            g_sel_event.y = ry;
+                            g_sel_event.timestamp = now_ms();
+                        }
+                    }
+                } else if (txt.empty()) {
                     std::lock_guard<std::mutex> lk(g_sel_mutex);
-                    g_sel_event.pending = true;
-                    g_sel_event.type = "selection";
-                    g_sel_event.text = txt;
-                    g_sel_event.x = rx;
-                    g_sel_event.y = ry;
-                    g_sel_event.timestamp = now_ms();
-                } else if (txt.empty() && !g_last_primary_text.empty()) {
-                    g_last_primary_text.clear();
-                    std::lock_guard<std::mutex> lk(g_sel_mutex);
-                    g_sel_event.pending = true;
-                    g_sel_event.type = "selection";
-                    g_sel_event.text = "";
-                    g_sel_event.timestamp = now_ms();
+                    if (!g_last_primary_text.empty()) {
+                        g_last_primary_text.clear();
+                        g_sel_event.pending = true;
+                        g_sel_event.type = "selection";
+                        g_sel_event.text = "";
+                        g_sel_event.timestamp = now_ms();
+                    }
                 }
             }
         }
@@ -306,6 +326,9 @@ static void selection_hook_loop() {
 
 static int l_start_selection_hook(lua_State *L) {
     if (!g_hook_running.load()) {
+        if (g_hook_thread.joinable()) {
+            g_hook_thread.join();
+        }
         g_hook_running.store(true);
         g_hook_thread = std::thread(selection_hook_loop);
     }
@@ -314,11 +337,9 @@ static int l_start_selection_hook(lua_State *L) {
 }
 
 static int l_stop_selection_hook(lua_State *L) {
-    if (g_hook_running.load()) {
-        g_hook_running.store(false);
-        if (g_hook_thread.joinable()) {
-            g_hook_thread.join();
-        }
+    g_hook_running.store(false);
+    if (g_hook_thread.joinable()) {
+        g_hook_thread.join();
     }
     lua_pushboolean(L, 1);
     return 1;
@@ -512,11 +533,13 @@ static std::string classify_player_bus(const std::string &bus, const std::string
         lower.find("chrome") != std::string::npos ||
         lower.find("brave") != std::string::npos ||
         lower.find("firefox") != std::string::npos ||
-        lower.find("mpv") != std::string::npos ||
-        lower.find("vlc") != std::string::npos) {
+        lower.find("vivaldi") != std::string::npos ||
+        lower.find("edge") != std::string::npos ||
+        lower.find("opera") != std::string::npos ||
+        lower.find("zen") != std::string::npos) {
         return "ytmusic";
     }
-    return "ytmusic";
+    return "other";
 }
 
 static bool query_mpris_bus(GDBusConnection *conn, const std::string &bus_name, PlayerInfo &info) {
@@ -542,7 +565,13 @@ static bool query_mpris_bus(GDBusConnection *conn, const std::string &bus_name, 
     }
 
     info.source = classify_player_bus(bus_name, identity);
-    info.player_name = (info.source == "spotify") ? "Spotify" : "YouTube Music";
+    if (info.source == "spotify") {
+        info.player_name = "Spotify";
+    } else if (info.source == "ytmusic") {
+        info.player_name = !identity.empty() ? identity : "YouTube Music";
+    } else {
+        info.player_name = !identity.empty() ? identity : bus_name;
+    }
 
     /* 2. GetAll properties from org.mpris.MediaPlayer2.Player */
     GVariant *res = g_dbus_connection_call_sync(
@@ -812,6 +841,7 @@ static int l_media_control(lua_State *L) {
 
     std::string act = action ? action : "";
     GVariant *res = nullptr;
+    bool fallback_ok = false;
 
     if (act == "play_pause") {
         res = g_dbus_connection_call_sync(conn, active.bus_name.c_str(), "/org/mpris/MediaPlayer2",
@@ -861,13 +891,15 @@ static int l_media_control(lua_State *L) {
                 vol_arg,
                 nullptr
             };
-            g_spawn_async(nullptr, pactl_argv, nullptr,
-                          static_cast<GSpawnFlags>(G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
-                          nullptr, nullptr, nullptr, nullptr);
+            if (g_spawn_async(nullptr, pactl_argv, nullptr,
+                              static_cast<GSpawnFlags>(G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+                              nullptr, nullptr, nullptr, nullptr)) {
+                fallback_ok = true;
+            }
         }
     }
 
-    bool ok = (res != nullptr);
+    bool ok = (res != nullptr) || fallback_ok;
     if (res) g_variant_unref(res);
     g_object_unref(conn);
     lua_pushboolean(L, ok ? 1 : 0);
@@ -948,10 +980,14 @@ static bool is_pid_alive(pid_t pid) {
     if (pid <= 0) return false;
     int status = 0;
     pid_t r = waitpid(pid, &status, WNOHANG);
-    if (r == pid || (r == -1 && kill(pid, 0) != 0)) {
+    if (r == pid) {
         return false;
     }
-    return kill(pid, 0) == 0;
+    if (r == -1) {
+        if (errno == ECHILD) return false;
+        return kill(pid, 0) == 0;
+    }
+    return true;
 #elif defined(_WIN32)
     if (pid <= 0) return false;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
@@ -967,6 +1003,77 @@ static bool is_pid_alive(pid_t pid) {
     return false;
 #endif
 }
+
+static bool probe_local_health(int port) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (port < 1 || port > 65535) return false;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 150000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    bool ok = false;
+    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0) {
+        static const char req[] = "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+#if defined(__linux__)
+        ssize_t sent = send(fd, req, sizeof(req) - 1, MSG_NOSIGNAL);
+#else
+        ssize_t sent = send(fd, req, sizeof(req) - 1, 0);
+#endif
+        if (sent == static_cast<ssize_t>(sizeof(req) - 1)) {
+            char buf[256];
+            ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+            if (n > 0) {
+                buf[n] = '\0';
+                if (std::strstr(buf, " 200 ") != nullptr) {
+                    ok = true;
+                }
+            }
+        }
+    }
+    close(fd);
+    return ok;
+#else
+    (void)port;
+    return true;
+#endif
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+static void ensure_dir_recursive_posix(const std::string &dir_path) {
+    if (dir_path.empty()) return;
+    std::string tmp = dir_path;
+    for (size_t i = 1; i < tmp.size(); ++i) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            mkdir(tmp.c_str(), 0755);
+            tmp[i] = '/';
+        }
+    }
+    mkdir(tmp.c_str(), 0700);
+}
+
+static void close_fds_from_posix(int min_fd, int max_fd_fallback) {
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, static_cast<unsigned int>(min_fd), ~0U, 0U) == 0) {
+        return;
+    }
+#endif
+    for (int fd = min_fd; fd < max_fd_fallback; ++fd) {
+        close(fd);
+    }
+}
+#endif
 
 static void stop_llama_locked() {
 #if defined(__linux__) || defined(__APPLE__)
@@ -1024,10 +1131,37 @@ static int l_llama_ensure(lua_State *L) {
 
     std::lock_guard<std::mutex> lk(g_llama_mutex);
 
-    if (is_pid_alive(g_llama_pid) && g_llama_model == model_path && g_llama_port == port) {
+    if (port < 1 || port > 65535 || !server_bin || !server_bin[0] || !model_path || !model_path[0]) {
+        lua_pushboolean(L, 0);
+        lua_pushinteger(L, -1);
+        return 2;
+    }
+
+#if defined(__linux__) || defined(__APPLE__)
+    {
+        struct stat st_bin, st_mod;
+        if (stat(server_bin, &st_bin) != 0 || !S_ISREG(st_bin.st_mode) || access(server_bin, X_OK) != 0) {
+            lua_pushboolean(L, 0);
+            lua_pushinteger(L, -1);
+            return 2;
+        }
+        if (stat(model_path, &st_mod) != 0 || !S_ISREG(st_mod.st_mode)) {
+            lua_pushboolean(L, 0);
+            lua_pushinteger(L, -1);
+            return 2;
+        }
+    }
+#endif
+
+    bool alive = is_pid_alive(g_llama_pid);
+    if (alive && g_llama_model == model_path && g_llama_port == port) {
         lua_pushboolean(L, 1);
         lua_pushinteger(L, static_cast<lua_Integer>(g_llama_pid));
         return 2;
+    }
+    if (!alive) {
+        g_llama_pid = -1;
+        g_llama_model.clear();
     }
 
     /* Stop any existing instance so two models never coexist in RAM */
@@ -1038,10 +1172,24 @@ static int l_llama_ensure(lua_State *L) {
     threads = std::max(1, std::min(threads, 3));
 
 #if defined(__linux__) || defined(__APPLE__)
-    /* Prepare argv, envp and FD bounds BEFORE fork() so child only invokes async-signal-safe calls */
+    /* Prepare argv, envp, log path and FD bounds BEFORE fork() so child only invokes async-signal-safe calls */
     std::string s_ctx = std::to_string(ctx_size);
     std::string s_thr = std::to_string(threads);
     std::string s_port = std::to_string(port);
+
+    std::string log_path;
+    const char *xdg_cache = std::getenv("XDG_CACHE_HOME");
+    const char *home_env = std::getenv("HOME");
+    std::string cache_dir;
+    if (xdg_cache && xdg_cache[0]) {
+        cache_dir = std::string(xdg_cache) + "/kitsu";
+    } else if (home_env && home_env[0]) {
+        cache_dir = std::string(home_env) + "/.cache/kitsu";
+    }
+    if (!cache_dir.empty()) {
+        ensure_dir_recursive_posix(cache_dir);
+        log_path = cache_dir + "/llama-server.log";
+    }
 
     std::string ld_val;
     bool set_ld = false;
@@ -1093,29 +1241,41 @@ static int l_llama_ensure(lua_State *L) {
         "-np", "1",
         "--reasoning", "off",
         "--reasoning-budget", "0",
+        "--no-reasoning-preserve",
         "--no-warmup",
         "--port", s_port.c_str(),
         "--host", "127.0.0.1",
         nullptr
     };
+    const char *log_path_c = log_path.empty() ? nullptr : log_path.c_str();
     long max_fd_long = sysconf(_SC_OPEN_MAX);
-    int max_fd = (max_fd_long > 3 && max_fd_long < 1024) ? static_cast<int>(max_fd_long) : 1024;
+    int max_fd = (max_fd_long > 3 && max_fd_long < 4096) ? static_cast<int>(max_fd_long) : 4096;
 
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid == 0) {
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, nullptr);
 #if defined(__linux__)
         prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != parent_pid) {
+            _exit(1);
+        }
 #endif
         setpriority(PRIO_PROCESS, 0, 15);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
+        int logfd = log_path_c
+            ? open(log_path_c, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600)
+            : open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (logfd < 0) {
+            logfd = open("/dev/null", O_WRONLY | O_CLOEXEC);
         }
-        for (int fd = 3; fd < max_fd; ++fd) {
-            close(fd);
+        if (logfd >= 0) {
+            dup2(logfd, STDOUT_FILENO);
+            dup2(logfd, STDERR_FILENO);
+            if (logfd > STDERR_FILENO) close(logfd);
         }
+        close_fds_from_posix(3, max_fd);
         execve(server_bin, const_cast<char *const *>(argv_child), envp_vec.data());
         _exit(127);
     } else if (pid > 0) {
@@ -1131,7 +1291,7 @@ static int l_llama_ensure(lua_State *L) {
     std::string s_thr = std::to_string(threads);
     std::string s_port = std::to_string(port);
     std::string cmd = "\"" + std::string(server_bin) + "\" -m \"" + std::string(model_path) + "\" -c " + s_ctx +
-        " -t " + s_thr + " -tb " + s_thr + " -b 256 -ub 128 -np 1 --reasoning off --reasoning-budget 0 --no-warmup --port " +
+        " -t " + s_thr + " -tb " + s_thr + " -b 256 -ub 128 -np 1 --reasoning off --reasoning-budget 0 --no-reasoning-preserve --no-warmup --port " +
         s_port + " --host 127.0.0.1";
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
@@ -1168,23 +1328,33 @@ static int l_llama_stop(lua_State *L) {
 }
 
 static int l_llama_status(lua_State *L) {
-    std::lock_guard<std::mutex> lk(g_llama_mutex);
-    bool alive = is_pid_alive(g_llama_pid);
-    if (!alive) {
-        g_llama_pid = -1;
-        g_llama_model.clear();
+    bool alive = false;
+    pid_t pid_copy = -1;
+    std::string model_copy;
+    int port_copy = 9931;
+    {
+        std::lock_guard<std::mutex> lk(g_llama_mutex);
+        alive = is_pid_alive(g_llama_pid);
+        if (!alive) {
+            g_llama_pid = -1;
+            g_llama_model.clear();
+        }
+        pid_copy = g_llama_pid;
+        model_copy = g_llama_model;
+        port_copy = g_llama_port;
     }
+    bool ready = alive && probe_local_health(port_copy);
 
     lua_newtable(L);
     lua_pushboolean(L, alive ? 1 : 0);
     lua_setfield(L, -2, "running");
-    lua_pushboolean(L, alive ? 1 : 0);
+    lua_pushboolean(L, ready ? 1 : 0);
     lua_setfield(L, -2, "ready");
-    lua_pushinteger(L, static_cast<lua_Integer>(g_llama_pid));
+    lua_pushinteger(L, static_cast<lua_Integer>(pid_copy));
     lua_setfield(L, -2, "pid");
-    lua_pushstring(L, g_llama_model.c_str());
+    lua_pushstring(L, model_copy.c_str());
     lua_setfield(L, -2, "model");
-    lua_pushinteger(L, g_llama_port);
+    lua_pushinteger(L, port_copy);
     lua_setfield(L, -2, "port");
     return 1;
 }
@@ -1259,6 +1429,8 @@ static int l_get_memory_stats(lua_State *L) {
 
 static int l_verify_gguf(lua_State *L) {
     const char *filepath = luaL_checkstring(L, 1);
+    double min_mb = luaL_optnumber(L, 2, 10.0);
+    if (min_mb < 1.0) min_mb = 1.0;
     if (!filepath || std::strlen(filepath) == 0) {
         lua_pushboolean(L, 0);
         lua_pushstring(L, "Empty path");
@@ -1273,7 +1445,8 @@ static int l_verify_gguf(lua_State *L) {
     }
 
     std::streamsize sz = f.tellg();
-    if (sz < 1024 * 1024) {
+    std::streamsize min_bytes = static_cast<std::streamsize>(min_mb * 1024.0 * 1024.0);
+    if (sz < min_bytes) {
         lua_pushboolean(L, 0);
         lua_pushstring(L, "File too small to be a valid GGUF model");
         return 2;

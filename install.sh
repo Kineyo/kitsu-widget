@@ -26,6 +26,7 @@ APPS_DIR="${HOME}/.local/share/applications"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LUA_VERSION="5.3.6"
 LUA_URL="https://www.lua.org/ftp/lua-${LUA_VERSION}.tar.gz"
+LUA_SHA256="fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60"
 
 LFM3_URL="${KITSU_LFM3_URL:-https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf}"
 LLAMA_REPO_URL="https://github.com/ggml-org/llama.cpp.git"
@@ -47,19 +48,24 @@ warn()  { echo -e "  ${YELLOW}[WARN]${NC}  $*"; }
 fail()  { echo -e "  ${RED}[FAIL]${NC}  $*"; exit 1; }
 
 SUDO=""
+IS_SYSTEM_INSTALL=1
 setup_privilege() {
     if [ "$(id -u)" -eq 0 ]; then
         SUDO=""
+        IS_SYSTEM_INSTALL=1
     elif sudo -n true 2>/dev/null; then
         SUDO="sudo"
+        IS_SYSTEM_INSTALL=1
     else
         info "Verificando permisos de administrador para ${INSTALL_DIR}..."
         if sudo -v 2>/dev/null; then
             SUDO="sudo"
+            IS_SYSTEM_INSTALL=1
         else
-            warn "Sin acceso sudo; instalando en directorio de usuario ~/.local/share/qwen-widget"
-            INSTALL_DIR="${HOME}/.local/share/qwen-widget"
+            warn "Sin acceso sudo; instalando en directorio de usuario ~/.local/share/kitsu"
+            INSTALL_DIR="${HOME}/.local/share/kitsu"
             SUDO=""
+            IS_SYSTEM_INSTALL=0
         fi
     fi
 }
@@ -73,14 +79,33 @@ check_system_deps() {
     dpkg -s gir1.2-pango-1.0     &>/dev/null || PKGS_NEEDED+=("gir1.2-pango-1.0")
     dpkg -s liblua5.3-0          &>/dev/null || PKGS_NEEDED+=("liblua5.3-0")
     command -v curl              &>/dev/null || PKGS_NEEDED+=("curl")
+    command -v gcc               &>/dev/null || PKGS_NEEDED+=("gcc")
     command -v g++               &>/dev/null || PKGS_NEEDED+=("g++")
     dpkg -s make                 &>/dev/null || PKGS_NEEDED+=("make")
+    command -v cmake             &>/dev/null || PKGS_NEEDED+=("cmake")
+    command -v pkg-config        &>/dev/null || PKGS_NEEDED+=("pkg-config")
+    dpkg -s libwayland-dev       &>/dev/null || PKGS_NEEDED+=("libwayland-dev")
+    dpkg -s wayland-protocols    &>/dev/null || PKGS_NEEDED+=("wayland-protocols")
+    command -v wayland-scanner   &>/dev/null || PKGS_NEEDED+=("libwayland-bin")
+    if ! dpkg -s libcurl4-openssl-dev &>/dev/null && ! dpkg -s libcurl4-gnutls-dev &>/dev/null; then
+        PKGS_NEEDED+=("libcurl4-openssl-dev")
+    fi
+    dpkg -s libsystemd-dev       &>/dev/null || PKGS_NEEDED+=("libsystemd-dev")
+    dpkg -s zlib1g-dev           &>/dev/null || PKGS_NEEDED+=("zlib1g-dev")
+    dpkg -s libglib2.0-dev       &>/dev/null || PKGS_NEEDED+=("libglib2.0-dev")
+    dpkg -s libx11-dev           &>/dev/null || PKGS_NEEDED+=("libx11-dev")
+    dpkg -s libxfixes-dev        &>/dev/null || PKGS_NEEDED+=("libxfixes-dev")
+    dpkg -s libxi-dev            &>/dev/null || PKGS_NEEDED+=("libxi-dev")
 
-    if [ ${#PKGS_NEEDED[@]} -gt 0 ] && [ -n "$SUDO" ]; then
-        warn "Instalando paquetes faltantes: ${PKGS_NEEDED[*]}"
-        $SUDO apt-get update -qq
-        $SUDO apt-get install -y -qq "${PKGS_NEEDED[@]}"
-        ok "Dependencias del sistema instaladas."
+    if [ ${#PKGS_NEEDED[@]} -gt 0 ]; then
+        if [ "$IS_SYSTEM_INSTALL" -eq 1 ]; then
+            warn "Instalando paquetes faltantes: ${PKGS_NEEDED[*]}"
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq "${PKGS_NEEDED[@]}"
+            ok "Dependencias del sistema instaladas."
+        else
+            warn "Paquetes del sistema faltantes (sin privilegios sudo): ${PKGS_NEEDED[*]}"
+        fi
     else
         ok "Dependencias del sistema verificadas."
     fi
@@ -89,7 +114,7 @@ check_system_deps() {
 ensure_lua53() {
     info "Verificando runtime Lua 5.3..."
     local LUA_BIN=""
-    for candidate in "${SCRIPT_DIR}/bin/lua5.3" "/opt/qwen-widget/bin/lua5.3" "$HOME/.local/bin/lua5.3" /usr/bin/lua5.3 /usr/local/bin/lua5.3; do
+    for candidate in "${SCRIPT_DIR}/bin/lua5.3" "${SCRIPT_DIR}/build/lua/lua-${LUA_VERSION}/src/lua" "/opt/kitsu/bin/lua5.3" "/opt/qwen-widget/bin/lua5.3" "$HOME/.local/bin/lua5.3" /usr/bin/lua5.3 /usr/local/bin/lua5.3; do
         if [ -x "$candidate" ]; then
             LUA_BIN="$candidate"
             break
@@ -112,7 +137,8 @@ ensure_lua53() {
     BUILD_DIR="$(mktemp -d)"
     (
         cd "$BUILD_DIR"
-        curl -sL "$LUA_URL" -o lua.tar.gz
+        curl -sSfL "$LUA_URL" -o lua.tar.gz
+        echo "${LUA_SHA256}  lua.tar.gz" | sha256sum -c -
         tar xzf lua.tar.gz
         cd "lua-${LUA_VERSION}/src"
         gcc -std=gnu99 -O2 -Wall -DLUA_COMPAT_5_2 -DLUA_USE_POSIX -DLUA_USE_DLOPEN -c \
@@ -139,23 +165,40 @@ ensure_lua53() {
 
 build_native_cpp() {
     info "Verificando capa nativa C/C++ (qwen_native.so + libqwen_mmap_guard.so)..."
-    if [ -f "${SCRIPT_DIR}/CMakeLists.txt" ] && command -v cmake &>/dev/null; then
-        mkdir -p "${SCRIPT_DIR}/build"
-        cmake -S "${SCRIPT_DIR}" -B "${SCRIPT_DIR}/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
-        cmake --build "${SCRIPT_DIR}/build" -j"$(nproc 2>/dev/null || echo 2)" >/dev/null
-        ok "Modulos C/C++ compilados con CMake."
-    elif [ -f "${SCRIPT_DIR}/lib/qwen_native.so" ] && [ -f "${SCRIPT_DIR}/lib/libqwen_mmap_guard.so" ]; then
-        ok "Modulos C/C++ precompilados presentes."
+    local CMAKE_BIN=""
+    if command -v cmake &>/dev/null; then
+        CMAKE_BIN="$(command -v cmake)"
+    elif [ -x "${SCRIPT_DIR}/build/cmake-bin/bin/cmake" ]; then
+        CMAKE_BIN="${SCRIPT_DIR}/build/cmake-bin/bin/cmake"
+    fi
+
+    if [ -f "${SCRIPT_DIR}/CMakeLists.txt" ] && [ -n "$CMAKE_BIN" ]; then
+        mkdir -p "${SCRIPT_DIR}/build-cmake"
+        "$CMAKE_BIN" -S "${SCRIPT_DIR}" -B "${SCRIPT_DIR}/build-cmake" -DCMAKE_BUILD_TYPE=Release >/dev/null
+        "$CMAKE_BIN" --build "${SCRIPT_DIR}/build-cmake" -j"$(nproc 2>/dev/null || echo 2)" >/dev/null
+        ok "Modulos C/C++ compilados con CMake (build-cmake)."
     else
         info "Compilando modulos C/C++ directamente con g++/gcc..."
-        g++ -std=c++17 -O2 -fPIC -shared "${SCRIPT_DIR}/src/qwen_native.cpp" \
-            -I"${SCRIPT_DIR}/src/include" \
-            $(pkg-config --cflags --libs glib-2.0 gio-2.0 x11 xfixes xi) \
-            -lpthread -ldl -o "${SCRIPT_DIR}/lib/qwen_native.so"
-        gcc -O2 -fPIC -shared "${SCRIPT_DIR}/src/qwen_mmap_guard.c" \
-            -lpthread -o "${SCRIPT_DIR}/lib/libqwen_mmap_guard.so"
-        g++ -std=c++17 -O2 "${SCRIPT_DIR}/src/qwen_runner.cpp" -o "${SCRIPT_DIR}/bin/qwen-widget-bin"
-        ok "Modulos C/C++ compilados."
+        local GLIB_X11_FLAGS=""
+        GLIB_X11_FLAGS="$(pkg-config --cflags --libs glib-2.0 gio-2.0 x11 xfixes xi)"
+        if [ ! -f "${SCRIPT_DIR}/lib/qwen_native.so" ] || [ "${SCRIPT_DIR}/src/qwen_native.cpp" -nt "${SCRIPT_DIR}/lib/qwen_native.so" ]; then
+            # shellcheck disable=SC2086
+            g++ -std=c++17 -O2 -fPIC -shared "${SCRIPT_DIR}/src/qwen_native.cpp" \
+                -I"${SCRIPT_DIR}/src/include" \
+                $GLIB_X11_FLAGS \
+                -lpthread -ldl -o "${SCRIPT_DIR}/lib/qwen_native.so"
+        fi
+        cp -f "${SCRIPT_DIR}/lib/qwen_native.so" "${SCRIPT_DIR}/lib/kitsu_native.so"
+        if [ ! -f "${SCRIPT_DIR}/lib/libqwen_mmap_guard.so" ] || [ "${SCRIPT_DIR}/src/qwen_mmap_guard.c" -nt "${SCRIPT_DIR}/lib/libqwen_mmap_guard.so" ]; then
+            gcc -O2 -fPIC -shared "${SCRIPT_DIR}/src/qwen_mmap_guard.c" \
+                -lpthread -o "${SCRIPT_DIR}/lib/libqwen_mmap_guard.so"
+        fi
+        if [ ! -x "${SCRIPT_DIR}/bin/kitsu-bin" ] || [ "${SCRIPT_DIR}/src/qwen_runner.cpp" -nt "${SCRIPT_DIR}/bin/kitsu-bin" ]; then
+            g++ -std=c++17 -O2 "${SCRIPT_DIR}/src/qwen_runner.cpp" -o "${SCRIPT_DIR}/bin/kitsu-bin"
+        fi
+        cp -f "${SCRIPT_DIR}/bin/kitsu-bin" "${SCRIPT_DIR}/bin/qwen-widget-bin"
+        chmod 755 "${SCRIPT_DIR}/bin/kitsu-bin" "${SCRIPT_DIR}/bin/qwen-widget-bin"
+        ok "Modulos C/C++ compilados (qwen_native.so, kitsu_native.so, libqwen_mmap_guard.so, kitsu-bin)."
     fi
 }
 
@@ -255,7 +298,7 @@ install_files() {
 
     # Bundle lua5.3 binary
     local LUA_SRC=""
-    for candidate in "$HOME/.local/bin/lua5.3" "${SCRIPT_DIR}/bin/lua5.3" /usr/bin/lua5.3 /usr/local/bin/lua5.3; do
+    for candidate in "$HOME/.local/bin/lua5.3" "${SCRIPT_DIR}/bin/lua5.3" "${SCRIPT_DIR}/build/lua/lua-${LUA_VERSION}/src/lua" /usr/bin/lua5.3 /usr/local/bin/lua5.3; do
         if [ -x "$candidate" ]; then
             LUA_SRC="$candidate"
             break
@@ -287,16 +330,20 @@ install_files() {
         ok "Modelos GGUF instalados en ${INSTALL_DIR}/models/."
     fi
 
-    if [ -n "$SUDO" ]; then
+    if [ "$IS_SYSTEM_INSTALL" -eq 1 ]; then
         $SUDO ln -sf "${INSTALL_DIR}/bin/kitsu" /usr/local/bin/kitsu 2>/dev/null || true
+        $SUDO ln -sf "${INSTALL_DIR}/bin/kitsu-widget" /usr/local/bin/kitsu-widget 2>/dev/null || true
         $SUDO ln -sf "${INSTALL_DIR}/bin/kitsu-power" /usr/local/bin/kitsu-power 2>/dev/null || true
         $SUDO ln -sf "${INSTALL_DIR}/bin/kitsu-avatar" /usr/local/bin/kitsu-avatar 2>/dev/null || true
         $SUDO ln -sf "${INSTALL_DIR}/bin/kitsu" /usr/local/bin/qwen-widget 2>/dev/null || true
         $SUDO ln -sf "${INSTALL_DIR}/bin/kitsu-power" /usr/local/bin/qwen-power 2>/dev/null || true
-        $SUDO ln -sf "${INSTALL_DIR}" /opt/qwen-widget 2>/dev/null || true
+        if [ "${INSTALL_DIR}" != "/opt/qwen-widget" ]; then
+            $SUDO ln -sf "${INSTALL_DIR}" /opt/qwen-widget 2>/dev/null || true
+        fi
     else
         mkdir -p "$HOME/.local/bin"
         ln -sf "${INSTALL_DIR}/bin/kitsu" "$HOME/.local/bin/kitsu"
+        ln -sf "${INSTALL_DIR}/bin/kitsu-widget" "$HOME/.local/bin/kitsu-widget"
         ln -sf "${INSTALL_DIR}/bin/kitsu-power" "$HOME/.local/bin/kitsu-power"
         ln -sf "${INSTALL_DIR}/bin/kitsu-avatar" "$HOME/.local/bin/kitsu-avatar"
         ln -sf "${INSTALL_DIR}/bin/kitsu" "$HOME/.local/bin/qwen-widget"
@@ -315,6 +362,7 @@ Name=Kitsu
 GenericName=Desktop AI Companion
 Comment=Hybrid Desktop AI Companion with embedded llama.cpp and synced lyrics
 Exec=${INSTALL_DIR}/bin/kitsu
+Path=${INSTALL_DIR}
 Icon=${INSTALL_DIR}/assets/icon.png
 Terminal=false
 StartupNotify=false
@@ -331,15 +379,25 @@ verify_install() {
     info "Verificando instalacion..."
     local errors=0
     [ -x "${INSTALL_DIR}/bin/kitsu" ] || [ -x "${INSTALL_DIR}/bin/qwen-widget" ] || { warn "Falta bin/kitsu"; ((errors++)); }
+    [ -x "${INSTALL_DIR}/bin/kitsu-widget" ]      || { warn "Falta bin/kitsu-widget"; ((errors++)); }
     [ -x "${INSTALL_DIR}/bin/llama-server" ]      || { warn "Falta bin/llama-server"; ((errors++)); }
+    [ -f "${INSTALL_DIR}/lib/kitsu_layer_shell.so" ] || { warn "Falta lib/kitsu_layer_shell.so"; ((errors++)); }
     [ -f "${INSTALL_DIR}/lib/qwen_native.so" ]    || { warn "Falta lib/qwen_native.so"; ((errors++)); }
     [ -f "${INSTALL_DIR}/lib/libqwen_mmap_guard.so" ] || { warn "Falta lib/libqwen_mmap_guard.so"; ((errors++)); }
     [ -f "${INSTALL_DIR}/lib/main.lua" ]          || { warn "Falta lib/main.lua"; ((errors++)); }
     [ -f "${INSTALL_DIR}/lib/ai_engine.lua" ]     || { warn "Falta lib/ai_engine.lua"; ((errors++)); }
     [ -f "${INSTALL_DIR}/lib/model_manager.lua" ] || { warn "Falta lib/model_manager.lua"; ((errors++)); }
-    [ -f "${INSTALL_DIR}/lua/brain.lua" ]           || { warn "Falta lua/brain.lua"; ((errors++)); }
-    [ -f "${INSTALL_DIR}/assets/icon.png" ]          || { warn "Falta assets/icon.png"; ((errors++)); }
-    [ -f "${INSTALL_DIR}/models/LFM3-1.7B-Q4_K_M.gguf" ] || { warn "Falta models/LFM3-1.7B-Q4_K_M.gguf"; ((errors++)); }
+    [ -f "${INSTALL_DIR}/lua/brain.lua" ]         || { warn "Falta lua/brain.lua"; ((errors++)); }
+    [ -f "${INSTALL_DIR}/assets/states/anim.json" ] || { warn "Falta assets/states/anim.json"; ((errors++)); }
+    [ -f "${INSTALL_DIR}/assets/icon.png" ]       || { warn "Falta assets/icon.png"; ((errors++)); }
+    local has_gguf=0
+    for mf in "${INSTALL_DIR}/models/"*.gguf; do
+        if verify_gguf_file "$mf"; then
+            has_gguf=1
+            break
+        fi
+    done
+    [ "$has_gguf" -eq 1 ] || { warn "Falta modelo GGUF valido en ${INSTALL_DIR}/models/"; ((errors++)); }
 
     if [ "$errors" -eq 0 ]; then
         ok "Verificacion completa: 0 errores."

@@ -61,9 +61,16 @@ static bool file_exists(const std::string& p) {
     return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
 #else
     struct stat st;
-    return stat(p.c_str(), &st) == 0;
+    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 #endif
 }
+
+#if !defined(_WIN32)
+static bool file_is_executable(const std::string& p) {
+    struct stat st;
+    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(p.c_str(), X_OK) == 0;
+}
+#endif
 
 int main(int argc, char** argv) {
     std::string exe_dir = get_exe_dir();
@@ -119,6 +126,7 @@ int main(int argc, char** argv) {
     std::string script = root_dir + "/lib/main.lua";
     std::vector<std::string> candidates = {
         root_dir + "/bin/lua5.3",
+        root_dir + "/build/lua/lua-5.3.6/src/lua",
         "/opt/kitsu/bin/lua5.3",
         "/opt/qwen-widget/bin/lua5.3",
         "/usr/bin/lua5.3",
@@ -126,11 +134,11 @@ int main(int argc, char** argv) {
     };
     const char* home = getenv("HOME");
     if (home && home[0]) {
-        candidates.insert(candidates.begin() + 3, std::string(home) + "/.local/bin/lua5.3");
+        candidates.insert(candidates.begin() + 4, std::string(home) + "/.local/bin/lua5.3");
     }
 
     for (const auto& cand : candidates) {
-        if (file_exists(cand)) {
+        if (file_is_executable(cand)) {
             std::vector<char*> args;
             args.push_back(const_cast<char*>(cand.c_str()));
             args.push_back(const_cast<char*>(script.c_str()));
@@ -142,17 +150,17 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::vector<char*> args;
-    args.push_back(const_cast<char*>("lua5.3"));
-    args.push_back(const_cast<char*>(script.c_str()));
-    for (int i = 1; i < argc; ++i) {
-        args.push_back(argv[i]);
+    const char* fallbacks[] = { "lua5.3", "lua" };
+    for (const char* bin_name : fallbacks) {
+        std::vector<char*> args;
+        args.push_back(const_cast<char*>(bin_name));
+        args.push_back(const_cast<char*>(script.c_str()));
+        for (int i = 1; i < argc; ++i) {
+            args.push_back(argv[i]);
+        }
+        args.push_back(nullptr);
+        execvp(bin_name, args.data());
     }
-    args.push_back(nullptr);
-
-    execvp("lua5.3", args.data());
-    execvp("luajit", args.data());
-    execvp("lua", args.data());
 
     fprintf(stderr, "[kitsu-bin] Error: Lua 5.3 runtime not found.\n");
     return 1;

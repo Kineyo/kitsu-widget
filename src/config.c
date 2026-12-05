@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static int clamp_int(int v, int lo, int hi) {
     if (v < lo) return lo;
@@ -48,6 +49,21 @@ void kitsu_config_resolve_path(char *out, size_t cap) {
     snprintf(out, cap, ".kitsu-widget.json");
 }
 
+static void resolve_fallback_config_path(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0]) {
+        snprintf(out, cap, "%s/kitsu/config.json", xdg);
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(out, cap, "%s/.config/kitsu/config.json", home);
+        return;
+    }
+}
+
 bool kitsu_config_load(kitsu_config_t *cfg) {
     if (!cfg) return false;
     kitsu_config_default(cfg);
@@ -56,6 +72,13 @@ bool kitsu_config_load(kitsu_config_t *cfg) {
     kitsu_config_resolve_path(path, sizeof(path));
 
     FILE *f = fopen(path, "rb");
+    if (!f) {
+        char fb_path[512];
+        resolve_fallback_config_path(fb_path, sizeof(fb_path));
+        if (fb_path[0]) {
+            f = fopen(fb_path, "rb");
+        }
+    }
     if (!f) return false;
 
     char buf[8192];
@@ -64,7 +87,8 @@ bool kitsu_config_load(kitsu_config_t *cfg) {
     buf[n] = '\0';
 
     char mode_str[64];
-    if (json_extract_string(buf, "mode", mode_str, sizeof(mode_str))) {
+    if ((json_extract_string(buf, "mode", mode_str, sizeof(mode_str)) && mode_str[0] != '\0') ||
+        (json_extract_string(buf, "display_mode", mode_str, sizeof(mode_str)) && mode_str[0] != '\0')) {
         cfg->mode = kitsu_mode_from_name(mode_str);
     }
 
@@ -93,8 +117,8 @@ bool kitsu_config_save(const kitsu_config_t *cfg) {
     kitsu_config_resolve_path(path, sizeof(path));
     ensure_parent_dir(path);
 
-    char tmp_path[544];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    char tmp_path[576];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.%ld.tmp", path, (long)getpid());
 
     char esc_dir[1024];
     json_escape(cfg->assistant_dir, esc_dir, sizeof(esc_dir));
@@ -108,7 +132,7 @@ bool kitsu_config_save(const kitsu_config_t *cfg) {
     int fps = clamp_int(cfg->assistant_fps, 5, 60);
     int max_h = clamp_int(cfg->assistant_max_h, 96, 260);
 
-    fprintf(
+    int wrote = fprintf(
         f,
         "{\n"
         "  \"mode\": \"%s\",\n"
@@ -122,7 +146,8 @@ bool kitsu_config_save(const kitsu_config_t *cfg) {
         max_h
     );
 
-    if (fclose(f) != 0) {
+    bool write_err = (wrote < 0) || (ferror(f) != 0);
+    if (fclose(f) != 0 || write_err) {
         remove(tmp_path);
         return false;
     }

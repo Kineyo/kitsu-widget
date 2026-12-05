@@ -23,8 +23,12 @@ static lua_bridge_t *get_bridge(lua_State *L) {
 static int l_widget_set_state(lua_State *L) {
     lua_bridge_t *lb = get_bridge(L);
     const char *st_str = luaL_checkstring(L, 1);
+    kitsu_state_t st = kitsu_state_from_name(st_str);
+    if (st == STATE_IDLE && strcmp(st_str, "idle") != 0 && strcmp(st_str, "idle_static") != 0) {
+        fprintf(stderr, "[lua] WARN: estado desconocido '%s', usando 'idle'\n", st_str);
+    }
     if (lb && lb->api.set_state) {
-        lb->api.set_state(lb->api_ctx, kitsu_state_from_name(st_str));
+        lb->api.set_state(lb->api_ctx, st);
     }
     return 0;
 }
@@ -119,6 +123,11 @@ static int l_widget_request_ai(lua_State *L) {
     lua_bridge_t *lb = get_bridge(L);
     luaL_checktype(L, 1, LUA_TTABLE);
 
+    if (!lb || !lb->api.request_ai) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+
     kitsu_ai_job_t job;
     memset(&job, 0, sizeof(job));
     job.job_id = ++lb->next_job_id;
@@ -129,9 +138,7 @@ static int l_widget_request_ai(lua_State *L) {
     read_tbl_str(L, 1, "system_prompt", job.system_prompt, sizeof(job.system_prompt));
     read_tbl_str(L, 1, "user_prompt", job.user_prompt, sizeof(job.user_prompt));
 
-    if (lb && lb->api.request_ai) {
-        lb->api.request_ai(lb->api_ctx, &job);
-    }
+    lb->api.request_ai(lb->api_ctx, &job);
     lua_pushinteger(L, job.job_id);
     return 1;
 }
@@ -160,9 +167,36 @@ static void register_widget_api(lua_bridge_t *lb) {
     lua_setglobal(lb->L, "widget");
 }
 
-static bool load_script(lua_bridge_t *lb) {
-    if (luaL_dofile(lb->L, lb->script_path) != LUA_OK) {
+static void clear_known_hooks(lua_State *L) {
+    static const char *const hooks[] = {
+        "on_init",
+        "on_tick",
+        "on_mode_change",
+        "on_mpris",
+        "on_window",
+        "on_premid",
+        "on_ai_result",
+        "on_click",
+        NULL
+    };
+    for (int i = 0; hooks[i] != NULL; i++) {
+        lua_pushnil(L);
+        lua_setglobal(L, hooks[i]);
+    }
+}
+
+static bool load_script(lua_bridge_t *lb, bool clear_before_exec) {
+    if (luaL_loadfile(lb->L, lb->script_path) != LUA_OK) {
         fprintf(stderr, "[lua] ERROR cargando %s: %s\n",
+                lb->script_path, lua_tostring(lb->L, -1));
+        lua_pop(lb->L, 1);
+        return false;
+    }
+    if (clear_before_exec) {
+        clear_known_hooks(lb->L);
+    }
+    if (lua_pcall(lb->L, 0, 0, 0) != LUA_OK) {
+        fprintf(stderr, "[lua] ERROR ejecutando %s: %s\n",
                 lb->script_path, lua_tostring(lb->L, -1));
         lua_pop(lb->L, 1);
         return false;
@@ -186,7 +220,7 @@ lua_bridge_t *lua_bridge_init(const char *script_path, const lua_host_api_t *api
     luaL_openlibs(lb->L);
     register_widget_api(lb);
 
-    if (!load_script(lb)) {
+    if (!load_script(lb, false)) {
         fprintf(stderr, "[lua] WARN: Continuando en modo degradado sin brain.lua\n");
     }
     return lb;
@@ -195,8 +229,12 @@ lua_bridge_t *lua_bridge_init(const char *script_path, const lua_host_api_t *api
 bool lua_bridge_reload(lua_bridge_t *lb) {
     if (!lb || !lb->L) return false;
     fprintf(stderr, "[lua] Recargando %s...\n", lb->script_path);
-    bool ok = load_script(lb);
-    if (ok) lua_bridge_on_init(lb);
+    register_widget_api(lb);
+    bool ok = load_script(lb, true);
+    if (ok) {
+        lua_gc(lb->L, LUA_GCCOLLECT, 0);
+        lua_bridge_on_init(lb);
+    }
     return ok;
 }
 
@@ -264,6 +302,7 @@ void lua_bridge_on_event(lua_bridge_t *lb, const kitsu_event_t *ev) {
         push_str_field(L, "artist", ev->data.mpris.artist);
         push_str_field(L, "album", ev->data.mpris.album);
         push_str_field(L, "player", ev->data.mpris.player);
+        push_str_field(L, "bus_name", ev->data.mpris.bus_name);
         call_hook(lb, "on_mpris", 1);
         break;
 

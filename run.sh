@@ -17,7 +17,11 @@ INSTALL_DIR="${KITSU_INSTALL_DIR:-/opt/kitsu}"
 export PATH="$HOME/.local/bin:$PATH"
 
 stop_previous() {
-    # Cerrar ambas variantes si quedaron corriendo o suspendidas
+    # Detener servicios systemd y variantes previas (evita conflictos en puerto 9932)
+    systemctl --user stop app-kitsu@autostart.service 2>/dev/null || true
+    systemctl --user stop kitsu.service 2>/dev/null || true
+    systemctl --user stop qwen-widget.service 2>/dev/null || true
+
     KITSU_RUN_DIR="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/kitsu"
     mkdir -p "$KITSU_RUN_DIR" && chmod 700 "$KITSU_RUN_DIR" 2>/dev/null || true
     for pf in "$KITSU_RUN_DIR/kitsu-widget.pid" "$KITSU_RUN_DIR/kitsu-gtk.pid"; do
@@ -30,7 +34,16 @@ stop_previous() {
             rm -f "$pf"
         fi
     done
-    sleep 0.25
+
+    pkill -CONT -x kitsu-widget 2>/dev/null || true
+    pkill -TERM -x kitsu-widget 2>/dev/null || true
+
+    for _ in $(seq 1 20); do
+        if ! pgrep -x kitsu-widget >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
 }
 
 run_suite() {
@@ -85,18 +98,50 @@ run_suite() {
 }
 
 run_wayland_beta() {
-    if [ ! -x "${SCRIPT_DIR}/bin/kitsu-widget" ]; then
-        make -C "$SCRIPT_DIR"
+    local FOREGROUND=0
+    local ARGS=()
+    for arg in "$@"; do
+        if [ "$arg" = "--foreground" ] || [ "$arg" = "-f" ]; then
+            FOREGROUND=1
+        else
+            ARGS+=("$arg")
+        fi
+    done
+
+    if [ -f "${SCRIPT_DIR}/Makefile" ]; then
+        make -C "$SCRIPT_DIR" bin/kitsu-widget
     fi
+    if [ ! -x "${SCRIPT_DIR}/bin/kitsu-widget" ]; then
+        echo "  [FAIL] No se encontro ejecutable ${SCRIPT_DIR}/bin/kitsu-widget" >&2
+        exit 1
+    fi
+
     stop_previous
     export KITSU_DIR="$SCRIPT_DIR"
-    local KITSU_LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/kitsu"
-    local KITSU_RUN_DIR="${XDG_RUNTIME_DIR:-$KITSU_LOG_DIR}/kitsu"
-    mkdir -p "$KITSU_LOG_DIR" "$KITSU_RUN_DIR" && chmod 700 "$KITSU_LOG_DIR" "$KITSU_RUN_DIR" 2>/dev/null || true
-    nohup "${SCRIPT_DIR}/bin/kitsu-widget" "$@" >"${KITSU_LOG_DIR}/kitsu-widget.log" 2>&1 &
-    echo $! > "${KITSU_RUN_DIR}/kitsu-widget.pid"
-    disown
-    echo "  [OK] kitsu-widget (Wayland) iniciado (PID: $!, log: ${KITSU_LOG_DIR}/kitsu-widget.log)"
+    export KITSU_ROOT="$SCRIPT_DIR"
+    export LD_LIBRARY_PATH="${SCRIPT_DIR}/lib/native:${SCRIPT_DIR}/lib:/opt/kitsu/lib/native:/opt/kitsu/lib:$HOME/.local/lib:${LD_LIBRARY_PATH:-}"
+
+    if [ "$FOREGROUND" -eq 1 ]; then
+        exec "${SCRIPT_DIR}/bin/kitsu-widget" "${ARGS[@]}"
+    else
+        local KITSU_LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/kitsu"
+        local KITSU_RUN_DIR="${XDG_RUNTIME_DIR:-$KITSU_LOG_DIR}/kitsu"
+        mkdir -p "$KITSU_LOG_DIR" "$KITSU_RUN_DIR" && chmod 700 "$KITSU_LOG_DIR" "$KITSU_RUN_DIR" 2>/dev/null || true
+        local LOG_FILE="${KITSU_LOG_DIR}/kitsu-widget.log"
+        nohup "${SCRIPT_DIR}/bin/kitsu-widget" "${ARGS[@]}" >"$LOG_FILE" 2>&1 &
+        local child_pid=$!
+        echo "$child_pid" > "${KITSU_RUN_DIR}/kitsu-widget.pid"
+        disown
+        sleep 0.3
+        if kill -0 "$child_pid" 2>/dev/null; then
+            echo "  [OK] kitsu-widget (Wayland) iniciado (PID: $child_pid, log: $LOG_FILE)"
+        else
+            rm -f "${KITSU_RUN_DIR}/kitsu-widget.pid"
+            echo "  [FAIL] kitsu-widget termino prematuramente. Ultimas lineas del log ($LOG_FILE):" >&2
+            tail -n 20 "$LOG_FILE" >&2 || true
+            exit 1
+        fi
+    fi
 }
 
 case "${1:-}" in

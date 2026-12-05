@@ -122,9 +122,9 @@ static void draw_rounded_bubble(
             if (tx < 0 || tx >= sw) continue;
             bool is_border = (dx >= len - 2) || (abs(dy) >= 5);
             if (is_border) {
-                buf[ty * sw + tx] = premul(br, bg, bb, 220);
+                blend_pixel(&buf[ty * sw + tx], premul(br, bg, bb, 220));
             } else {
-                buf[ty * sw + tx] = premul(22, 24, 34, 240);
+                blend_pixel(&buf[ty * sw + tx], premul(22, 24, 34, 240));
             }
         }
     }
@@ -153,7 +153,7 @@ typedef struct {
 } text_line_t;
 
 static int wrap_utf8_lines(const char *text, int max_chars, text_line_t *lines, int max_lines) {
-    if (!text || !text[0]) return 0;
+    if (!text || !text[0] || !lines || max_chars < 1 || max_lines < 1) return 0;
 
     uint32_t all[512];
     int n = 0;
@@ -189,9 +189,18 @@ static int wrap_utf8_lines(const char *text, int max_chars, text_line_t *lines, 
         }
         while (ln->len > 0 && ln->cps[ln->len - 1] == ' ') ln->len--;
 
-        /* If last allowed line still has remaining text, add ellipsis */
+        /* If last allowed line still has remaining non-whitespace text, add ellipsis */
         if (line_count == max_lines - 1 && end < n && ln->len >= 3) {
-            ln->cps[ln->len - 1] = 0x2026;
+            bool has_more_text = false;
+            for (int r = end; r < n; r++) {
+                if (all[r] != ' ' && all[r] != '\n' && all[r] != '\t') {
+                    has_more_text = true;
+                    break;
+                }
+            }
+            if (has_more_text) {
+                ln->cps[ln->len - 1] = 0x2026;
+            }
         }
 
         line_count++;
@@ -207,9 +216,20 @@ static void render_bubble(
     int max_lines, int anchor_x, int anchor_center_y,
     kitsu_rect_t *out_bubble_rect
 ) {
-    const int max_chars = 38; /* 38 * 8px = 304px */
-    text_line_t lines[6];
+    int pad_x = 14;
+    int pad_y = 10;
+    int avail_w = anchor_x - 16;
+    if (avail_w < 64) avail_w = 64;
+    int max_chars = (avail_w - pad_x * 2) / 8;
+    if (max_chars < 4) max_chars = 4;
+    if (max_chars > 46) max_chars = 46;
+
+    int max_fit_lines = (surf_h - 8 - pad_y * 2) / 18;
+    if (max_fit_lines < 1) max_fit_lines = 1;
     if (max_lines > 6) max_lines = 6;
+    if (max_lines > max_fit_lines) max_lines = max_fit_lines;
+
+    text_line_t lines[6];
     int nlines = wrap_utf8_lines(bubble_text, max_chars, lines, max_lines);
     if (nlines <= 0) return;
 
@@ -217,13 +237,11 @@ static void render_bubble(
     for (int l = 0; l < nlines; l++) {
         if (lines[l].len > max_len) max_len = lines[l].len;
     }
-    int pad_x = 14;
-    int pad_y = 10;
     int text_w = max_len * 8;
     int text_h = nlines * 18;
     int bw = text_w + pad_x * 2;
     if (bw < 110) bw = 110;
-    if (bw > anchor_x - 16) bw = anchor_x - 16;
+    if (bw > avail_w) bw = avail_w;
     if (bw < 64) bw = 64;
     int bh = text_h + pad_y * 2;
     if (bh > surf_h - 8) bh = surf_h - 8;
@@ -239,11 +257,16 @@ static void render_bubble(
     draw_rounded_bubble(dst_pixels, surf_w, surf_h, bx, by, bw, bh, 12, ar, ag, ab);
 
     uint32_t white = premul(248, 250, 252, 255);
+    int max_gx = bx + bw - pad_x;
+    int max_gy = by + bh - pad_y;
     for (int l = 0; l < nlines; l++) {
         int tx = bx + pad_x;
         int ty = by + pad_y + l * 18 + 1;
+        if (ty + 16 > max_gy + 2) break;
         for (int c = 0; c < lines[l].len; c++) {
-            draw_glyph(dst_pixels, surf_w, surf_h, tx + c * 8, ty, lines[l].cps[c], white);
+            int gx = tx + c * 8;
+            if (gx + 8 > max_gx) break;
+            draw_glyph(dst_pixels, surf_w, surf_h, gx, ty, lines[l].cps[c], white);
         }
     }
 
@@ -284,10 +307,10 @@ static assistant_pose_t compute_assistant_pose(
         }
     }
 
-    float t = (float)anim_time_ms * 0.001f;
+    double t = fmod((double)anim_time_ms * 0.001, 86400.0);
     switch (state) {
     case STATE_DRAGGED: {
-        float swing = sinf(t * 7.5f) * 5.0f;
+        float swing = (float)(sin(t * 7.5) * 5.0);
         pose.offset_x = swing;
         pose.offset_y = extra_lift_y;
         pose.scale_x = 0.94f;
@@ -295,7 +318,7 @@ static assistant_pose_t compute_assistant_pose(
         break;
     }
     case STATE_FALLING: {
-        float shake = sinf(t * 22.0f) * 2.0f;
+        float shake = (float)(sin(t * 22.0) * 2.0);
         pose.offset_x = shake;
         pose.offset_y = extra_lift_y;
         pose.scale_x = 0.92f;
@@ -303,7 +326,7 @@ static assistant_pose_t compute_assistant_pose(
         break;
     }
     case STATE_WALKING: {
-        float step = sinf(t * 11.0f);
+        float step = (float)sin(t * 11.0);
         pose.offset_x = step * 3.0f;
         pose.offset_y = -fabsf(step) * 6.5f;
         pose.scale_x = 1.0f + step * 0.02f;
@@ -312,41 +335,41 @@ static assistant_pose_t compute_assistant_pose(
     }
     case STATE_MUSIC:
     case STATE_MUSIC_CODING: {
-        float b = fabsf(sinf(t * 6.28318f));
+        float b = (float)fabs(sin(t * 6.283185307179586));
         pose.offset_y = -9.0f * b;
         pose.scale_y = 1.0f + 0.042f * b - 0.020f * (1.0f - b);
         pose.scale_x = 1.0f - 0.022f * b + 0.015f * (1.0f - b);
-        pose.offset_x = 3.5f * sinf(t * 3.14159f);
+        pose.offset_x = (float)(3.5 * sin(t * 3.141592653589793));
         break;
     }
     case STATE_VIDEO:
     case STATE_COLLAB_LAPTOP: {
-        float s = 0.5f - 0.5f * cosf(t * 1.5f);
+        float s = (float)(0.5 - 0.5 * cos(t * 1.5));
         pose.scale_y = 1.0f + 0.012f * s;
         pose.scale_x = 1.0f - 0.006f * s;
         pose.offset_y = -1.5f * s;
         break;
     }
     case STATE_CODING: {
-        pose.offset_x = sinf(t * 14.0f) * 1.2f;
+        pose.offset_x = (float)(sin(t * 14.0) * 1.2);
         pose.offset_y = -2.0f;
         pose.scale_y = 1.012f;
         break;
     }
     case STATE_COLLAB_PHONE: {
-        float s = 0.5f - 0.5f * cosf(t * 2.0f);
+        float s = (float)(0.5 - 0.5 * cos(t * 2.0));
         pose.offset_y = -2.0f * s;
-        pose.offset_x = 1.2f * sinf(t * 1.2f);
+        pose.offset_x = (float)(1.2 * sin(t * 1.2));
         break;
     }
     case STATE_COLLAB_BOOK: {
-        float s = 0.5f - 0.5f * cosf(t * 1.2f);
+        float s = (float)(0.5 - 0.5 * cos(t * 1.2));
         pose.offset_y = -1.5f * s;
         pose.scale_y = 1.0f + 0.010f * s;
         break;
     }
     case STATE_TALKING: {
-        float syl = 0.5f + 0.5f * sinf(t * 18.0f) * (0.6f + 0.4f * sinf(t * 4.3f));
+        float syl = (float)(0.5 + 0.5 * sin(t * 18.0) * (0.6 + 0.4 * sin(t * 4.3)));
         pose.offset_y = -5.5f * syl;
         pose.scale_y = 1.0f + 0.030f * syl;
         pose.scale_x = 1.0f - 0.015f * syl;
@@ -354,7 +377,7 @@ static assistant_pose_t compute_assistant_pose(
     }
     case STATE_IDLE:
     default: {
-        float s = 0.5f - 0.5f * cosf(t * 1.9635f);
+        float s = (float)(0.5 - 0.5 * cos(t * 1.9635));
         pose.scale_y = 1.0f + 0.018f * s;
         pose.scale_x = 1.0f - 0.008f * s;
         pose.offset_y = -2.0f * s;
@@ -363,7 +386,7 @@ static assistant_pose_t compute_assistant_pose(
     }
 
     if (is_talking && !in_physics && state != STATE_TALKING) {
-        float talk_mod = 0.5f + 0.5f * sinf(t * 16.0f);
+        float talk_mod = (float)(0.5 + 0.5 * sin(t * 16.0));
         pose.offset_y -= 4.0f * talk_mod;
         pose.scale_y += 0.025f * talk_mod;
         pose.scale_x -= 0.012f * talk_mod;
@@ -376,6 +399,7 @@ static void draw_ground_shadow(
     uint32_t *dst, int sw, int sh,
     float cx, float cy, float rx, float ry, float max_alpha
 ) {
+    if (!dst || sw <= 0 || sh <= 0 || rx <= 0.0f || ry <= 0.0f) return;
     int x0 = (int)floorf(cx - rx - 2.0f);
     int x1 = (int)ceilf(cx + rx + 2.0f);
     int y0 = (int)floorf(cy - ry - 2.0f);
@@ -417,7 +441,8 @@ static void blit_scaled_premul(
     float base_cx, float base_bottom,
     float scale_x, float scale_y
 ) {
-    if (!fr || !fr->pixels || fr->w <= 0 || fr->h <= 0) return;
+    if (!dst || sw <= 0 || sh <= 0 || !fr || !fr->pixels ||
+        fr->w <= 0 || fr->h <= 0 || scale_x <= 0.001f || scale_y <= 0.001f) return;
 
     float dst_w = (float)fr->w * scale_x;
     float dst_h = (float)fr->h * scale_y;
@@ -446,7 +471,7 @@ static void blit_scaled_premul(
         int iy1 = iy0 + 1;
         if (iy1 < 0 || iy0 >= fr->h) continue;
 
-        uint32_t wy = (uint32_t)(((sy_fp - ((int64_t)iy0 << 16)) + 128) >> 8);
+        uint32_t wy = (uint32_t)(((sy_fp - ((int64_t)iy0 * 65536LL)) + 128) >> 8);
         uint32_t inv_wy = 256u - wy;
 
         int64_t sx_fp = sx_start_fp;
@@ -464,7 +489,7 @@ static void blit_scaled_premul(
 
             if ((c00 | c10 | c01 | c11) == 0) continue;
 
-            uint32_t wx = (uint32_t)(((sx_fp - ((int64_t)ix0 << 16)) + 128) >> 8);
+            uint32_t wx = (uint32_t)(((sx_fp - ((int64_t)ix0 * 65536LL)) + 128) >> 8);
             uint32_t inv_wx = 256u - wx;
 
             uint32_t w00 = inv_wx * inv_wy;
@@ -511,6 +536,7 @@ void render_compose_frame(
     kitsu_rect_t *out_sprite_rect,
     kitsu_rect_t *out_bubble_rect
 ) {
+    if (!dst_pixels || surf_w <= 0 || surf_h <= 0 || !assets) return;
     memset(dst_pixels, 0, (size_t)surf_w * (size_t)surf_h * sizeof(uint32_t));
     if (out_bubble_rect) {
         memset(out_bubble_rect, 0, sizeof(*out_bubble_rect));
@@ -521,14 +547,17 @@ void render_compose_frame(
     if (mode == MODE_WIDGET) {
         const int sp_sz = KITSU_WIDGET_SPRITE_SIZE;
         int sx = surf_w - sp_sz;
+        int rest_sy = surf_h - sp_sz;
+        if (rest_sy < 0) rest_sy = 0;
         int lift_px = (int)lroundf(extra_lift_y);
-        int sy = surf_h - sp_sz + lift_px;
+        int sy = rest_sy + lift_px;
         if (sy < 0) sy = 0;
-        if (sy > surf_h - sp_sz) sy = surf_h - sp_sz;
+        if (sy > rest_sy) sy = rest_sy;
 
+        /* Constant resting hitbox so input_region doesn't shift away from pointer on press */
         if (out_sprite_rect) {
             out_sprite_rect->x = sx;
-            out_sprite_rect->y = sy;
+            out_sprite_rect->y = rest_sy;
             out_sprite_rect->w = sp_sz;
             out_sprite_rect->h = sp_sz;
         }
@@ -574,7 +603,7 @@ void render_compose_frame(
         if (open_mouth) {
             if (assets->has_state_talking[si] && assets->assistant_talkings[si].pixels) {
                 draw_fr = &assets->assistant_talkings[si];
-            } else if (assets->assistant[STATE_TALKING].frame_count > 0) {
+            } else if (si == STATE_TALKING && assets->assistant[STATE_TALKING].frame_count > 0) {
                 draw_fr = &assets->assistant[STATE_TALKING].frames[0];
             }
         }
@@ -634,7 +663,7 @@ void render_compose_frame(
     if (bubble_visible && bubble_text && bubble_text[0] != '\0') {
         render_bubble(
             dst_pixels, surf_w, surf_h, state, bubble_text,
-            5, sx_rest - 2, sy_rest + rest_h / 3, out_bubble_rect
+            5, sx_rest - 6, sy_rest + rest_h / 3, out_bubble_rect
         );
     }
 }

@@ -29,6 +29,7 @@ typedef struct {
     float lift_y;
     bool is_falling;
     uint64_t fall_start_ms;
+    uint64_t fall_dur_ms;
     int fall_from_bottom;
     float fall_from_lift_y;
     bool is_walking;
@@ -36,8 +37,10 @@ typedef struct {
     uint64_t walk_dur_ms;
     int walk_from_right;
     bool physics_fast_timer;
+    bool fps_cli_override;
     char base_dir[PATH_MAX];
     kitsu_config_t cfg;
+    kitsu_queue_t *queue;
     kitsu_assets_t *assets;
     wayland_ui_t *ui;
     lua_bridge_t *lua;
@@ -45,11 +48,36 @@ typedef struct {
     int tfd;
 } app_ctx_t;
 
+static bool parse_long_strict(const char *s, long min_v, long max_v, long *out) {
+    if (!s || !s[0] || !out) return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return false;
+    if (v < min_v || v > max_v) return false;
+    *out = v;
+    return true;
+}
+
+static uint64_t compute_fall_duration_ms(int from_bottom) {
+    int drop_dist = abs(from_bottom - 20);
+    uint64_t dur = 550ULL + (uint64_t)drop_dist;
+    if (dur < 550ULL) dur = 550ULL;
+    if (dur > 900ULL) dur = 900ULL;
+    return dur;
+}
+
 static void mode_metrics(const app_ctx_t *app, kitsu_mode_t mode, int *out_w, int *out_h, int *out_ms) {
     if (mode == MODE_ASSISTANT) {
-        int fps = (app && app->cfg.assistant_fps >= 5 && app->cfg.assistant_fps <= 60)
-                  ? app->cfg.assistant_fps
-                  : KITSU_ASSISTANT_DEFAULT_FPS;
+        int fps = KITSU_ASSISTANT_DEFAULT_FPS;
+        if (app) {
+            if (!app->fps_cli_override && app->assets &&
+                app->assets->assistant_anim_fps >= 5 && app->assets->assistant_anim_fps <= 60) {
+                fps = app->assets->assistant_anim_fps;
+            } else if (app->cfg.assistant_fps >= 5 && app->cfg.assistant_fps <= 60) {
+                fps = app->cfg.assistant_fps;
+            }
+        }
         *out_w = KITSU_ASSISTANT_SURFACE_W;
         *out_h = KITSU_ASSISTANT_SURFACE_H;
         *out_ms = 1000 / fps;
@@ -139,6 +167,19 @@ static void host_hide_bubble(void *ctx) {
 
 static void host_request_ai(void *ctx, const kitsu_ai_job_t *job) {
     app_ctx_t *app = ctx;
+    if (!app || !job) return;
+    if (!app->rag_llm) {
+        if (app->queue) {
+            kitsu_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = EVT_AI_RESULT;
+            ev.data.ai.job_id = job->job_id;
+            ev.data.ai.ok = false;
+            snprintf(ev.data.ai.error, sizeof(ev.data.ai.error), "%s", "motor LLM no inicializado");
+            kitsu_queue_push_priority(app->queue, &ev);
+        }
+        return;
+    }
     rag_llm_submit(app->rag_llm, job);
 }
 
@@ -234,9 +275,19 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[kitsu] ERROR: --fps requiere un entero\n");
                 return 2;
             }
-            cli_fps = atoi(argv[++i]);
+            long parsed_fps = 0;
+            if (!parse_long_strict(argv[++i], 1, 240, &parsed_fps)) {
+                fprintf(stderr, "[kitsu] ERROR: --fps invalido '%s'\n", argv[i]);
+                return 2;
+            }
+            cli_fps = (int)parsed_fps;
         } else if (strncmp(arg, "--fps=", 6) == 0) {
-            cli_fps = atoi(arg + 6);
+            long parsed_fps = 0;
+            if (!parse_long_strict(arg + 6, 1, 240, &parsed_fps)) {
+                fprintf(stderr, "[kitsu] ERROR: --fps invalido '%s'\n", arg + 6);
+                return 2;
+            }
+            cli_fps = (int)parsed_fps;
         } else {
             fprintf(stderr, "[kitsu] WARN: Opcion desconocida '%s' (usa --help)\n", arg);
         }
@@ -282,6 +333,7 @@ int main(int argc, char **argv) {
         if (cli_fps < 5) cli_fps = 5;
         if (cli_fps > 60) cli_fps = 60;
         app.cfg.assistant_fps = cli_fps;
+        app.fps_cli_override = true;
     }
     app.mode = has_cli_mode ? cli_mode : app.cfg.mode;
 
@@ -292,6 +344,7 @@ int main(int argc, char **argv) {
         close(sig_fd);
         return 1;
     }
+    app.queue = &queue;
 
     kitsu_assets_t *assets = calloc(1, sizeof(*assets));
     if (!assets) {
@@ -336,8 +389,13 @@ int main(int argc, char **argv) {
     int premid_port = KITSU_PREMID_DEFAULT_PORT;
     const char *env_port = getenv("KITSU_PREMID_PORT");
     if (env_port && env_port[0]) {
-        int p = atoi(env_port);
-        if (p > 0 && p < 65536) premid_port = p;
+        long parsed_port = 0;
+        if (parse_long_strict(env_port, 1, 65535, &parsed_port)) {
+            premid_port = (int)parsed_port;
+        } else {
+            fprintf(stderr, "[kitsu] WARN: KITSU_PREMID_PORT invalido '%s', usando %d\n",
+                    env_port, KITSU_PREMID_DEFAULT_PORT);
+        }
     }
 
     sensor_mpris_t *mpris = sensor_mpris_start(&queue);
@@ -390,13 +448,29 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[kitsu] Superficie layer-shell cerrada por el compositor.\n");
             break;
         }
+        bool wl_fatal = false;
         while (wayland_ui_prepare_read(ui) != 0) {
-            wayland_ui_dispatch_pending(ui);
+            if (wayland_ui_dispatch_pending(ui) < 0) {
+                fprintf(stderr, "[kitsu] Error despachando eventos Wayland (%s).\n", strerror(errno));
+                wl_fatal = true;
+                break;
+            }
         }
-        wayland_ui_flush(ui);
+        if (wl_fatal) break;
+
+        bool wl_need_pollout = false;
+        if (wayland_ui_flush(ui) < 0) {
+            if (errno == EAGAIN) {
+                wl_need_pollout = true;
+            } else {
+                wayland_ui_cancel_read(ui);
+                fprintf(stderr, "[kitsu] Error enviando eventos Wayland (%s).\n", strerror(errno));
+                break;
+            }
+        }
 
         struct pollfd fds[4];
-        fds[0].fd = wl_fd;     fds[0].events = POLLIN; fds[0].revents = 0;
+        fds[0].fd = wl_fd;     fds[0].events = POLLIN | (wl_need_pollout ? POLLOUT : 0); fds[0].revents = 0;
         fds[1].fd = tfd;       fds[1].events = POLLIN; fds[1].revents = 0;
         fds[2].fd = queue.efd; fds[2].events = POLLIN; fds[2].revents = 0;
         fds[3].fd = sig_fd;    fds[3].events = POLLIN; fds[3].revents = 0;
@@ -409,10 +483,25 @@ int main(int argc, char **argv) {
         }
 
         if (fds[0].revents & POLLIN) {
-            wayland_ui_read_events(ui);
-            wayland_ui_dispatch_pending(ui);
+            if (wayland_ui_read_events(ui) < 0) {
+                if (errno != EAGAIN && errno != EINTR) {
+                    fprintf(stderr, "[kitsu] Error leyendo eventos Wayland (%s).\n", strerror(errno));
+                    break;
+                }
+            }
+            if (wayland_ui_dispatch_pending(ui) < 0) {
+                fprintf(stderr, "[kitsu] Error despachando eventos Wayland (%s).\n", strerror(errno));
+                break;
+            }
         } else {
             wayland_ui_cancel_read(ui);
+        }
+
+        if (fds[0].revents & POLLOUT) {
+            if (wayland_ui_flush(ui) < 0 && errno != EAGAIN) {
+                fprintf(stderr, "[kitsu] Error en flush Wayland (%s).\n", strerror(errno));
+                break;
+            }
         }
 
         if (fds[0].revents & (POLLERR | POLLHUP)) {
@@ -462,6 +551,7 @@ int main(int argc, char **argv) {
                             app.release_pending = false;
                             app.is_falling = true;
                             app.fall_start_ms = now;
+                            app.fall_dur_ms = compute_fall_duration_ms(mb);
                             app.fall_from_bottom = mb;
                             app.fall_from_lift_y = app.lift_y;
                             app.dirty = true;
@@ -497,25 +587,32 @@ int main(int argc, char **argv) {
                     app.release_pending = false;
                     app.is_falling = true;
                     app.fall_start_ms = now;
+                    app.fall_dur_ms = compute_fall_duration_ms(mb);
                     app.fall_from_bottom = mb;
                     app.fall_from_lift_y = app.lift_y;
                 }
             } else if (app.is_falling) {
-                float t = (float)(now - app.fall_start_ms) / 320.0f;
+                uint64_t fdur = (app.fall_dur_ms >= 550ULL) ? app.fall_dur_ms : 550ULL;
+                float t = (float)(now - app.fall_start_ms) / (float)fdur;
                 if (t >= 1.0f) {
                     int mr = 16, mb = 20;
                     wayland_ui_get_margins(ui, &mr, &mb);
-                    wayland_ui_set_margins(ui, mr, 20);
                     app.lift_y = 0.0f;
                     app.is_falling = false;
-                    app.is_walking = true;
-                    app.walk_start_ms = now;
-                    app.walk_from_right = mr;
                     int dist = abs(mr - 16);
-                    uint64_t dur = (uint64_t)dist * 3ULL;
-                    if (dur < 450ULL) dur = 450ULL;
-                    if (dur > 1400ULL) dur = 1400ULL;
-                    app.walk_dur_ms = dur;
+                    if (dist <= 2) {
+                        wayland_ui_set_margins(ui, 16, 20);
+                        app.is_walking = false;
+                    } else {
+                        wayland_ui_set_margins(ui, mr, 20);
+                        app.is_walking = true;
+                        app.walk_start_ms = now;
+                        app.walk_from_right = mr;
+                        uint64_t dur = (uint64_t)dist * 10ULL;
+                        if (dur < 1000ULL) dur = 1000ULL;
+                        if (dur > 5500ULL) dur = 5500ULL;
+                        app.walk_dur_ms = dur;
+                    }
                 } else {
                     float g = t * t;
                     int mr = 16, mb = 20;
@@ -547,14 +644,12 @@ int main(int argc, char **argv) {
                 configure_timer(app.tfd, KITSU_WIDGET_FRAME_MS);
             }
 
-            if (app.mode != MODE_WIDGET || !app.physics_fast_timer || last_lua_tick_ms == 0 || (now - last_lua_tick_ms) >= 250ULL) {
-                if (app.mode == MODE_WIDGET && !app.physics_fast_timer) {
-                    last_lua_tick_ms = now;
-                    lua_bridge_on_tick(lua, now);
-                } else if (last_lua_tick_ms == 0 || (now - last_lua_tick_ms) >= 250ULL) {
-                    last_lua_tick_ms = now;
-                    lua_bridge_on_tick(lua, now);
-                }
+            if (app.mode == MODE_WIDGET && !app.physics_fast_timer) {
+                last_lua_tick_ms = now;
+                lua_bridge_on_tick(lua, now);
+            } else if (last_lua_tick_ms == 0 || (now - last_lua_tick_ms) >= 250ULL) {
+                last_lua_tick_ms = now;
+                lua_bridge_on_tick(lua, now);
             }
         }
 

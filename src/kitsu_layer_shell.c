@@ -21,14 +21,12 @@ static fn_set_use_custom_surface_t p_set_use_custom_surface = NULL;
 static bool g_syms_probed = false;
 
 static struct wl_display *g_wl_display = NULL;
-static struct wl_registry *g_registry = NULL;
 static struct zwlr_layer_shell_v1 *g_layer_shell = NULL;
 static uint32_t g_layer_shell_ver = 0;
 
 typedef struct {
     struct wl_surface *wl_surf;
     struct zwlr_layer_surface_v1 *layer_surf;
-    struct wl_callback *frame_cb;
     bool move_pending;
     uint64_t move_pending_since_ms;
     bool configured;
@@ -79,7 +77,7 @@ static void registry_global(
     uint32_t name, const char *iface, uint32_t version
 ) {
     (void)data;
-    if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+    if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0 && !g_layer_shell) {
         uint32_t v = version < 4 ? version : 4;
         g_layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, v);
         g_layer_shell_ver = v;
@@ -109,18 +107,37 @@ static bool ensure_layer_shell(void *gdk_dpy_ptr) {
     if (g_layer_shell) {
         zwlr_layer_shell_v1_destroy(g_layer_shell);
         g_layer_shell = NULL;
-    }
-    if (g_registry) {
-        wl_registry_destroy(g_registry);
-        g_registry = NULL;
+        g_layer_shell_ver = 0;
     }
 
     g_wl_display = dpy;
-    g_registry = wl_display_get_registry(dpy);
-    if (!g_registry) return false;
 
-    wl_registry_add_listener(g_registry, &registry_listener, NULL);
-    wl_display_roundtrip(dpy);
+    /* Use a dedicated wl_event_queue so roundtrip never dispatches GDK's default queue re-entrantly */
+    struct wl_event_queue *q = wl_display_create_queue(dpy);
+    if (!q) return false;
+
+    struct wl_display *dpy_wrap = wl_proxy_create_wrapper(dpy);
+    if (!dpy_wrap) {
+        wl_event_queue_destroy(q);
+        return false;
+    }
+    wl_proxy_set_queue((struct wl_proxy *)dpy_wrap, q);
+    struct wl_registry *reg = wl_display_get_registry(dpy_wrap);
+    wl_proxy_wrapper_destroy(dpy_wrap);
+    if (!reg) {
+        wl_event_queue_destroy(q);
+        return false;
+    }
+
+    wl_registry_add_listener(reg, &registry_listener, NULL);
+    wl_display_roundtrip_queue(dpy, q);
+    wl_registry_destroy(reg);
+
+    if (g_layer_shell) {
+        /* Return bound global to default queue so GDK dispatches subsequent layer events */
+        wl_proxy_set_queue((struct wl_proxy *)g_layer_shell, NULL);
+    }
+    wl_event_queue_destroy(q);
     return g_layer_shell != NULL;
 }
 
@@ -129,12 +146,18 @@ static void layer_surface_configure(
     uint32_t serial, uint32_t w, uint32_t h
 ) {
     layer_handle_t *lh = data;
+    bool was_configured = false;
     if (lh) {
+        was_configured = lh->configured;
         if (w > 0) lh->w = (int)w;
         if (h > 0) lh->h = (int)h;
         lh->configured = true;
     }
     zwlr_layer_surface_v1_ack_configure(ls, serial);
+    if (was_configured && lh && lh->wl_surf) {
+        wl_surface_commit(lh->wl_surf);
+        if (g_wl_display) wl_display_flush(g_wl_display);
+    }
 }
 
 static void layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
@@ -150,28 +173,8 @@ static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
     .closed = layer_surface_closed,
 };
 
-static void frame_done(void *data, struct wl_callback *cb, uint32_t time) {
-    (void)time;
-    layer_handle_t *lh = data;
-    if (lh) {
-        if (lh->frame_cb == cb) {
-            lh->frame_cb = NULL;
-        }
-        lh->move_pending = false;
-    }
-    wl_callback_destroy(cb);
-}
-
-static const struct wl_callback_listener frame_listener = {
-    .done = frame_done,
-};
-
 static void detach_handle(layer_handle_t *lh) {
     if (!lh) return;
-    if (lh->frame_cb) {
-        wl_callback_destroy(lh->frame_cb);
-        lh->frame_cb = NULL;
-    }
     lh->move_pending = false;
     if (lh->layer_surf) {
         zwlr_layer_surface_v1_destroy(lh->layer_surf);
@@ -230,7 +233,9 @@ static int l_attach(lua_State *L) {
 
     uint32_t kb = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
     if (kb_str && strcmp(kb_str, "on_demand") == 0) {
-        kb = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+        kb = (g_layer_shell_ver >= 4)
+            ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+            : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
     } else if (kb_str && strcmp(kb_str, "exclusive") == 0) {
         kb = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
     }
@@ -249,14 +254,25 @@ static int l_attach(lua_State *L) {
     lh->w = w;
     lh->h = h;
 
+    /* Dedicated event queue for initial configure roundtrip so GDK queue is not dispatched re-entrantly */
+    struct wl_event_queue *aq = wl_display_create_queue(g_wl_display);
+    struct zwlr_layer_shell_v1 *ls_wrap = aq ? wl_proxy_create_wrapper(g_layer_shell) : NULL;
+    if (ls_wrap) {
+        wl_proxy_set_queue((struct wl_proxy *)ls_wrap, aq);
+    }
+
     lh->layer_surf = zwlr_layer_shell_v1_get_layer_surface(
-        g_layer_shell,
+        ls_wrap ? ls_wrap : g_layer_shell,
         wl_surf,
         NULL,
         layer,
         ns_str ? ns_str : "kitsu-widget"
     );
+    if (ls_wrap) {
+        wl_proxy_wrapper_destroy(ls_wrap);
+    }
     if (!lh->layer_surf) {
+        if (aq) wl_event_queue_destroy(aq);
         lua_pop(L, 1);
         lua_pushnil(L);
         lua_pushstring(L, "zwlr_layer_shell_v1_get_layer_surface failed");
@@ -274,7 +290,13 @@ static int l_attach(lua_State *L) {
     zwlr_layer_surface_v1_add_listener(lh->layer_surf, &layer_surface_listener, lh);
 
     wl_surface_commit(wl_surf);
-    wl_display_roundtrip(g_wl_display);
+    if (aq) {
+        wl_display_roundtrip_queue(g_wl_display, aq);
+        wl_proxy_set_queue((struct wl_proxy *)lh->layer_surf, NULL);
+        wl_event_queue_destroy(aq);
+    } else {
+        wl_display_flush(g_wl_display);
+    }
 
     return 1;
 }
@@ -306,20 +328,10 @@ static int l_move_drag(lua_State *L) {
     lh->x = x;
     lh->y = y;
     zwlr_layer_surface_v1_set_margin(lh->layer_surf, y, 0, 0, x);
-
-    if (lh->frame_cb) {
-        wl_callback_destroy(lh->frame_cb);
-        lh->frame_cb = NULL;
-    }
-    lh->frame_cb = wl_surface_frame(lh->wl_surf);
-    if (lh->frame_cb) {
-        wl_callback_add_listener(lh->frame_cb, &frame_listener, lh);
-        lh->move_pending = true;
-        lh->move_pending_since_ms = now_ms();
-    }
-
     wl_surface_commit(lh->wl_surf);
     if (g_wl_display) wl_display_flush(g_wl_display);
+    lh->move_pending = true;
+    lh->move_pending_since_ms = now_ms();
     return 0;
 }
 
@@ -328,7 +340,7 @@ static int l_is_move_pending(lua_State *L) {
     bool pending = false;
     if (lh->move_pending) {
         uint64_t age = now_ms() - lh->move_pending_since_ms;
-        if (age < 35ULL) {
+        if (age < 16ULL) {
             pending = true;
         } else {
             lh->move_pending = false;

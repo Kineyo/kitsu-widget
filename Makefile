@@ -1,26 +1,36 @@
 CC       := gcc
-MULTIARCH := $(shell $(CC) -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)
-PKG_DEPS := wayland-client libcurl libsystemd
+MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || $(CC) -print-multiarch 2>/dev/null || echo $$(uname -m)-linux-gnu)
+SYSROOT_INC := build/sysroot/usr/include
+SYSROOT_LIB := build/sysroot/usr/lib/$(MULTIARCH)
+HAS_SYSROOT := $(shell [ -d "$(SYSROOT_INC)" ] && [ -d "$(SYSROOT_LIB)" ] && echo yes || echo no)
+HAS_PC      := $(shell command -v pkg-config >/dev/null 2>&1 && echo yes || echo no)
 
-HAS_PKG_CONFIG := $(shell command -v pkg-config >/dev/null 2>&1 && pkg-config --exists $(PKG_DEPS) && echo yes || echo no)
-ifeq ($(HAS_PKG_CONFIG),yes)
-PKG_CFLAGS := $(shell pkg-config --cflags $(PKG_DEPS))
-PKG_LIBS   := $(shell pkg-config --libs $(PKG_DEPS))
-WL_CLIENT_LIBS := $(shell pkg-config --libs wayland-client)
-SYSROOT_LDFLAGS :=
-else
-PKG_CFLAGS := -Ibuild/sysroot/usr/include -Ibuild/sysroot/usr/include/$(MULTIARCH)
-PKG_LIBS   := -Lbuild/sysroot/usr/lib/$(MULTIARCH) -lwayland-client -lcurl -lsystemd
-WL_CLIENT_LIBS := -Lbuild/sysroot/usr/lib/$(MULTIARCH) -lwayland-client
-SYSROOT_LDFLAGS := -Lbuild/sysroot/usr/lib/$(MULTIARCH)
-endif
+define resolve_pkg
+$(eval _PC_OK_$(1) := $(if $(filter yes,$(HAS_PC)),$(shell pkg-config --exists $(2) 2>/dev/null && echo yes || echo no),no))
+$(if $(filter yes,$(_PC_OK_$(1))),\
+  $(eval $(1)_CFLAGS := $(shell pkg-config --cflags $(2)))\
+  $(eval $(1)_LIBS   := $(shell pkg-config --libs $(2))),\
+  $(if $(filter yes,$(HAS_SYSROOT)),\
+    $(eval $(1)_CFLAGS := -I$(SYSROOT_INC) -I$(SYSROOT_INC)/$(MULTIARCH))\
+    $(eval $(1)_LIBS   := -L$(SYSROOT_LIB) -l$(3)),\
+    $(eval MISSING_DEPS += $(2))))
+endef
+
+MISSING_DEPS :=
+$(call resolve_pkg,WL_CLIENT,wayland-client,wayland-client)
+$(call resolve_pkg,CURL,libcurl,curl)
+$(call resolve_pkg,SYSTEMD,libsystemd,systemd)
+
+PKG_CFLAGS := $(WL_CLIENT_CFLAGS) $(CURL_CFLAGS) $(SYSTEMD_CFLAGS)
+PKG_LIBS   := $(WL_CLIENT_LIBS) $(CURL_LIBS) $(SYSTEMD_LIBS)
+SYSROOT_LDFLAGS := $(if $(filter yes,$(HAS_SYSROOT)),-L$(SYSROOT_LIB),)
 
 WAYLAND_SCANNER := $(shell command -v wayland-scanner 2>/dev/null || echo build/sysroot/usr/bin/wayland-scanner)
 
 CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
           -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE \
           -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS)
-PROTO_CFLAGS := -std=c11 -O2 -fPIC -Wall -Wno-unused-parameter -Ibuild/proto $(PKG_CFLAGS)
+PROTO_CFLAGS := -std=c11 -O2 -fPIC -Wall -Wno-unused-parameter -Ibuild/proto $(WL_CLIENT_CFLAGS)
 LDFLAGS := $(PKG_LIBS) $(SYSROOT_LDFLAGS) -lz -lm -lpthread -ldl -Wl,-E
 
 LUA_VER     := 5.3.6
@@ -60,12 +70,19 @@ APP_SRCS := \
 	src/lua_bridge.c
 
 APP_OBJS := $(patsubst src/%.c,build/obj/%.o,$(APP_SRCS))
+LUA_INC  := $(wildcard src/include/*.h)
 TARGET   := bin/kitsu-widget
 LAYER_SO := lib/kitsu_layer_shell.so
 
-.PHONY: all clean distclean test
+.PHONY: all clean distclean test check-deps
+.SECONDARY: $(PROTO_SRCS)
 
-all: $(TARGET) $(LAYER_SO)
+all: check-deps $(TARGET) $(LAYER_SO)
+
+check-deps:
+ifneq ($(strip $(MISSING_DEPS)),)
+	$(error Dependencias de desarrollo faltantes: $(MISSING_DEPS). Instala con: sudo apt-get install -y pkg-config libwayland-dev wayland-protocols libwayland-bin libcurl4-openssl-dev libsystemd-dev zlib1g-dev)
+endif
 
 $(LUA_LIB):
 	@mkdir -p $(LUA_DIR)
@@ -96,7 +113,7 @@ build/obj/proto/%-protocol.o: $(PROTO_GEN)/%-protocol.c $(PROTO_HDRS)
 	@mkdir -p build/obj/proto
 	$(CC) $(PROTO_CFLAGS) -c $< -o $@
 
-build/obj/%.o: src/%.c src/kitsu.h src/font_es.h $(PROTO_HDRS)
+build/obj/%.o: src/%.c src/kitsu.h src/font_es.h $(LUA_INC) $(PROTO_HDRS)
 	@mkdir -p build/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -106,10 +123,10 @@ $(TARGET): $(LUA_LIB) $(PROTO_OBJS) $(APP_OBJS)
 	@chmod 755 $@
 	@echo "[BUILD] Binario listo: $@"
 
-$(LAYER_SO): src/kitsu_layer_shell.c build/obj/proto/wlr-layer-shell-unstable-v1-protocol.o build/obj/proto/xdg-shell-protocol.o
+$(LAYER_SO): src/kitsu_layer_shell.c $(LUA_INC) $(PROTO_HDRS) build/obj/proto/wlr-layer-shell-unstable-v1-protocol.o build/obj/proto/xdg-shell-protocol.o
 	@mkdir -p lib
 	$(CC) -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror=implicit-function-declaration \
-		-D_POSIX_C_SOURCE=200809L -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS) \
+		-D_POSIX_C_SOURCE=200809L -Isrc -Isrc/include -Ibuild/proto $(WL_CLIENT_CFLAGS) \
 		src/kitsu_layer_shell.c build/obj/proto/wlr-layer-shell-unstable-v1-protocol.o build/obj/proto/xdg-shell-protocol.o \
 		-o $@ $(WL_CLIENT_LIBS) -ldl
 	@chmod 755 $@
@@ -127,9 +144,13 @@ test: all
 		-D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS) \
 		tests/test_c11.c src/json_mini.c src/config.c -o build/test_c11 -lm -lpthread
 	./build/test_c11
-	$(LUA_BIN) tests/test_lua.lua
+	@LUA_EXEC="$(LUA_BIN)"; \
+	if [ ! -x "$$LUA_EXEC" ]; then LUA_EXEC="$(LUA_DIR)/lua-$(LUA_VER)/src/lua"; fi; \
+	"$$LUA_EXEC" tests/test_lua.lua
 	@echo "[TEST] Verificando sintaxis Lua con luac..."
-	@set -e; for f in lua/*.lua lib/*.lua lib/skills/*.lua; do $(LUAC_BIN) -p "$$f"; done
+	@LUAC_EXEC="$(LUAC_BIN)"; \
+	if [ ! -x "$$LUAC_EXEC" ]; then LUAC_EXEC="$(LUA_DIR)/lua-$(LUA_VER)/src/luac"; fi; \
+	set -e; for f in lua/*.lua lib/*.lua lib/skills/*.lua; do "$$LUAC_EXEC" -p "$$f"; done
 	@echo "[TEST] Verificando sintaxis Shell con bash -n..."
 	@set -e; for s in run.sh install.sh bin/kitsu bin/kitsu-power bin/kitsu-avatar bin/qwen-widget bin/qwen-power bin/qwen-avatar scripts/*.sh packaging/macos/build_dmg.sh; do \
 		if [ -f "$$s" ]; then bash -n "$$s"; fi; \
