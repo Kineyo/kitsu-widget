@@ -1,0 +1,177 @@
+namespace kitsu_sensors
+
+@repr(C)
+pub struct MprisRawState {
+    pub changed: i32
+    pub position_us: i64
+    pub length_us: i64
+    pub status: [u8; 32]
+    pub title: [u8; 256]
+    pub artist: [u8; 256]
+    pub album: [u8; 256]
+    pub player: [u8; 64]
+    pub bus_name: [u8; 128]
+    pub art_url: [u8; 256]
+}
+
+pub extern service SdBus {
+    fn sd_bus_unref(bus: u64) -> u64 = "sd_bus_unref"
+    fn kitsu_sdbus_open() -> u64 = "kitsu_sdbus_open"
+    fn kitsu_sdbus_close(handle: u64) = "kitsu_sdbus_close"
+    fn kitsu_sdbus_poll(
+        handle: u64,
+        source_filter: std.ffi.CStr,
+        force_rescan: i32,
+        mut out: MprisRawState,
+    ) -> i32 = "kitsu_sdbus_poll"
+    fn kitsu_sdbus_cmd(
+        handle: u64,
+        @ptr bus_name: [u8],
+        method: std.ffi.CStr,
+    ) -> i32 = "kitsu_sdbus_cmd"
+}
+
+@derive(Copy, Eq, Show)
+pub enum MprisSourceFilter {
+    Auto
+    YtMusic
+    Spotify
+}
+
+pub fn MprisSourceFilter.parse(s: str) -> MprisSourceFilter {
+    match kitsu_core.ascii_lower(s.trim()) {
+        "ytmusic" | "youtube" => .YtMusic,
+        "spotify" => .Spotify,
+        _ => .Auto,
+    }
+}
+
+pub fn MprisSourceFilter.as_cstr(f: MprisSourceFilter) -> std.ffi.CStr {
+    match f {
+        .Auto => c"auto",
+        .YtMusic => c"ytmusic",
+        .Spotify => c"spotify",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MprisMediaCmd {
+    PlayPause
+    Play
+    Pause
+    Next
+    Previous
+}
+
+pub fn MprisMediaCmd.dbus_cstr(c: MprisMediaCmd) -> std.ffi.CStr {
+    match c {
+        .PlayPause => c"PlayPause",
+        .Play => c"Play",
+        .Pause => c"Pause",
+        .Next => c"Next",
+        .Previous => c"Previous",
+    }
+}
+
+pub fn matches_source_filter(player: str, bus_name: str, filter: MprisSourceFilter) -> bool {
+    let lp = kitsu_core.ascii_lower(player)
+    let lb = kitsu_core.ascii_lower(bus_name)
+    match filter {
+        .Auto => true,
+        .Spotify => lp.contains("spotify") || lb.contains("spotify"),
+        .YtMusic => lp.contains("youtube") || lb.contains("youtube") ||
+                    lp.contains("chromium") || lb.contains("chromium") ||
+                    lp.contains("chrome") || lb.contains("chrome") ||
+                    lp.contains("firefox") || lb.contains("firefox"),
+    }
+}
+
+fn cbuf_to_str(buf: [u8]) -> str {
+    let len: u64 = 0
+    while len < buf.len() && buf[len] != 0u8 {
+        len = len + 1
+    }
+    match try std.bytes.to_str(buf[0..len]) {
+        .Ok(s) => s.clone(),
+        .Err(_) => "",
+    }
+}
+
+fn zero_raw_state() -> MprisRawState {
+    MprisRawState {
+        changed: 0,
+        position_us: 0,
+        length_us: 0,
+        status: [0u8; 32],
+        title: [0u8; 256],
+        artist: [0u8; 256],
+        album: [0u8; 256],
+        player: [0u8; 64],
+        bus_name: [0u8; 128],
+        art_url: [0u8; 256],
+    }
+}
+
+pub struct MprisWatcher {
+    priv handle: u64
+    pub source_filter: MprisSourceFilter
+    pub last_event: kitsu_core.MprisEvent
+}
+
+pub fn MprisWatcher.open(filter: MprisSourceFilter = .Auto) -> MprisWatcher needs { SdBus } {
+    let h = SdBus.kitsu_sdbus_open()
+    MprisWatcher {
+        handle: h,
+        source_filter: filter,
+        last_event: kitsu_core.MprisEvent { status: "Stopped" },
+    }
+}
+
+pub fn MprisWatcher.is_connected(w: MprisWatcher) -> bool {
+    w.handle != 0
+}
+
+pub fn MprisWatcher.close(mut w: MprisWatcher) needs { SdBus } {
+    if w.handle != 0 {
+        SdBus.kitsu_sdbus_close(w.handle)
+        w.handle = 0
+    }
+}
+
+pub fn MprisWatcher.poll(mut w: MprisWatcher, force_rescan: bool = false) -> Option<kitsu_core.MprisEvent> needs { SdBus } {
+    if w.handle == 0 {
+        return .None
+    }
+    let raw = zero_raw_state()
+    let f_cstr = w.source_filter.as_cstr()
+    let rc = SdBus.kitsu_sdbus_poll(w.handle, f_cstr, if force_rescan { 1 } else { 0 }, mut raw)
+    if rc == 0 || raw.changed == 0 {
+        return .None
+    }
+    let ev = kitsu_core.MprisEvent {
+        status: cbuf_to_str(raw.status),
+        title: cbuf_to_str(raw.title),
+        artist: cbuf_to_str(raw.artist),
+        album: cbuf_to_str(raw.album),
+        player: cbuf_to_str(raw.player),
+        bus_name: cbuf_to_str(raw.bus_name),
+        position_ms: if raw.position_us > 0 { (raw.position_us / 1000).to_u64() } else { 0 },
+        duration_ms: if raw.length_us > 0 { (raw.length_us / 1000).to_u64() } else { 0 },
+        art_url: cbuf_to_str(raw.art_url),
+    }
+    if ev == w.last_event {
+        return .None
+    }
+    w.last_event = ev.clone()
+    .Some(ev)
+}
+
+pub fn MprisWatcher.send_command(w: MprisWatcher, cmd: MprisMediaCmd) -> bool needs { SdBus } {
+    if w.handle == 0 || w.last_event.bus_name.is_empty() {
+        return false
+    }
+    let bus_z = std.bytes.of_str(w.last_event.bus_name)
+    bus_z.push_byte(0u8)
+    let m_cstr = cmd.dbus_cstr()
+    SdBus.kitsu_sdbus_cmd(w.handle, bus_z.view_of(), m_cstr) != 0
+}

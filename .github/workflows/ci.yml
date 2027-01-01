@@ -1,0 +1,296 @@
+name: CI Verify (Kitsu v4 Blood)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Blood Check, Build, Invariants, Files & Sprites
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: "v0.0.29"
+      BLOOD_VER_NUM: "0.0.29"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system toolchain & Wayland/GTK3 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang lld make pkg-config curl tar xz-utils python3 python3-yaml \
+            libwayland-bin libwayland-dev wayland-protocols \
+            libgtk-3-dev libgtk-layer-shell-dev libsystemd-dev \
+            libcurl4-openssl-dev zlib1g-dev
+
+      - name: Verify repository hygiene (no build/, backup_v3/, or legacy thinking assets)
+        run: |
+          if git ls-files | grep -qE '^(build/|assets/backup_v3/)'; then
+            echo "ERROR: build/ or assets/backup_v3/ must not be tracked in Git."
+            exit 1
+          fi
+          if [ -d assets/assistant ]; then
+            echo "ERROR: Legacy assets/assistant/ directory must be removed."
+            exit 1
+          fi
+          FOUND_THINK=$(find assets themes -not -path 'assets/backup_v3/*' -type f \( -name 'thinking.png' -o -name 'thinking.webp' \) 2>/dev/null || true)
+          if [ -n "$FOUND_THINK" ]; then
+            echo "ERROR: Found forbidden legacy thinking assets:"
+            echo "$FOUND_THINK"
+            exit 1
+          fi
+          echo "Repository hygiene check passed."
+
+      - name: Validate JSON and YAML files
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          import yaml
+
+          errors = 0
+          for p in sorted(pathlib.Path(".").rglob("*.json")):
+              s = str(p)
+              if s.startswith((".git/", "build/", "assets/backup_v3/")):
+                  continue
+              try:
+                  json.loads(p.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  print(f"ERROR: Invalid JSON in {s}: {exc}")
+                  errors += 1
+
+          for p in sorted(list(pathlib.Path(".").rglob("*.yml")) + list(pathlib.Path(".").rglob("*.yaml"))):
+              s = str(p)
+              if s.startswith((".git/", "build/", "assets/backup_v3/")):
+                  continue
+              try:
+                  yaml.safe_load(p.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  print(f"ERROR: Invalid YAML in {s}: {exc}")
+                  errors += 1
+
+          if errors:
+              sys.exit(1)
+          print("JSON and YAML validation passed.")
+          PY
+
+      - name: Verify tightly-trimmed PNGs (zero dead transparent borders) and anim.json metadata
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, struct, sys, zlib
+
+          def paeth(a, b, c):
+              p = a + b - c
+              pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+              if pa <= pb and pa <= pc:
+                  return a
+              return b if pb <= pc else c
+
+          def check_trimmed_png(path):
+              data = path.read_bytes()
+              if data[:8] != b"\x89PNG\r\n\x1a\n":
+                  return f"not a valid PNG"
+              pos = 8
+              idat = bytearray()
+              w = h = bd = ct = il = 0
+              while pos < len(data):
+                  length = struct.unpack(">I", data[pos:pos+4])[0]
+                  ctype = data[pos+4:pos+8]
+                  chunk = data[pos+8:pos+8+length]
+                  pos += 12 + length
+                  if ctype == b"IHDR":
+                      w, h, bd, ct, _, _, il = struct.unpack(">IIBBBBB", chunk)
+                  elif ctype == b"IDAT":
+                      idat.extend(chunk)
+                  elif ctype == b"IEND":
+                      break
+              if bd != 8 or ct != 6 or il != 0:
+                  return f"expected 8-bit non-interlaced RGBA, got bd={bd} ct={ct} il={il}"
+              raw = zlib.decompress(bytes(idat))
+              stride = w * 4
+              out = bytearray(h * stride)
+              for y in range(h):
+                  ft = raw[y * (stride + 1)]
+                  row_in = raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)]
+                  ro = y * stride
+                  po = (y - 1) * stride
+                  for x in range(stride):
+                      val = row_in[x]
+                      a = out[ro + x - 4] if x >= 4 else 0
+                      b = out[po + x] if y > 0 else 0
+                      c = out[po + x - 4] if (y > 0 and x >= 4) else 0
+                      if ft == 0:
+                          out[ro + x] = val
+                      elif ft == 1:
+                          out[ro + x] = (val + a) & 0xFF
+                      elif ft == 2:
+                          out[ro + x] = (val + b) & 0xFF
+                      elif ft == 3:
+                          out[ro + x] = (val + ((a + b) >> 1)) & 0xFF
+                      elif ft == 4:
+                          out[ro + x] = (val + paeth(a, b, c)) & 0xFF
+              minx, miny, maxx, maxy = w, h, -1, -1
+              transparent = 0
+              for y in range(h):
+                  ro = y * stride + 3
+                  for x in range(w):
+                      al = out[ro + x * 4]
+                      if al == 0:
+                          transparent += 1
+                      else:
+                          if x < minx: minx = x
+                          if y < miny: miny = y
+                          if x > maxx: maxx = x
+                          if y > maxy: maxy = y
+              if maxx < 0:
+                  return "completely empty/transparent"
+              if transparent == 0:
+                  return "no transparent background pixels"
+              ml, mt, mr, mb = minx, miny, (w - 1 - maxx), (h - 1 - maxy)
+              if ml > 2 or mt > 2 or mr > 2 or mb > 2:
+                  return f"dead transparent margins L={ml} T={mt} R={mr} B={mb} (size={w}x{h})"
+              return None
+
+          errors = 0
+          checked = 0
+          for d in ("assets/states", "assets/sprites"):
+              for p in sorted(pathlib.Path(d).glob("*.png")):
+                  checked += 1
+                  err = check_trimmed_png(p)
+                  if err:
+                      print(f"ERROR: {p}: {err}")
+                      errors += 1
+
+          anim = json.loads(pathlib.Path("assets/states/anim.json").read_text(encoding="utf-8"))
+          if not anim.get("trimmed"):
+              print("ERROR: assets/states/anim.json must set trimmed=true")
+              errors += 1
+          for field in ("seated_height_ratio", "standing_height_ratio", "airborne_height_ratio"):
+              val = anim.get(field)
+              if not isinstance(val, (int, float)) or not (0.10 <= val <= 0.45):
+                  print(f"ERROR: anim.json invalid {field}={val!r}")
+                  errors += 1
+          if len(anim.get("states", {})) != 20:
+              print(f"ERROR: anim.json expected 20 states, got {len(anim.get('states', {}))}")
+              errors += 1
+
+          if errors:
+              sys.exit(1)
+          print(f"Trimmed PNG and anim.json check passed ({checked} PNGs).")
+          PY
+
+      - name: Check shell script syntax (bash -n)
+        run: |
+          shopt -s nullglob
+          SCRIPTS=(run.sh install.sh bin/kitsu-power bin/kitsu-avatar bin/qwen-widget bin/qwen-power bin/qwen-avatar scripts/*.sh packaging/macos/*.sh)
+          for s in "${SCRIPTS[@]}"; do
+            if [ -f "$s" ] && head -n 1 "$s" | grep -qE 'bash|sh'; then
+              echo "Checking $s"
+              bash -n "$s"
+            fi
+          done
+
+      - name: Enforce architectural invariants (zero Thinking, zero emojis, CPU/nice limits)
+        run: |
+          if grep -rn -i 'pensando' pkg/ app/ src/ lib/ lua/ 2>/dev/null; then
+            echo "ERROR: Found forbidden 'Pensando' string in source."
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          emoji_re = re.compile(
+              "["
+              "\U0001F300-\U0001F9FF"
+              "\U0001FA00-\U0001FAFF"
+              "\U00002600-\U000027BF"
+              "\U0001F1E6-\U0001F1FF"
+              "]+"
+          )
+          targets = [
+              "README.md", "agents.md", "CONTRIBUTING.md",
+              "RELEASE_NOTES.md", "CHANGELOG.md", "SECURITY.md"
+          ]
+          for d in ["pkg", "app", "src", "lib", "lua"]:
+              p = pathlib.Path(d)
+              if p.exists():
+                  for f in p.rglob("*"):
+                      if f.is_file() and f.suffix in {".blood", ".c", ".h", ".lua", ".md"}:
+                          targets.append(str(f))
+
+          errors = 0
+          for t in targets:
+              path = pathlib.Path(t)
+              if not path.exists():
+                  continue
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              for i, line in enumerate(text.splitlines(), 1):
+                  m = emoji_re.search(line)
+                  if m:
+                      print(f"ERROR: Emoji {m.group(0)!r} found in {t}:{i}")
+                      errors += 1
+          if errors:
+              sys.exit(1)
+          print("Zero-emoji check passed.")
+          PY
+
+          if [ -f scripts/start_llama_liquid.sh ]; then
+            grep -q 'nice -n 15' scripts/start_llama_liquid.sh
+            grep -qE '(-t 3|THREADS=3|MAX_THREADS=3)' scripts/start_llama_liquid.sh
+            grep -q -- '--reasoning off' scripts/start_llama_liquid.sh
+            grep -q -- '--reasoning-budget 0' scripts/start_llama_liquid.sh
+          fi
+
+      - name: Cache Blood v0.0.29 toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood v0.0.29
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.blood/bin
+          BLOOD_URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VER_NUM}-linux-x86_64.tar.gz"
+          curl -fsSL "$BLOOD_URL" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C ~/.blood --strip-components=1 || tar -xzf /tmp/blood.tar.gz -C ~/.blood/bin
+          chmod +x ~/.blood/bin/blood 2>/dev/null || true
+
+      - name: Add Blood to PATH and verify version
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+
+      - name: Run Blood static check and unit tests
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check
+          blood test
+
+      - name: Build native binary and C FFI shims
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          make all
+
+      - name: Verify sprite states and coherent height baseline via native Blood binary
+        run: |
+          if [ -x ./bin/kitsu ]; then
+            ./bin/kitsu sprites-process --verify assets/states
+          else
+            echo "ERROR: ./bin/kitsu not found after build"
+            exit 1
+          fi

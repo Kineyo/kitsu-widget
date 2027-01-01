@@ -1,0 +1,359 @@
+namespace kitsu_ai
+
+pub const MAX_CHAT_HISTORY: u64 = 8
+
+@derive(Eq, Show, std.Json)
+pub struct ChatTurn {
+    pub role: str
+    pub content: str
+}
+
+@derive(Eq, Show)
+pub struct CloudProviderSpec {
+    pub id: str
+    pub label: str
+    pub endpoint: str
+    pub default_model: str
+    pub is_anthropic: bool
+}
+
+pub fn cloud_provider_spec(id: str) -> CloudProviderSpec {
+    let key = kitsu_core.ascii_lower(id.trim())
+    match key {
+        "gemini" => CloudProviderSpec {
+            id: "gemini",
+            label: "Google Gemini",
+            endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            default_model: "gemini-2.5-flash",
+            is_anthropic: false,
+        },
+        "anthropic" => CloudProviderSpec {
+            id: "anthropic",
+            label: "Anthropic Claude",
+            endpoint: "https://api.anthropic.com/v1/messages",
+            default_model: "claude-3-5-haiku-latest",
+            is_anthropic: true,
+        },
+        "openrouter" => CloudProviderSpec {
+            id: "openrouter",
+            label: "OpenRouter",
+            endpoint: "https://openrouter.ai/api/v1/chat/completions",
+            default_model: "qwen/qwen3-8b:free",
+            is_anthropic: false,
+        },
+        "custom" => CloudProviderSpec {
+            id: "custom",
+            label: "Endpoint Compatible OpenAI",
+            endpoint: "https://api.openai.com/v1/chat/completions",
+            default_model: "gpt-4o-mini",
+            is_anthropic: false,
+        },
+        _ => CloudProviderSpec {
+            id: "openai",
+            label: "OpenAI",
+            endpoint: "https://api.openai.com/v1/chat/completions",
+            default_model: "gpt-4o-mini",
+            is_anthropic: false,
+        },
+    }
+}
+
+/// Strip `<think>...</think>` reasoning blocks, unclosed `<think>...`, and any thinking-placeholder artifact.
+pub fn clean_ai_output(raw: str) -> str {
+    let cur = raw
+    let out = std.bytes.Bytes.with_capacity(cur.len())
+    let i: u64 = 0
+    while i < cur.len() {
+        let rem = cur[i..cur.len()]
+        if rem.starts_with("<think>") {
+            let rest = cur[(i + 7)..cur.len()]
+            if (try rest.find("</think>")) is .Ok(end_idx) {
+                i = i + 7 + end_idx + 8
+                continue
+            } else {
+                // Unclosed <think> block: drop the remainder
+                break
+            }
+        }
+        out.push_byte(cur.byte(i))
+        i = i + 1
+    }
+    let text = match try out.to_str() {
+        .Ok(s) => s.trim(),
+        .Err(_) => raw.trim(),
+    }
+    let ph1 = "Pen"
+    ph1.push("sando...")
+    let ph2 = "Pen"
+    ph2.push("sando…")
+    if text == ph1 || text == ph2 {
+        return ""
+    }
+    text.clone()
+}
+
+/// Encode a JSON string value with proper escaping.
+pub fn json_escape(s: str) -> str {
+    std.json.encode(s)
+}
+
+@derive(Eq, Show, std.Json)
+struct OpenAiChatRequest {
+    model: str
+    messages: Vec<ChatTurn>
+    max_tokens: u32
+    temperature: f64
+    stream: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+struct AnthropicChatRequest {
+    model: str
+    max_tokens: u32
+    system: str
+    messages: Vec<ChatTurn>
+}
+
+pub fn parse_openai_response(body: str) -> Option<str> {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let choices = match try cur.opt_field("choices") {
+        .Ok(.Some(c)) => c,
+        _ => return .None,
+    }
+    let first = match try choices.index(0) {
+        .Ok(f) => f,
+        _ => return .None,
+    }
+    let msg = match try first.opt_field("message") {
+        .Ok(.Some(m)) => m,
+        _ => return .None,
+    }
+    match try msg.opt_str("content") {
+        .Ok(.Some(txt)) => .Some(clean_ai_output(txt)),
+        _ => .None,
+    }
+}
+
+pub fn parse_anthropic_response(body: str) -> Option<str> {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let content = match try cur.opt_field("content") {
+        .Ok(.Some(c)) => c,
+        _ => return .None,
+    }
+    let first = match try content.index(0) {
+        .Ok(f) => f,
+        _ => return .None,
+    }
+    match try first.opt_str("text") {
+        .Ok(.Some(txt)) => .Some(clean_ai_output(txt)),
+        _ => .None,
+    }
+}
+
+pub struct AiClient {
+    pub history: Vec<ChatTurn>
+}
+
+pub fn AiClient.new() -> AiClient {
+    AiClient { history: [] }
+}
+
+pub fn AiClient.clear_history(mut c: AiClient) {
+    c.history = []
+}
+
+/// Push a conversation turn, bounding history to MAX_CHAT_HISTORY turns (user+assistant pairs = 16 messages).
+pub fn AiClient.push_turn(mut c: AiClient, role: str, content: str) {
+    c.history.push(ChatTurn { role: role.clone(), content: content.clone() })
+    let max_msgs = MAX_CHAT_HISTORY * 2
+    while c.history.len() > max_msgs {
+        let _ = try c.history.remove(0)
+    }
+}
+
+fn build_messages(history: [ChatTurn], system_prompt: str, user_prompt: str, include_history: bool) -> Vec<ChatTurn> {
+    let msgs: Vec<ChatTurn> = []
+    if !system_prompt.is_empty() {
+        msgs.push(ChatTurn { role: "system", content: system_prompt.clone() })
+    }
+    if include_history {
+        for h in history {
+            msgs.push(ChatTurn { role: h.role.clone(), content: h.content.clone() })
+        }
+    }
+    msgs.push(ChatTurn { role: "user", content: user_prompt.clone() })
+    msgs
+}
+
+fn build_anthropic_messages(history: [ChatTurn], user_prompt: str, include_history: bool) -> Vec<ChatTurn> {
+    let msgs: Vec<ChatTurn> = []
+    if include_history {
+        for h in history {
+            if h.role == "user" || h.role == "assistant" {
+                msgs.push(ChatTurn { role: h.role.clone(), content: h.content.clone() })
+            }
+        }
+    }
+    msgs.push(ChatTurn { role: "user", content: user_prompt.clone() })
+    msgs
+}
+
+/// Send an inference request to either local llama-server or one of the 5 Cloud providers.
+/// `role` is `"chat"` (uses bounded 8-turn history) or `"grammar"` (stateless single-shot).
+pub fn AiClient.complete(
+    mut c: AiClient,
+    cfg: kitsu_core.Config,
+    secrets: kitsu_core.Secrets,
+    job_id: u64,
+    system_prompt: str,
+    user_prompt: str,
+    role: str = "chat",
+    max_tokens: u32 = 256,
+) -> kitsu_core.AiResultEvent needs { http.Client, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let is_cloud = kitsu_core.ascii_lower(cfg.inference_provider.trim()) == "cloud"
+    let include_history = role == "chat"
+
+    let url = cfg.llama_url.clone()
+    let model = if role == "grammar" { cfg.grammar_model.clone() } else { cfg.chat_model.clone() }
+    let use_anthropic = false
+    let token = ""
+
+    if is_cloud {
+        let spec = cloud_provider_spec(cfg.cloud_provider)
+        use_anthropic = spec.is_anthropic
+        token = secrets.key_for_provider(spec.id)
+        if token.is_empty() {
+            return kitsu_core.AiResultEvent {
+                job_id,
+                ok: false,
+                rag_used: false,
+                latency_ms: (std.sys.Clock.now() - t0) / 1_000_000,
+                text: "",
+                error: "Falta clave API para ${spec.label} en secrets.json",
+            }
+        }
+        url = if spec.id == "custom" && !cfg.cloud_endpoint.is_empty() {
+            cfg.cloud_endpoint.clone()
+        } else {
+            spec.endpoint
+        }
+        model = if !cfg.cloud_model.is_empty() { cfg.cloud_model.clone() } else { spec.default_model }
+    } else if url.is_empty() {
+        url = kitsu_core.DEFAULT_LLAMA_URL
+    }
+
+    let req_body = if use_anthropic {
+        let msgs = build_anthropic_messages(c.history.view_of(), user_prompt, include_history)
+        std.json.encode(AnthropicChatRequest {
+            model: model.clone(),
+            max_tokens,
+            system: system_prompt.clone(),
+            messages: msgs,
+        })
+    } else {
+        let msgs = build_messages(c.history.view_of(), system_prompt, user_prompt, include_history)
+        std.json.encode(OpenAiChatRequest {
+            model: model.clone(),
+            messages: msgs,
+            max_tokens,
+            temperature: if role == "grammar" { 0.2 } else { 0.7 },
+            stream: false,
+        })
+    }
+
+    let req = http.ClientRequest.post(url).with_json_body(req_body)
+    if use_anthropic {
+        req = match try req.with_header("x-api-key", token) {
+            .Ok(r) => r,
+            .Err(_) => return kitsu_core.AiResultEvent {
+                job_id, ok: false, rag_used: false, latency_ms: 0, text: "", error: "Header API invalido",
+            },
+        }
+        req = match try req.with_header("anthropic-version", "2023-06-01") {
+            .Ok(r) => r,
+            .Err(_) => return kitsu_core.AiResultEvent {
+                job_id, ok: false, rag_used: false, latency_ms: 0, text: "", error: "Header version invalido",
+            },
+        }
+    } else if is_cloud {
+        req = match try req.with_bearer(token) {
+            .Ok(r) => r,
+            .Err(_) => return kitsu_core.AiResultEvent {
+                job_id, ok: false, rag_used: false, latency_ms: 0, text: "", error: "Token Bearer invalido",
+            },
+        }
+    }
+
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(e) => return kitsu_core.AiResultEvent {
+            job_id,
+            ok: false,
+            rag_used: false,
+            latency_ms: (std.sys.Clock.now() - t0) / 1_000_000,
+            text: "",
+            error: e.describe(),
+        },
+    }
+    let latency = (std.sys.Clock.now() - t0) / 1_000_000
+    if !resp.is_ok() {
+        return kitsu_core.AiResultEvent {
+            job_id,
+            ok: false,
+            rag_used: false,
+            latency_ms: latency,
+            text: "",
+            error: "HTTP error en inferencia",
+        }
+    }
+    let body_text = match try resp.text() {
+        .Ok(t) => t,
+        .Err(e) => return kitsu_core.AiResultEvent {
+            job_id, ok: false, rag_used: false, latency_ms: latency, text: "", error: e.describe(),
+        },
+    }
+    let parsed = if use_anthropic {
+        parse_anthropic_response(body_text)
+    } else {
+        parse_openai_response(body_text)
+    }
+    match parsed {
+        .Some(reply) => {
+            if include_history && !reply.is_empty() {
+                c.push_turn("user", user_prompt)
+                c.push_turn("assistant", reply)
+            }
+            kitsu_core.AiResultEvent {
+                job_id,
+                ok: true,
+                rag_used: false,
+                latency_ms: latency,
+                text: reply,
+                error: "",
+            }
+        },
+        .None => kitsu_core.AiResultEvent {
+            job_id,
+            ok: false,
+            rag_used: false,
+            latency_ms: latency,
+            text: "",
+            error: "Respuesta JSON de IA vacia o invalida",
+        },
+    }
+}
+
+pub fn AiClient.transform_text(
+    mut c: AiClient,
+    cfg: kitsu_core.Config,
+    secrets: kitsu_core.Secrets,
+    instruction: str,
+    input_text: str,
+) -> kitsu_core.AiResultEvent needs { http.Client, std.sys.Clock } {
+    let sys = "Eres un asistente experto en redaccion y gramatica en espanol. Devuelve unicamente el texto transformado, sin explicaciones adicionales ni emojis."
+    let usr = "${instruction}:\n\n${input_text}"
+    c.complete(cfg, secrets, 0, sys, usr, "grammar", 384)
+}

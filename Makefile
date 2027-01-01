@@ -1,50 +1,16 @@
-CC       := gcc
-MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || $(CC) -print-multiarch 2>/dev/null || echo $$(uname -m)-linux-gnu)
-SYSROOT_INC := build/sysroot/usr/include
-SYSROOT_LIB := build/sysroot/usr/lib/$(MULTIARCH)
-HAS_SYSROOT := $(shell [ -d "$(SYSROOT_INC)" ] && [ -d "$(SYSROOT_LIB)" ] && echo yes || echo no)
-HAS_PC      := $(shell command -v pkg-config >/dev/null 2>&1 && echo yes || echo no)
+# ======================================================================
+#  Makefile  –  Kitsu v4.0.0 Desktop AI Companion (Blood v0.0.29)
+# ======================================================================
+export PATH := $(HOME)/.blood/bin:$(HOME)/.local/bin:$(PATH)
 
-define resolve_pkg
-$(eval _PC_OK_$(1) := $(if $(filter yes,$(HAS_PC)),$(shell pkg-config --exists $(2) 2>/dev/null && echo yes || echo no),no))
-$(if $(filter yes,$(_PC_OK_$(1))),\
-  $(eval $(1)_CFLAGS := $(shell pkg-config --cflags $(2)))\
-  $(eval $(1)_LIBS   := $(shell pkg-config --libs $(2))),\
-  $(if $(filter yes,$(HAS_SYSROOT)),\
-    $(eval $(1)_CFLAGS := -I$(SYSROOT_INC) -I$(SYSROOT_INC)/$(MULTIARCH))\
-    $(eval $(1)_LIBS   := -L$(SYSROOT_LIB) -l$(3)),\
-    $(eval MISSING_DEPS += $(2))))
-endef
-
-MISSING_DEPS :=
-$(call resolve_pkg,WL_CLIENT,wayland-client,wayland-client)
-$(call resolve_pkg,CURL,libcurl,curl)
-$(call resolve_pkg,SYSTEMD,libsystemd,systemd)
-
-PKG_CFLAGS := $(WL_CLIENT_CFLAGS) $(CURL_CFLAGS) $(SYSTEMD_CFLAGS)
-PKG_LIBS   := $(WL_CLIENT_LIBS) $(CURL_LIBS) $(SYSTEMD_LIBS)
-SYSROOT_LDFLAGS := $(if $(filter yes,$(HAS_SYSROOT)),-L$(SYSROOT_LIB),)
-
+BLOOD           := $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
 WAYLAND_SCANNER := $(shell command -v wayland-scanner 2>/dev/null || echo build/sysroot/usr/bin/wayland-scanner)
 
-CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
-          -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE \
-          -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS)
-PROTO_CFLAGS := -std=c11 -O2 -fPIC -Wall -Wno-unused-parameter -Ibuild/proto $(WL_CLIENT_CFLAGS)
-LDFLAGS := $(PKG_LIBS) $(SYSROOT_LDFLAGS) -lz -lm -lpthread -ldl -Wl,-E
+PROTO_DIR       := protocols
+PROTO_GEN       := build/proto
+UI_PROTO_DIR    := pkg/kitsu_ui/ffi/proto
 
-LUA_VER     := 5.3.6
-LUA_URL     := https://www.lua.org/ftp/lua-$(LUA_VER).tar.gz
-LUA_SHA256  := fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60
-LUA_DIR     := build/lua
-LUA_LIB     := $(LUA_DIR)/liblua.a
-LUA_BIN     := $(shell command -v lua5.3 2>/dev/null || echo $(LUA_DIR)/lua-$(LUA_VER)/src/lua)
-LUAC_BIN    := $(shell command -v luac5.3 2>/dev/null || echo $(LUA_DIR)/lua-$(LUA_VER)/src/luac)
-
-PROTO_DIR   := protocols
-PROTO_GEN   := build/proto
-
-PROTO_XMLS  := \
+PROTO_XMLS      := \
 	xdg-shell \
 	wlr-layer-shell-unstable-v1 \
 	ext-foreign-toplevel-list-v1 \
@@ -53,53 +19,31 @@ PROTO_XMLS  := \
 	ext-workspace-v1 \
 	wlr-foreign-toplevel-management-unstable-v1
 
-PROTO_HDRS  := $(patsubst %,$(PROTO_GEN)/%-client-protocol.h,$(PROTO_XMLS))
-PROTO_SRCS  := $(patsubst %,$(PROTO_GEN)/%-protocol.c,$(PROTO_XMLS))
-PROTO_OBJS  := $(patsubst %,build/obj/proto/%-protocol.o,$(PROTO_XMLS))
+PROTO_HDRS      := $(patsubst %,$(PROTO_GEN)/%-client-protocol.h,$(PROTO_XMLS))
+PROTO_SRCS      := $(patsubst %,$(PROTO_GEN)/%-protocol.c,$(PROTO_XMLS))
+UI_PROTO_HDRS   := $(patsubst %,$(UI_PROTO_DIR)/%-client-protocol.h,$(PROTO_XMLS))
+UI_PROTO_SRCS   := $(patsubst %,$(UI_PROTO_DIR)/%-protocol.c,$(PROTO_XMLS))
 
-APP_SRCS := \
-	src/main.c \
-	src/config.c \
-	src/json_mini.c \
-	src/png_loader.c \
-	src/render.c \
-	src/wayland_ui.c \
-	src/sensor_mpris.c \
-	src/sensor_premid.c \
-	src/rag_llm.c \
-	src/lua_bridge.c
+BLOOD_SRCS      := $(shell find pkg app -type f \( -name '*.blood' -o -name '*.c' -o -name '*.h' \) 2>/dev/null)
 
-APP_OBJS := $(patsubst src/%.c,build/obj/%.o,$(APP_SRCS))
-LUA_INC  := $(wildcard src/include/*.h)
-TARGET   := bin/kitsu-widget
-LAYER_SO := lib/kitsu_layer_shell.so
+TARGET          := bin/kitsu
+SYMLINK_WIDGET  := bin/kitsu-widget
 
-.PHONY: all clean distclean test check-deps
-.SECONDARY: $(PROTO_SRCS)
+.PHONY: all protos check test verify-sprites clean distclean check-deps
 
-all: check-deps $(TARGET) $(LAYER_SO)
+all: check-deps protos $(TARGET) $(SYMLINK_WIDGET)
 
 check-deps:
-ifneq ($(strip $(MISSING_DEPS)),)
-	$(error Dependencias de desarrollo faltantes: $(MISSING_DEPS). Instala con: sudo apt-get install -y pkg-config libwayland-dev wayland-protocols libwayland-bin libcurl4-openssl-dev libsystemd-dev zlib1g-dev)
-endif
+	@command -v "$(BLOOD)" >/dev/null 2>&1 || [ -x "$(BLOOD)" ] || { \
+		echo "[ERROR] Compilador Blood v0.0.29 no encontrado en PATH ni en ~/.blood/bin/blood."; \
+		exit 1; \
+	}
+	@command -v "$(WAYLAND_SCANNER)" >/dev/null 2>&1 || [ -x "$(WAYLAND_SCANNER)" ] || { \
+		echo "[ERROR] wayland-scanner no encontrado. Instala libwayland-bin."; \
+		exit 1; \
+	}
 
-$(LUA_LIB):
-	@mkdir -p $(LUA_DIR)
-	@if [ ! -f $(LUA_DIR)/lua.tar.gz ]; then \
-		echo "[LUA] Descargando Lua $(LUA_VER)..."; \
-		curl -sSfL "$(LUA_URL)" -o $(LUA_DIR)/lua.tar.gz; \
-	fi
-	@echo "$(LUA_SHA256)  $(LUA_DIR)/lua.tar.gz" | sha256sum -c -
-	@rm -rf $(LUA_DIR)/lua-$(LUA_VER)
-	@tar xzf $(LUA_DIR)/lua.tar.gz -C $(LUA_DIR)
-	@echo "[LUA] Compilando liblua.a estática..."
-	@$(MAKE) -C $(LUA_DIR)/lua-$(LUA_VER)/src generic \
-		CC="$(CC)" \
-		MYCFLAGS="-O2 -fPIC -DLUA_USE_POSIX -DLUA_USE_DLOPEN" \
-		MYLIBS="-ldl" >/dev/null
-	@cp $(LUA_DIR)/lua-$(LUA_VER)/src/liblua.a $(LUA_LIB)
-	@echo "[LUA] Listo: $(LUA_LIB)"
+protos: $(PROTO_HDRS) $(PROTO_SRCS) $(UI_PROTO_HDRS) $(UI_PROTO_SRCS)
 
 $(PROTO_GEN)/%-client-protocol.h: $(PROTO_DIR)/%.xml
 	@mkdir -p $(PROTO_GEN)
@@ -109,50 +53,56 @@ $(PROTO_GEN)/%-protocol.c: $(PROTO_DIR)/%.xml $(PROTO_HDRS)
 	@mkdir -p $(PROTO_GEN)
 	$(WAYLAND_SCANNER) private-code $< $@
 
-build/obj/proto/%-protocol.o: $(PROTO_GEN)/%-protocol.c $(PROTO_HDRS)
-	@mkdir -p build/obj/proto
-	$(CC) $(PROTO_CFLAGS) -c $< -o $@
+$(UI_PROTO_DIR)/%-client-protocol.h: $(PROTO_GEN)/%-client-protocol.h
+	@mkdir -p $(UI_PROTO_DIR)
+	cp -f $< $@
 
-build/obj/%.o: src/%.c src/kitsu.h src/font_es.h $(LUA_INC) $(PROTO_HDRS)
-	@mkdir -p build/obj
-	$(CC) $(CFLAGS) -c $< -o $@
+$(UI_PROTO_DIR)/%-protocol.c: $(PROTO_GEN)/%-protocol.c
+	@mkdir -p $(UI_PROTO_DIR)
+	cp -f $< $@
 
-$(TARGET): $(LUA_LIB) $(PROTO_OBJS) $(APP_OBJS)
+$(TARGET): workspace.blood package.lock protos $(BLOOD_SRCS)
 	@mkdir -p bin
-	$(CC) $(APP_OBJS) $(PROTO_OBJS) $(LUA_LIB) -o $@ $(LDFLAGS)
+	$(BLOOD) build kitsu.main -o $@
 	@chmod 755 $@
-	@echo "[BUILD] Binario listo: $@"
+	@echo "[BUILD] Binario unificado Blood listo: $@"
 
-$(LAYER_SO): src/kitsu_layer_shell.c $(LUA_INC) $(PROTO_HDRS) build/obj/proto/wlr-layer-shell-unstable-v1-protocol.o build/obj/proto/xdg-shell-protocol.o
-	@mkdir -p lib
-	$(CC) -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror=implicit-function-declaration \
-		-D_POSIX_C_SOURCE=200809L -Isrc -Isrc/include -Ibuild/proto $(WL_CLIENT_CFLAGS) \
-		src/kitsu_layer_shell.c build/obj/proto/wlr-layer-shell-unstable-v1-protocol.o build/obj/proto/xdg-shell-protocol.o \
-		-o $@ $(WL_CLIENT_LIBS) -ldl
-	@chmod 755 $@
-	@echo "[BUILD] Modulo Lua Wayland listo: $@"
+$(SYMLINK_WIDGET): $(TARGET)
+	@ln -sf kitsu $@
+	@echo "[BUILD] Enlace Wayland listo: $@ -> kitsu"
+
+check: check-deps protos
+	$(BLOOD) check
+
+test: check-deps protos $(TARGET) $(SYMLINK_WIDGET)
+	@echo "[TEST] Ejecutando blood check y blood test..."
+	$(BLOOD) check
+	$(BLOOD) test
+	@echo "[TEST] Verificando sintaxis Shell con bash -n..."
+	@set -e; for s in run.sh install.sh bin/kitsu-power bin/kitsu-avatar bin/qwen-widget bin/qwen-power bin/qwen-avatar scripts/*.sh packaging/macos/build_dmg.sh; do \
+		if [ -f "$$s" ] && head -n 1 "$$s" | grep -qE 'bash|sh'; then \
+			bash -n "$$s"; \
+		fi; \
+	done
+	@echo "[TEST] Verificando invariantes (cero texto de espera, cero emojis)..."
+	@if grep -rn -i 'pensando' pkg/ app/ 2>/dev/null; then \
+		echo "[FAIL] Texto prohibido encontrado en pkg/ o app/"; \
+		exit 1; \
+	fi
+	@python3 -c 'import pathlib, re, sys; rx=re.compile("[\U0001F300-\U0001F9FF\U0001FA00-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF]+"); errs=[f"{p}:{i}" for d in ("pkg","app") for p in pathlib.Path(d).rglob("*") if p.is_file() and p.suffix in {".blood",".c",".h"} for i,l in enumerate(p.read_text(encoding="utf-8",errors="ignore").splitlines(),1) if rx.search(l)]; sys.exit("Emojis encontrados: "+", ".join(errs)) if errs else print("[OK] Cero emojis en pkg/ y app/")'
+	@if grep -q '"version": 2' assets/states/anim.json 2>/dev/null; then \
+		echo "[TEST] Verificando sprites recortados v4 (sin bordes transparentes, escala relativa)..."; \
+		./$(TARGET) sprites-process --verify assets/states; \
+	else \
+		echo "[TEST] INFO: assets/states/anim.json aun es v3; omitiendo sprites-verify hasta procesar pack Flow v4."; \
+	fi
+	@echo "[TEST] Todas las pruebas pasaron correctamente."
+
+verify-sprites: $(TARGET)
+	./$(TARGET) sprites-process --verify assets/states
 
 clean:
-	rm -rf build/obj build/test_c11 $(PROTO_GEN) $(TARGET) $(LAYER_SO)
+	rm -rf $(PROTO_GEN) $(UI_PROTO_DIR) $(TARGET) $(SYMLINK_WIDGET) build/obj
 
 distclean: clean
-	rm -rf $(LUA_DIR)
-
-test: all
-	@mkdir -p build
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
-		-D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -Isrc -Isrc/include -Ibuild/proto $(PKG_CFLAGS) \
-		tests/test_c11.c src/json_mini.c src/config.c -o build/test_c11 -lm -lpthread
-	./build/test_c11
-	@LUA_EXEC="$(LUA_BIN)"; \
-	if [ ! -x "$$LUA_EXEC" ]; then LUA_EXEC="$(LUA_DIR)/lua-$(LUA_VER)/src/lua"; fi; \
-	"$$LUA_EXEC" tests/test_lua.lua
-	@echo "[TEST] Verificando sintaxis Lua con luac..."
-	@LUAC_EXEC="$(LUAC_BIN)"; \
-	if [ ! -x "$$LUAC_EXEC" ]; then LUAC_EXEC="$(LUA_DIR)/lua-$(LUA_VER)/src/luac"; fi; \
-	set -e; for f in lua/*.lua lib/*.lua lib/skills/*.lua; do "$$LUAC_EXEC" -p "$$f"; done
-	@echo "[TEST] Verificando sintaxis Shell con bash -n..."
-	@set -e; for s in run.sh install.sh bin/kitsu bin/kitsu-power bin/kitsu-avatar bin/qwen-widget bin/qwen-power bin/qwen-avatar scripts/*.sh packaging/macos/build_dmg.sh; do \
-		if [ -f "$$s" ]; then bash -n "$$s"; fi; \
-	done
-	@echo "[TEST] Todas las pruebas pasaron correctamente."
+	rm -rf dist build/lua

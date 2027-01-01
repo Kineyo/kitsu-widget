@@ -1,0 +1,39 @@
+namespace kitsu_ui.gtk_suite.launcher
+
+// Optional Radial Launcher with 6 quick actions:
+//   chat, bubble, music, sys, shot, quit.
+
+pub const LAUNCHER_W: i32 = 240
+pub const LAUNCHER_H: i32 = 96
+
+@derive(Copy, Eq, Show)
+pub struct RadialLauncher {
+    visible: bool = false
+}
+
+pub fn RadialLauncher.new() -> RadialLauncher {
+    RadialLauncher {}
+}
+
+pub fn compute_position(wx: i32, wy: i32, ww: i32, sw: i32, sh: i32) -> (i32, i32) {
+    let on_right = (wx + ww / 2) >= (sw / 2)
+    let raw_x = if on_right { wx - LAUNCHER_W - 8 } else { wx + ww + 8 }
+    let x = std.num.clamp(raw_x, 8, std.num.max(8, sw - LAUNCHER_W - 8))
+    let y = std.num.clamp(wy, 8, std.num.max(8, sh - LAUNCHER_H - 8))
+    (x, y)
+}
+
+pub fn RadialLauncher.toggle(mut l: RadialLauncher, wx: i32, wy: i32, ww: i32, sw: i32, sh: i32) needs { kitsu_ui.NativeUi } {
+    if l.visible {
+        l.hide()
+    } else {
+        let (x, y) = compute_position(wx, wy, ww, sw, sh)
+        l.visible = true
+        kitsu_ui.NativeUi.gtk_launcher_show(x, y)
+    }
+}
+
+pub fn RadialLauncher.hide(mut l: RadialLauncher) needs { kitsu_ui.NativeUi } {
+    l.visible = false
+    kitsu_ui.NativeUi.gtk_launcher_hide()
+}

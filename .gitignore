@@ -29,6 +29,7 @@ captura_*.png
 Capturas/
 capturas/
 screenshots/
+assets/backup_v3/
 qwen_image.jpg
 sync
 sync.sh

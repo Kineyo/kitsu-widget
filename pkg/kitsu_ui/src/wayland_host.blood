@@ -1,0 +1,145 @@
+namespace kitsu_ui.wayland_host
+
+pub const EVT_NONE: i32 = 0
+pub const EVT_CLICK: i32 = 1
+pub const EVT_WINDOW: i32 = 2
+pub const EVT_TIMER: i32 = 3
+pub const EVT_SIGNAL: i32 = 4
+pub const EVT_CLOSED: i32 = 5
+
+pub const SIGINT: i32 = 2
+pub const SIGHUP: i32 = 1
+pub const SIGUSR1: i32 = 10
+pub const SIGTERM: i32 = 15
+
+@derive(Eq, Show)
+pub enum HostEvent {
+    None
+    Click { button: u32, pressed: bool, on_bubble: bool, was_drag: bool, margin_right: i32, margin_bottom: i32 }
+    Window { title: str, app_id: str }
+    Timer
+    Signal(i32)
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaylandHost {
+    handle: u64
+    width: i32
+    height: i32
+}
+
+pub fn WaylandHost.connect(init_w: i32, init_h: i32, timer_ms: i32) -> Option<WaylandHost> needs { kitsu_ui.NativeUi } {
+    let h = kitsu_ui.NativeUi.wl_init(init_w, init_h, timer_ms)
+    if h == 0u64 {
+        return .None
+    }
+    let w = kitsu_ui.NativeUi.wl_width(h)
+    let hh = kitsu_ui.NativeUi.wl_height(h)
+    .Some(WaylandHost { handle: h, width: w, height: hh })
+}
+
+pub fn WaylandHost.is_configured(host: WaylandHost) -> bool needs { kitsu_ui.NativeUi } {
+    kitsu_ui.NativeUi.wl_is_configured(host.handle) != 0
+}
+
+pub fn WaylandHost.is_closed(host: WaylandHost) -> bool needs { kitsu_ui.NativeUi } {
+    kitsu_ui.NativeUi.wl_is_closed(host.handle) != 0
+}
+
+pub fn WaylandHost.set_timer_ms(host: WaylandHost, ms: i32) needs { kitsu_ui.NativeUi } {
+    let _ = kitsu_ui.NativeUi.wl_set_timer_ms(host.handle, ms)
+}
+
+pub fn WaylandHost.resize(mut host: WaylandHost, new_w: i32, new_h: i32) -> bool needs { kitsu_ui.NativeUi } {
+    let ok = kitsu_ui.NativeUi.wl_resize(host.handle, new_w, new_h) != 0
+    if ok {
+        host.width = kitsu_ui.NativeUi.wl_width(host.handle)
+        host.height = kitsu_ui.NativeUi.wl_height(host.handle)
+    }
+    ok
+}
+
+pub fn WaylandHost.set_margins(host: WaylandHost, margin_right: i32, margin_bottom: i32) needs { kitsu_ui.NativeUi } {
+    kitsu_ui.NativeUi.wl_set_margins(host.handle, margin_right, margin_bottom)
+}
+
+pub fn WaylandHost.get_margins(host: WaylandHost) -> (i32, i32) needs { kitsu_ui.NativeUi } {
+    let mr: i32 = 16
+    let mb: i32 = 20
+    kitsu_ui.NativeUi.wl_get_margins(host.handle, mut mr, mut mb)
+    (mr, mb)
+}
+
+pub fn WaylandHost.screen_size(host: WaylandHost) -> (i32, i32) needs { kitsu_ui.NativeUi } {
+    let sw: i32 = 1920
+    let sh: i32 = 1080
+    kitsu_ui.NativeUi.wl_screen_size(host.handle, mut sw, mut sh)
+    (sw, sh)
+}
+
+pub fn WaylandHost.present(
+    host: WaylandHost,
+    pixels: [u32],
+    w: i32,
+    h: i32,
+    compose: kitsu_ui.renderer2d.ComposeOutput,
+) -> bool needs { kitsu_ui.NativeUi } {
+    let sp = compose.sprite_rect
+    let bub = compose.bubble_rect
+    let bv: i32 = if compose.bubble_visible { 1 } else { 0 }
+    kitsu_ui.NativeUi.wl_present(
+        host.handle, pixels, w, h,
+        sp.x, sp.y, sp.w, sp.h,
+        bv, bub.x, bub.y, bub.w, bub.h,
+    ) != 0
+}
+
+pub fn WaylandHost.active_window(host: WaylandHost) -> (str, str) needs { kitsu_ui.NativeUi } {
+    let tbuf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let abuf: Vec<u8> = Vec.filled(128u64, 0u8)
+    let tn = kitsu_ui.NativeUi.wl_get_window_title(host.handle, mut tbuf.items.slice_mut(0u64, 512u64)).to_u64()
+    let an = kitsu_ui.NativeUi.wl_get_window_app_id(host.handle, mut abuf.items.slice_mut(0u64, 128u64)).to_u64()
+    let title = match try std.text.from_utf8_slice(tbuf.slice(0u64, tn).view_of()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    let app_id = match try std.text.from_utf8_slice(abuf.slice(0u64, an).view_of()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    (title, app_id)
+}
+
+pub fn WaylandHost.poll(host: WaylandHost, timeout_ms: i32) -> HostEvent needs { kitsu_ui.NativeUi } {
+    let raw = kitsu_ui.WlEvent {}
+    let rc = kitsu_ui.NativeUi.wl_poll(host.handle, timeout_ms, mut raw)
+    if rc <= 0 {
+        return .None
+    }
+    match raw.kind {
+        1 => .Click {
+            button: raw.button,
+            pressed: raw.pressed != 0,
+            on_bubble: raw.on_bubble != 0,
+            was_drag: raw.was_drag != 0,
+            margin_right: raw.margin_right,
+            margin_bottom: raw.margin_bottom,
+        },
+        2 => {
+            let (title, app_id) = host.active_window()
+            .Window { title: title, app_id: app_id }
+        },
+        3 => .Timer,
+        4 => .Signal(raw.signo),
+        5 => .Closed,
+        _ => .None,
+    }
+}
+
+pub fn WaylandHost.close(mut host: WaylandHost) needs { kitsu_ui.NativeUi } {
+    if host.handle != 0u64 {
+        kitsu_ui.NativeUi.wl_destroy(host.handle)
+        host.handle = 0u64
+    }
+}

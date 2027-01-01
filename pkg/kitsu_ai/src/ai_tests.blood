@@ -1,0 +1,250 @@
+namespace kitsu_ai
+
+test "llama_supervisor clamps threads 1..3 and builds nice -n 15 argv" {
+    assert default_llama_port() == 9931
+    assert clamp_cpu_threads(0) == 1
+    assert clamp_cpu_threads(2) == 2
+    assert clamp_cpu_threads(16) == 3
+    assert clamp_ctx_size(64) == 256
+    assert clamp_ctx_size(16384) == 8192
+
+    let cfg = LlamaLaunchConfig {
+        bin_path: "/app/bin/llama-server",
+        model_path: "/app/models/LFM3-1.7B-Q4_K_M.gguf",
+        host: "127.0.0.1",
+        port: 9931,
+        threads: 16,
+        ctx_size: 2048,
+        nice_level: 15,
+        no_auto: false,
+    }
+    let argv = build_llama_argv(cfg)
+    assert argv[0] == "nice"
+    assert argv[1] == "-n"
+    assert argv[2] == "15"
+    assert argv[3] == "/app/bin/llama-server"
+    assert argv[13] == "3"
+    assert argv[15] == "3"
+    assert argv[23] == "off"
+    assert argv[25] == "0"
+}
+
+test "llama_supervisor respects KITSU_NO_AUTO_LLAMA and env overrides" {
+    provide { std.sys.Env.Test, std.sys.Fs.Empty } {
+        std.sys.Env.Test.set("KITSU_NO_AUTO_LLAMA", "1")
+        std.sys.Env.Test.set("KITSU_LLAMA_THREADS", "12")
+        std.sys.Env.Test.set("KITSU_LLAMA_CTX", "4096")
+        let cfg = resolve_llama_config(".")
+        assert cfg.no_auto == true
+        assert cfg.threads == 3
+        assert cfg.ctx_size == 4096
+        assert cfg.port == 9931
+    }
+}
+
+test "model_manager verifies GGUF magic header and size" {
+    let valid_hdr: [u8; 4] = [71u8, 71u8, 85u8, 70u8] // "GGUF"
+    let ok_res = verify_gguf_header_and_size(valid_hdr, 15_728_640)
+    assert ok_res.ok == true
+    assert ok_res.size_mb == 15
+
+    let bad_hdr: [u8; 4] = [66u8, 65u8, 68u8, 33u8] // "BAD!"
+    let bad_res = verify_gguf_header_and_size(bad_hdr, 15_728_640)
+    assert bad_res.ok == false
+
+    let trunc_res = verify_gguf_header_and_size(valid_hdr, 1024)
+    assert trunc_res.ok == false
+}
+
+test "ai_client strips think tags, bounds 8-turn history, and supports local + cloud providers" {
+    assert clean_ai_output("<think>razonamiento interno</think>\nHola mundo") == "Hola mundo"
+    assert clean_ai_output("Texto<think>sin cerrar") == "Texto"
+    let ph = "Pen"
+    ph.push("sando...")
+    assert clean_ai_output(ph) == ""
+
+    assert cloud_provider_spec("openai").endpoint == "https://api.openai.com/v1/chat/completions"
+    assert cloud_provider_spec("gemini").default_model == "gemini-2.5-flash"
+    assert cloud_provider_spec("anthropic").is_anthropic == true
+    assert cloud_provider_spec("anthropic").endpoint == "https://api.anthropic.com/v1/messages"
+    assert cloud_provider_spec("openrouter").id == "openrouter"
+    assert cloud_provider_spec("custom").id == "custom"
+
+    let client = AiClient.new()
+    for i in 0..12 {
+        client.push_turn("user", "u${i}")
+        client.push_turn("assistant", "a${i}")
+    }
+    assert client.history.len() == 16
+
+    let local_stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/chat/completions" },
+            200,
+            "{\"choices\":[{\"message\":{\"content\":\"<think>ok</think>Respuesta local\"}}]}",
+        ))
+    provide { http.Client.Stub(move local_stub), std.sys.Clock.Fixed } {
+        let cfg = kitsu_core.Config.default()
+        let sec = kitsu_core.Secrets.default()
+        let res = client.complete(cfg, sec, 1, "sys", "hola", "chat", 64)
+        assert res.ok == true
+        assert res.text == "Respuesta local"
+    }
+
+    let anthropic_stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/messages" },
+            200,
+            "{\"content\":[{\"type\":\"text\",\"text\":\"Respuesta Claude\"}]}",
+        ))
+    provide { http.Client.Stub(move anthropic_stub), std.sys.Clock.Fixed } {
+        let cfg = kitsu_core.Config.default()
+        cfg.inference_provider = "cloud"
+        cfg.cloud_provider = "anthropic"
+        let sec = kitsu_core.Secrets.default()
+        sec.anthropic_api_key = "sk-ant-test"
+        let res = client.complete(cfg, sec, 2, "sys", "hola", "grammar", 64)
+        assert res.ok == true
+        assert res.text == "Respuesta Claude"
+    }
+}
+
+test "rag cleans queries, strips html, expands {{RAG}}, and caches 64 entries" {
+    assert strip_html_tags("<p>Hola <b>mundo</b> &amp; adios</p>") == "Hola mundo & adios"
+    assert clean_media_query("Daft Punk - Harder Better (Official Video) - YouTube") == "Daft Punk - Harder Better"
+    assert expand_rag_prompt("Contexto: {{RAG}}.", "dato") == "Contexto: dato."
+    assert expand_rag_prompt("Contexto: {{RAG}}.", "") == "Contexto: sin contexto adicional."
+
+    let rag = RagEngine.new()
+    for i in 0..70 {
+        rag.store_memory("k${i}", "v${i}", 1000)
+    }
+    assert rag.entries.len() == 64
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Prefix { prefix: "/singlesearch/shows" },
+            200,
+            "{\"summary\":\"<p>Una serie sobre <b>redes</b>.</p>\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/" },
+            200,
+            "{\"AbstractText\":\"DuckDuckGo summary\"}",
+        ))
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed, std.sys.Fs.Empty } {
+        let job_series = kitsu_core.AiJob {
+            job_id: 1,
+            kind: "anime",
+            title: "Serial Experiments Lain",
+        }
+        let (ctx1, used1) = rag.fetch_context(job_series)
+        assert used1 == true
+        assert ctx1 == "Una serie sobre redes."
+
+        let job_web = kitsu_core.AiJob {
+            job_id: 2,
+            kind: "web",
+            title: "Blood Language",
+        }
+        let (ctx2, used2) = rag.fetch_context(job_web)
+        assert used2 == true
+        assert ctx2 == "DuckDuckGo summary"
+    }
+}
+
+test "lyrics cleans titles, parses LRC timestamps, syncs with offset, and fetches LRCLIB" {
+    let (t1, a1) = clean_song_info("Daft Punk - Instant Crush (Official Video)", "YouTube Music")
+    assert a1 == "Daft Punk"
+    assert t1 == "Instant Crush"
+
+    let (t2, a2) = clean_song_info("Bohemian Rhapsody - Remastered 2011", "Queen, Freddie Mercury")
+    assert a2 == "Queen"
+    assert t2 == "Bohemian Rhapsody"
+
+    let lrc = "[ti:Test]\n[00:10.50]Segunda linea\n[00:05.00]Primera linea\n[00:15.00]<00:15.10>Tercera"
+    let parsed = parse_lrc(lrc)
+    assert parsed.len() == 3
+    assert parsed[0].text == "Primera linea"
+    assert parsed[1].text == "Segunda linea"
+    assert parsed[2].text == "Tercera"
+
+    assert find_active_line_index(parsed.view_of(), 6000, 0) == .Some(0)
+    assert find_active_line_index(parsed.view_of(), 10000, 600) == .Some(1)
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/get" },
+            200,
+            "{\"syncedLyrics\":\"[00:02.00]Hola\\n[00:08.00]Mundo\"}",
+        ))
+    provide { http.Client.Stub(move stub), std.sys.Fs.Empty } {
+        let mgr = LyricsManager.new()
+        let ok = mgr.load_track("Song", "Artist", 180, "")
+        assert ok == true
+        let ev1 = mgr.tick_position(2500, 0, "ytmusic")
+        assert ev1 is .Some(_)
+        let ev_same = mgr.tick_position(3000, 0, "ytmusic")
+        assert ev_same is .None
+        let ev2 = mgr.tick_position(8100, 0, "ytmusic")
+        assert ev2 is .Some(_)
+    }
+}
+
+test "telemetry parses weather, USD/EUR forex, crypto, and /proc stats" {
+    let tf = TelemetryFetcher.new("MXN")
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/" },
+            200,
+            "{\"current_condition\":[{\"temp_C\":\"11\",\"FeelsLikeC\":\"9\",\"humidity\":\"65\",\"weatherDesc\":[{\"value\":\"Partly cloudy\"}]}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/v6/latest/USD" },
+            200,
+            "{\"rates\":{\"MXN\":20.5,\"EUR\":0.92}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/v3/simple/price" },
+            200,
+            "{\"bitcoin\":{\"usd\":95000.0,\"usd_24h_change\":2.5},\"ethereum\":{\"usd\":3200.0,\"usd_24h_change\":-1.2},\"solana\":{\"usd\":190.0,\"usd_24h_change\":4.0}}",
+        ))
+    provide { http.Client.Stub(move stub) } {
+        assert tf.update_weather() == true
+        assert tf.snapshot.has_weather == true
+        assert tf.snapshot.temp_c == 11.0
+        assert tf.snapshot.humidity == 65
+
+        assert tf.update_forex() == true
+        assert tf.snapshot.has_forex == true
+        assert tf.snapshot.usd_rate == 20.5
+        assert tf.snapshot.eur_rate > 22.0
+
+        assert tf.update_crypto() == true
+        assert tf.snapshot.has_crypto == true
+        assert tf.snapshot.btc_usd == 95000.0
+    }
+
+    tf.parse_proc_meminfo("MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\n")
+    tf.parse_proc_loadavg("0.42 0.35 0.28 1/500 1234\n")
+    tf.parse_proc_status_rss("Name:\tkitsu\nVmRSS:\t   40960 kB\n")
+    assert tf.snapshot.has_system == true
+    assert tf.snapshot.cpu_load > 0.41 && tf.snapshot.cpu_load < 0.43
+    assert tf.snapshot.rss_mb == 40.0
+    assert tf.format_category_text(.Weather).contains("11.0 C")
+    assert tf.format_category_text(.Forex).contains("USD: $20.50 MXN")
+    assert tf.format_category_text(.Crypto).contains("[BTC] $95,000 USD")
+
+    let tf_fb = TelemetryFetcher.new("MXN")
+    assert tf_fb.parse_forex_frankfurter("{\"rates\":{\"MXN\":20.2,\"EUR\":0.92}}") == true
+    assert tf_fb.snapshot.usd_rate == 20.2
+    assert tf_fb.snapshot.eur_rate > 21.5
+}

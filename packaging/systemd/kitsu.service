@@ -1,0 +1,19 @@
+[Unit]
+Description=Kitsu v4 Desktop AI Companion & Media Suite
+Documentation=https://github.com/Kineyo/kitsu-widget
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/kitsu
+Restart=on-failure
+RestartSec=3
+Nice=5
+Environment=KITSU_MODE=assistant
+Environment=KITSU_LAYER=overlay
+Environment=KITSU_LLAMA_THREADS=3
+MemoryHigh=1536M
+
+[Install]
+WantedBy=graphical-session.target

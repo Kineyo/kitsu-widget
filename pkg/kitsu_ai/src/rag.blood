@@ -1,0 +1,410 @@
+namespace kitsu_ai
+
+pub const RAG_CACHE_CAP: u64 = 64
+pub const RAG_EXCERPT_MAX: u64 = 600
+pub const RAG_TTL_SECS: i64 = 86400
+
+@derive(Eq, Show)
+pub struct RagCacheEntry {
+    pub key: str
+    pub value: str
+    pub ts_secs: i64
+}
+
+pub struct RagEngine {
+    pub entries: Vec<RagCacheEntry>
+    pub next_slot: u64
+    pub disk_cache_path: str
+}
+
+pub fn RagEngine.new(disk_cache_path: str = "") -> RagEngine {
+    RagEngine {
+        entries: [],
+        next_slot: 0,
+        disk_cache_path: disk_cache_path.clone(),
+    }
+}
+
+/// Strip HTML tags (`<...>`) and decode common entities, collapsing whitespace.
+pub fn strip_html_tags(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let in_tag = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 60u8 { // '<'
+            in_tag = true
+        } else if b == 62u8 { // '>'
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    let s = match try out.to_str() {
+        .Ok(v) => v,
+        .Err(_) => raw,
+    }
+    let s1 = s.replace("&amp;", "&")
+    let s2 = s1.replace("&lt;", "<")
+    let s3 = s2.replace("&gt;", ">")
+    let s4 = s3.replace("&quot;", "\"")
+    let s5 = s4.replace("&#39;", "'")
+    let s6 = s5.replace("&nbsp;", " ")
+    kitsu_core.normalize_spaces(s6)
+}
+
+/// Strip bracketed/parenthetical noise and common platform suffixes from media titles.
+pub fn clean_media_query(raw: str) -> str {
+    let s = raw.trim().clone()
+    if (try s.find("(")) is .Ok(idx) {
+        if idx > 2 {
+            s = s[0..idx].clone()
+        }
+    }
+    if (try s.find("[")) is .Ok(idx) {
+        if idx > 2 {
+            s = s[0..idx].clone()
+        }
+    }
+    let cuts: Vec<str> = [
+        " - YouTube",
+        " | Netflix",
+        " - Crunchyroll",
+        " - Google Colab",
+        " - Colaboratory",
+    ]
+    for cut in cuts {
+        if (try s.find(cut)) is .Ok(idx) {
+            if idx > 2 {
+                s = s[0..idx].clone()
+            }
+        }
+    }
+    let trimmed = s.trim()
+    let end = trimmed.len()
+    while end > 0 {
+        let b = trimmed.byte(end - 1)
+        if b == 32u8 || b == 45u8 || b == 124u8 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    trimmed[0..end].clone()
+}
+
+pub fn expand_rag_prompt(tmpl: str, rag: str) -> str {
+    let rag_val = if rag.is_empty() { "sin contexto adicional" } else { rag }
+    if (try tmpl.find("{{RAG}}")) is .Ok(idx) {
+        let prefix = tmpl[0..idx]
+        let suffix = tmpl[(idx + 7)..tmpl.len()]
+        "${prefix}${rag_val}${suffix}"
+    } else {
+        tmpl.clone()
+    }
+}
+
+pub fn normalize_rag_key(kind: str, title: str, subtitle: str) -> str {
+    let raw = "${kind}|${title}|${subtitle}"
+    kitsu_core.ascii_lower(kitsu_core.normalize_spaces(raw))
+}
+
+fn sanitize_tsv(s: str) -> str {
+    let s1 = s.replace("\t", " ")
+    let s2 = s1.replace("\n", " ")
+    let s3 = s2.replace("\r", " ")
+    if s3.len() > RAG_EXCERPT_MAX {
+        s3[0..RAG_EXCERPT_MAX].clone()
+    } else {
+        s3
+    }
+}
+
+pub fn RagEngine.lookup_memory(r: RagEngine, key: str, now_secs: i64) -> Option<str> {
+    for e in r.entries {
+        if e.key == key && (now_secs - e.ts_secs) <= RAG_TTL_SECS {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn RagEngine.store_memory(mut r: RagEngine, key: str, value: str, now_secs: i64) {
+    if key.is_empty() || value.is_empty() {
+        return
+    }
+    let clean_val = sanitize_tsv(value)
+    for i in 0..r.entries.len() {
+        if r.entries[i].key == key {
+            r.entries[i] = RagCacheEntry { key: key.clone(), value: clean_val, ts_secs: now_secs }
+            return
+        }
+    }
+    if r.entries.len() < RAG_CACHE_CAP {
+        r.entries.push(RagCacheEntry { key: key.clone(), value: clean_val, ts_secs: now_secs })
+    } else {
+        let slot = r.next_slot % RAG_CACHE_CAP
+        r.entries[slot] = RagCacheEntry { key: key.clone(), value: clean_val, ts_secs: now_secs }
+        r.next_slot = (slot + 1) % RAG_CACHE_CAP
+    }
+}
+
+pub fn RagEngine.load_disk_cache(mut r: RagEngine, now_secs: i64) needs { std.sys.Fs } {
+    if r.disk_cache_path.is_empty() {
+        return
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text_os(std.path.OsPath.from_str(r.disk_cache_path))
+    let text = match text_opt {
+        .Some(t) => t,
+        .None => return,
+    }
+    for line in text.lines() {
+        let t1 = match try line.find("\t") {
+            .Ok(i) => i,
+            .Err(_) => continue,
+        }
+        let ts_str = line[0..t1]
+        let rest = line[(t1 + 1)..line.len()]
+        let t2 = match try rest.find("\t") {
+            .Ok(i) => i,
+            .Err(_) => continue,
+        }
+        let key = rest[0..t2].clone()
+        let val = rest[(t2 + 1)..rest.len()].clone()
+        let ts = parse_i64_or(ts_str, 0)
+        if ts > 0 && (now_secs - ts) <= RAG_TTL_SECS {
+            r.store_memory(key, val, ts)
+        }
+    }
+}
+
+pub fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } {
+    let i: u64 = 0
+    let last_slash: Option<u64> = .None
+    while i < file_path.len() {
+        if file_path.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i = i + 1
+    }
+    let dir = match last_slash {
+        .Some(idx) => if idx == 0 { return } else { file_path[0..idx] },
+        .None => return,
+    }
+    let j: u64 = 0
+    while j < dir.len() {
+        if dir.byte(j) == 47u8 && j > 0 {
+            let _ = try std.sys.Fs.create_dir(dir[0..j])
+        }
+        j = j + 1
+    }
+    if !dir.is_empty() {
+        let _ = try std.sys.Fs.create_dir(dir)
+    }
+}
+
+pub fn RagEngine.save_disk_cache(r: RagEngine, now_secs: i64) needs { std.sys.Fs } {
+    if r.disk_cache_path.is_empty() {
+        return
+    }
+    ensure_parent_dir(r.disk_cache_path)
+    let out = ""
+    for e in r.entries {
+        if !e.key.is_empty() && !e.value.is_empty() && (now_secs - e.ts_secs) <= RAG_TTL_SECS {
+            out.push("${e.ts_secs}\t${e.key}\t${e.value}\n")
+        }
+    }
+    let _ = try std.sys.Fs.write_atomic(r.disk_cache_path, std.bytes.of_str(out).view_of())
+}
+
+fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return fallback
+    }
+    let val: i64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return fallback
+        }
+        val = val * 10 + (b - 48u8).to_i64()
+    }
+    val
+}
+
+fn url_encode_part(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+fn http_get_text(url: str) -> Option<str> needs { http.Client } {
+    let resp = match try http.Client.get(url) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if !resp.is_ok() {
+        return .None
+    }
+    match try resp.text() {
+        .Ok(t) => if t.is_empty() { .None } else { .Some(t) },
+        .Err(_) => .None,
+    }
+}
+
+fn strip_lrc_timestamps_for_rag(raw: str, max_lines: u64 = 9) -> str {
+    let out = ""
+    let count: u64 = 0
+    for line in raw.lines() {
+        if count >= max_lines {
+            break
+        }
+        let s = line.trim()
+        // Skip leading [mm:ss.xx] tags
+        while s.starts_with("[") {
+            if (try s.find("]")) is .Ok(end_b) {
+                s = s[(end_b + 1)..s.len()].trim()
+            } else {
+                break
+            }
+        }
+        if !s.is_empty() {
+            if !out.is_empty() {
+                out.push(" / ")
+            }
+            out.push(s)
+            count = count + 1
+        }
+    }
+    out
+}
+
+fn fetch_lrclib_rag(title: str, subtitle: str) -> str needs { http.Client } {
+    let enc_track = url_encode_part(title)
+    let enc_artist = url_encode_part(subtitle)
+    let body_opt: Option<str> = .None
+    if !subtitle.is_empty() {
+        let url = "https://lrclib.net/api/get?artist_name=${enc_artist}&track_name=${enc_track}"
+        body_opt = http_get_text(url)
+    }
+    if body_opt is .None {
+        let combined = if !subtitle.is_empty() { "${subtitle} ${title}" } else { title.clone() }
+        let enc_q = url_encode_part(combined)
+        body_opt = http_get_text("https://lrclib.net/api/search?q=${enc_q}")
+    }
+    match body_opt {
+        .Some(body) => {
+            let bytes = std.bytes.of_str(body)
+            let cur = std.json.Cursor.new(bytes.view_of())
+            let target = match try cur.kind() {
+                .Ok(.Array) => match try cur.index(0) {
+                    .Ok(first) => first,
+                    _ => cur,
+                },
+                _ => cur,
+            }
+            if (try target.opt_str("plainLyrics")) is .Ok(.Some(plain)) {
+                if !plain.is_empty() {
+                    return strip_lrc_timestamps_for_rag(plain, 9)
+                }
+            }
+            if (try target.opt_str("syncedLyrics")) is .Ok(.Some(synced)) {
+                if !synced.is_empty() {
+                    return strip_lrc_timestamps_for_rag(synced, 9)
+                }
+            }
+            ""
+        },
+        .None => "",
+    }
+}
+
+fn fetch_wikipedia_summary(enc_q: str, lang: str) -> str needs { http.Client } {
+    let url = "https://${lang}.wikipedia.org/api/rest_v1/page/summary/${enc_q}"
+    match http_get_text(url) {
+        .Some(body) => {
+            let bytes = std.bytes.of_str(body)
+            let cur = std.json.Cursor.new(bytes.view_of())
+            match try cur.opt_str("extract") {
+                .Ok(.Some(ex)) => ex,
+                _ => "",
+            }
+        },
+        .None => "",
+    }
+}
+
+fn fetch_tvmaze_or_wiki_rag(title: str) -> str needs { http.Client } {
+    let enc_q = url_encode_part(title)
+    if http_get_text("https://api.tvmaze.com/singlesearch/shows?q=${enc_q}") is .Some(body) {
+        let bytes = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if (try cur.opt_str("summary")) is .Ok(.Some(raw_sum)) {
+            let clean = strip_html_tags(raw_sum)
+            if !clean.is_empty() {
+                return clean
+            }
+        }
+    }
+    let es = fetch_wikipedia_summary(enc_q, "es")
+    if !es.is_empty() {
+        return es
+    }
+    fetch_wikipedia_summary(enc_q, "en")
+}
+
+fn fetch_duckduckgo_or_wiki_rag(title: str) -> str needs { http.Client } {
+    let enc_q = url_encode_part(title)
+    let url = "https://api.duckduckgo.com/?q=${enc_q}&format=json&no_html=1&skip_disambig=1"
+    if http_get_text(url) is .Some(body) {
+        let bytes = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if (try cur.opt_str("AbstractText")) is .Ok(.Some(abs)) {
+            if !abs.is_empty() { return strip_html_tags(abs) }
+        }
+        if (try cur.opt_str("extract")) is .Ok(.Some(ex)) {
+            if !ex.is_empty() { return strip_html_tags(ex) }
+        }
+        if (try cur.opt_str("Text")) is .Ok(.Some(txt)) {
+            if !txt.is_empty() { return strip_html_tags(txt) }
+        }
+    }
+    let es = fetch_wikipedia_summary(enc_q, "es")
+    if !es.is_empty() {
+        return es
+    }
+    fetch_wikipedia_summary(enc_q, "en")
+}
+
+/// Fetch RAG context for an AiJob with 64-entry memory + 24h disk cache.
+/// Returns `(context_excerpt, cache_or_rag_used)`.
+pub fn RagEngine.fetch_context(
+    mut r: RagEngine,
+    job: kitsu_core.AiJob,
+) -> (str, bool) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let key = normalize_rag_key(job.kind, job.title, job.subtitle)
+    if r.lookup_memory(key, now_secs) is .Some(cached) {
+        return (cached, true)
+    }
+
+    let clean_t = clean_media_query(job.title)
+    let query_title = if clean_t.is_empty() { job.title.clone() } else { clean_t }
+
+    let raw_excerpt = if job.kind == "music" {
+        fetch_lrclib_rag(query_title, job.subtitle)
+    } else if job.kind == "series" || job.kind == "anime" || job.kind == "video" {
+        fetch_tvmaze_or_wiki_rag(query_title)
+    } else {
+        fetch_duckduckgo_or_wiki_rag(query_title)
+    }
+
+    let excerpt = sanitize_tsv(raw_excerpt)
+    if !excerpt.is_empty() {
+        r.store_memory(key, excerpt, now_secs)
+        r.save_disk_cache(now_secs)
+        (excerpt, true)
+    } else {
+        ("", false)
+    }
+}

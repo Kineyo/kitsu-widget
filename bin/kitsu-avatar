@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ======================================================================
-#  kitsu-avatar  –  Cambio y ajuste automático de avatar para Kitsu
+#  kitsu-avatar  –  Cambio y ajuste automatico de avatar para Kitsu v4.0.0
 #
 #  Uso:
 #    kitsu-avatar <ruta-a-imagen>    (recorta al centro 1:1 y redimensiona)
@@ -9,31 +9,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-KITSU_DIR="${KITSU_DIR:-${KITSU_ROOT:-${QWEN_WIDGET_DIR:-$SCRIPT_DIR}}}"
-if [ ! -f "${KITSU_DIR}/lib/main.lua" ]; then
-    for cand in "/opt/kitsu" "/opt/qwen-widget"; do
-        if [ -f "${cand}/lib/main.lua" ]; then
+KITSU_DIR="${KITSU_DIR:-${KITSU_ROOT:-$SCRIPT_DIR}}"
+if [ ! -x "${KITSU_DIR}/bin/kitsu" ]; then
+    for cand in "/opt/kitsu" "$HOME/.local/share/kitsu"; do
+        if [ -x "${cand}/bin/kitsu" ]; then
             KITSU_DIR="$cand"
             break
         fi
     done
 fi
 
-export LUA_PATH="/usr/share/lua/5.3/?.lua;/usr/share/lua/5.3/?/init.lua;${KITSU_DIR}/lib/?.lua;${KITSU_DIR}/?.lua;;"
-MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "$(uname -m)-linux-gnu")"
-export LUA_CPATH="${KITSU_DIR}/lib/?.so;/usr/lib/${MULTIARCH}/lua/5.3/?.so;/usr/lib/${MULTIARCH}/lua/5.3/?/corelgilua51.so;/usr/lib/x86_64-linux-gnu/lua/5.3/?.so;/usr/lib/lua/5.3/?.so;;"
-
-LUA_BIN=""
-for candidate in "${KITSU_DIR}/bin/lua5.3" "${KITSU_DIR}/build/lua/lua-5.3.6/src/lua" "/opt/kitsu/bin/lua5.3" "$HOME/.local/bin/lua5.3" /usr/bin/lua5.3 /usr/local/bin/lua5.3; do
-    if [ -x "$candidate" ]; then
-        LUA_BIN="$candidate"
-        break
-    fi
-done
-
-if [ -z "$LUA_BIN" ]; then
-    echo "[kitsu-avatar] ERROR: lua5.3 no encontrado." >&2
+if [ ! -x "${KITSU_DIR}/bin/kitsu" ]; then
+    echo "[kitsu-avatar] ERROR: bin/kitsu no encontrado. Ejecuta 'make all' primero." >&2
     exit 1
 fi
 
-exec "$LUA_BIN" "${KITSU_DIR}/lib/avatar_customizer.lua" "$@"
+export KITSU_DIR="$KITSU_DIR"
+exec "${KITSU_DIR}/bin/kitsu" avatar "$@"

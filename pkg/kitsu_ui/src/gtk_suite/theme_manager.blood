@@ -1,0 +1,245 @@
+namespace kitsu_ui.gtk_suite.theme_manager
+
+// Theme Manager loading themes/default, themes/navi_lain, themes/template,
+// and user themes in ~/.config/kitsu/themes/<id>.
+// Supports CSS macro substitution (@ACCENT@, @BG@), dark/light mode,
+// sharp/rounded corners, and theme installation helpers.
+
+@derive(Eq, Show, std.Json)
+pub struct ThemePersona {
+    name: str = "Kitsu AI"
+    chat_header: str = "KITSU // AI WORKSPACE"
+    system_prompt: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ThemeManifest {
+    id: str = "default"
+    name: str = "Titanium Slate"
+    version: str = "1.0.0"
+    author: str = "Kitsu Core Team"
+    description: str = ""
+    persona: ThemePersona = ThemePersona {}
+}
+
+@derive(Eq, Show)
+pub struct ThemeInfo {
+    id: str
+    name: str
+    description: str
+    author: str
+    version: str
+    dir: str
+    is_user: bool
+}
+
+pub struct ThemeState {
+    active_id: str = "navi_lain"
+    active_dir: str = ""
+    dark_mode: bool = true
+    rounded_corners: bool = true
+    chat_header: str = "NAVI [COPLAND OS v7.1] // THE WIRED"
+    system_prompt: str = ""
+}
+
+pub fn ThemeState.default() -> ThemeState {
+    ThemeState {}
+}
+
+pub fn is_valid_theme_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) ||
+                 (b >= 65u8 && b <= 90u8) ||
+                 (b >= 97u8 && b <= 122u8) ||
+                 b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn user_themes_dir() -> str needs { std.sys.Env } {
+    let root = kitsu_core.resolve_config_root()
+    "$root/kitsu/themes"
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try std.sys.Fs.read_text(path)
+}
+
+pub fn find_theme_dir(base_dir: str, theme_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !is_valid_theme_id(theme_id) {
+        return .None
+    }
+    let ubase = user_themes_dir()
+    let user_dir = "$ubase/$theme_id"
+    if path_exists("$user_dir/theme.json") {
+        return .Some(user_dir)
+    }
+    let builtin_dir = "$base_dir/themes/$theme_id"
+    if path_exists("$builtin_dir/theme.json") {
+        return .Some(builtin_dir)
+    }
+    .None
+}
+
+pub fn list_themes(base_dir: str) -> Vec<ThemeInfo> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<ThemeInfo> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let dirs = [user_themes_dir(), "$base_dir/themes"]
+    for idx in 0..dirs.len() {
+        let dir = dirs[idx]
+        let is_user = idx == 0
+        match try std.sys.Fs.list(dir) {
+            .Ok(entries) => {
+                for e in 0..entries.len() {
+                    let name = entries[e].name.clone()
+                    if name != "." && name != ".." && name != "template" && is_valid_theme_id(name) && !seen.contains(name) {
+                        let full = "$dir/$name"
+                        let manifest_path = "$full/theme.json"
+                        match read_text_opt(manifest_path) {
+                            .Some(raw) => {
+                                match try std.json.decode<ThemeManifest>(raw) {
+                                    .Ok(m) => {
+                                        let _ = seen.insert(name.clone())
+                                        out.push(ThemeInfo {
+                                            id: name.clone(),
+                                            name: if m.name.is_empty() { name.clone() } else { m.name },
+                                            description: m.description,
+                                            author: m.author,
+                                            version: m.version,
+                                            dir: full,
+                                            is_user: is_user,
+                                        })
+                                    },
+                                    .Err(_) => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+pub fn substitute_css_macros(css: str, accent_hex: str, bg_hex: str) -> str {
+    css.replace("@ACCENT@", accent_hex).replace("@BG@", bg_hex)
+}
+
+pub fn load_theme_css(theme_dir: str, dark_mode: bool) -> str needs { std.sys.Fs } {
+    let accent = if dark_mode { "#EC5DA3" } else { "#2563EB" }
+    let bg = if dark_mode { "#0E1018" } else { "#F4F6FA" }
+    let preferred = if !dark_mode && path_exists("$theme_dir/style_light.css") {
+        "$theme_dir/style_light.css"
+    } else {
+        "$theme_dir/style.css"
+    }
+    match read_text_opt(preferred) {
+        .Some(raw) => substitute_css_macros(raw, accent, bg),
+        .None => "",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ThemeAppearance {
+    dark_mode: bool = true
+    rounded_corners: bool = true
+}
+
+pub fn apply_theme(
+    mut state: ThemeState,
+    base_dir: str,
+    theme_id: str,
+    appearance: ThemeAppearance,
+) -> bool needs { std.sys.Env, std.sys.Fs, kitsu_ui.NativeUi } {
+    let dark_mode = appearance.dark_mode
+    let rounded_corners = appearance.rounded_corners
+    let target_id = if theme_id.is_empty() { "default" } else { theme_id }
+    let dir_opt: Option<str> = match find_theme_dir(base_dir, target_id) {
+        .Some(d) => .Some(d),
+        .None => find_theme_dir(base_dir, "default"),
+    }
+    let .Some(dir) = dir_opt else {
+        kitsu_ui.NativeUi.gtk_set_dark_theme(if dark_mode { 1 } else { 0 })
+        kitsu_ui.NativeUi.gtk_set_rounded_corners(if rounded_corners { 1 } else { 0 })
+        return false
+    }
+
+    state.active_id = target_id.clone()
+    state.active_dir = dir.clone()
+    state.dark_mode = dark_mode
+    state.rounded_corners = rounded_corners
+
+    match read_text_opt("$dir/theme.json") {
+        .Some(raw) => {
+            match try std.json.decode<ThemeManifest>(raw) {
+                .Ok(m) => {
+                    if !m.persona.chat_header.is_empty() {
+                        state.chat_header = m.persona.chat_header
+                    }
+                    state.system_prompt = m.persona.system_prompt
+                },
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+
+    kitsu_ui.NativeUi.gtk_set_dark_theme(if dark_mode { 1 } else { 0 })
+    kitsu_ui.NativeUi.gtk_set_rounded_corners(if rounded_corners { 1 } else { 0 })
+    let css = load_theme_css(dir, dark_mode)
+    if !css.is_empty() {
+        let b = kitsu_ui.str_bytes(css)
+        let _ = kitsu_ui.NativeUi.gtk_apply_css(b.view_of())
+    }
+    true
+}
+
+/// Install a downloaded JSON theme manifest + optional CSS into ~/.config/kitsu/themes/<id>.
+pub fn install_theme_files(theme_id: str, manifest_json: str, style_css: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !is_valid_theme_id(theme_id) {
+        return false
+    }
+    let ubase = user_themes_dir()
+    let dir = "$ubase/$theme_id"
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    match try std.sys.write_text("$dir/theme.json", manifest_json) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    if !style_css.is_empty() {
+        match try std.sys.write_text("$dir/style.css", style_css) {
+            .Ok(_) => {},
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+test "theme_manager validation and css macro substitution" {
+    assert is_valid_theme_id("default")
+    assert is_valid_theme_id("navi_lain")
+    assert !is_valid_theme_id("../escape")
+    assert !is_valid_theme_id("")
+    let out = substitute_css_macros("color: @ACCENT@; bg: @BG@;", "#EC5DA3", "#0E1018")
+    assert out == "color: #EC5DA3; bg: #0E1018;"
+}

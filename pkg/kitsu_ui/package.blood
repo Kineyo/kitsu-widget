@@ -1,0 +1,66 @@
+Package {
+    name: "kitsu_ui"
+    version: "4.0.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "kitsu_core", caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "kitsu_assets", caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "wl_display_*"
+            "gtk_get_*"
+            "kitsu_wl_*"
+            "kitsu_gtk_*"
+        ]
+        linux: Link {
+            c_sources: [
+                "ffi/proto/xdg-shell-protocol.c"
+                "ffi/proto/wlr-layer-shell-unstable-v1-protocol.c"
+                "ffi/proto/ext-foreign-toplevel-list-v1-protocol.c"
+                "ffi/proto/cosmic-toplevel-info-unstable-v1-protocol.c"
+                "ffi/proto/cosmic-workspace-unstable-v1-protocol.c"
+                "ffi/proto/ext-workspace-v1-protocol.c"
+                "ffi/proto/wlr-foreign-toplevel-management-unstable-v1-protocol.c"
+                "ffi/wayland_shim.c"
+                "ffi/gtk_shim.c"
+            ]
+            include_dirs: [
+                "ffi/proto"
+            ]
+            c_flags: [
+                "-std=c11"
+                "-O2"
+                "-Wall"
+                "-Wextra"
+                "-Wno-unused-parameter"
+                "-I/usr/include/gtk-layer-shell"
+                "-I/usr/include/gtk-3.0"
+                "-I/usr/include/pango-1.0"
+                "-I/usr/include/cairo"
+                "-I/usr/include/gdk-pixbuf-2.0"
+                "-I/usr/include/atk-1.0"
+                "-I/usr/include/harfbuzz"
+                "-I/usr/include/freetype2"
+                "-I/usr/include/glib-2.0"
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include"
+                "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include"
+                "-I/usr/include/gio-unix-2.0"
+            ]
+            libs: [
+                "gtk-layer-shell"
+                "gtk-3"
+                "gdk-3"
+                "pangocairo-1.0"
+                "gdk_pixbuf-2.0"
+                "pango-1.0"
+                "cairo"
+                "gio-2.0"
+                "gobject-2.0"
+                "glib-2.0"
+                "wayland-client"
+                "m"
+            ]
+        }
+    }
+}

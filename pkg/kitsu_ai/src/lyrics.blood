@@ -1,0 +1,508 @@
+namespace kitsu_ai
+
+@derive(Eq, Show)
+pub struct LrcLine {
+    pub time_secs: f64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct LyricsCacheEntry {
+    pub key: str
+    pub has_lyrics: bool
+    pub lines: Vec<LrcLine>
+}
+
+fn trim_punct_edges(s: str) -> str {
+    let t = s.trim()
+    let start: u64 = 0
+    let end: u64 = t.len()
+    while start < end {
+        let b = t.byte(start)
+        if b == 45u8 || b == 124u8 || b == 32u8 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = t.byte(end - 1)
+        if b == 45u8 || b == 124u8 || b == 32u8 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    t[start..end].clone()
+}
+
+fn is_noise_tag(inside: str) -> bool {
+    let low = kitsu_core.ascii_lower(inside)
+    low.contains("official") || low.contains("video") || low.contains("audio") ||
+    low.contains("lyric") || low.contains("mv") || low.contains("visualizer") ||
+    low.contains("remaster") || low.contains("hd") || low.contains("4k") ||
+    low.contains("feat") || low.contains("ft.") || low.contains("nightcore") ||
+    low.contains("version") || low.contains("edit")
+}
+
+fn strip_noise_brackets(s: str, open_ch: u8, close_ch: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == open_ch {
+            let j = i + 1
+            let found_close = false
+            while j < s.len() {
+                if s.byte(j) == close_ch {
+                    found_close = true
+                    break
+                }
+                j = j + 1
+            }
+            if found_close {
+                let inside = s[(i + 1)..j]
+                if is_noise_tag(inside) {
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    match try out.to_str() {
+        .Ok(res) => kitsu_core.normalize_spaces(res),
+        .Err(_) => s.clone(),
+    }
+}
+
+/// Clean artist and song title from YouTube Music, Spotify, and browser tags.
+pub fn clean_song_info(raw_title: str, raw_artist: str) -> (str, str) {
+    let title = raw_title.trim().clone()
+    let artist = raw_artist.trim().clone()
+
+    let lower_a = kitsu_core.ascii_lower(artist)
+    let is_generic_artist = artist.is_empty() || lower_a == "youtube music" || lower_a == "spotify" ||
+        lower_a.contains("chromium") || lower_a.contains("chrome") || lower_a.contains("firefox")
+    if is_generic_artist {
+        if (try title.find(" - ")) is .Ok(idx) {
+            artist = title[0..idx].trim().clone()
+            title = title[(idx + 3)..title.len()].trim().clone()
+        }
+    }
+
+    if (try artist.find(",")) is .Ok(idx) {
+        artist = artist[0..idx].trim().clone()
+    }
+
+    title = strip_noise_brackets(title, 40u8, 41u8) // (...)
+    title = strip_noise_brackets(title, 91u8, 93u8) // [...]
+
+    let low_t = kitsu_core.ascii_lower(title)
+    if (try low_t.find(" - remaster")) is .Ok(idx) {
+        title = title[0..idx].clone()
+    }
+    let suffixes: Vec<str> = [" - Topic", " - YouTube Music", " - Spotify"]
+    for suf in suffixes {
+        if title.ends_with(suf) {
+            title = title[0..(title.len() - suf.len())].clone()
+        }
+        if artist.ends_with(suf) {
+            artist = artist[0..(artist.len() - suf.len())].clone()
+        }
+    }
+
+    (trim_punct_edges(title), trim_punct_edges(artist))
+}
+
+fn parse_f64_simple(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let whole: f64 = 0.0
+    let frac: f64 = 0.0
+    let frac_div: f64 = 1.0
+    let seen_dot = false
+    let has_digit = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 46u8 && !seen_dot {
+            seen_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            has_digit = true
+            let d = (b - 48u8).to_f64()
+            if !seen_dot {
+                whole = whole * 10.0 + d
+            } else {
+                frac_div = frac_div * 10.0
+                frac = frac + d / frac_div
+            }
+        } else {
+            return .None
+        }
+    }
+    if !has_digit { .None } else { .Some(whole + frac) }
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+fn strip_karaoke_word_tags(s: str) -> str {
+    // Strip inline <mm:ss.xx> tags
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 60u8 { // '<'
+            let j = i + 1
+            let found = false
+            let looks_ts = true
+            while j < s.len() {
+                let b = s.byte(j)
+                if b == 62u8 { // '>'
+                    found = true
+                    break
+                }
+                if !((b >= 48u8 && b <= 57u8) || b == 58u8 || b == 46u8) {
+                    looks_ts = false
+                }
+                j = j + 1
+            }
+            if found && looks_ts && j > i + 1 {
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i = i + 1
+    }
+    match try out.to_str() {
+        .Ok(r) => r,
+        .Err(_) => s.clone(),
+    }
+}
+
+/// Parse `[mm:ss.xx]` LRC lyrics text into sorted `LrcLine` entries.
+pub fn parse_lrc(lrc_text: str) -> Vec<LrcLine> {
+    let lines: Vec<LrcLine> = []
+    if lrc_text.is_empty() {
+        return lines
+    }
+    for raw_line in lrc_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        // Skip metadata tags like [ar:Artist] or [ti:Title]
+        if line.starts_with("[") && line.len() >= 4 {
+            let b1 = line.byte(1)
+            if (b1 >= 97u8 && b1 <= 122u8) || (b1 >= 65u8 && b1 <= 90u8) {
+                continue
+            }
+        }
+        let clean = strip_karaoke_word_tags(line)
+        let timestamps: Vec<f64> = []
+        let pos: u64 = 0
+        while pos < clean.len() && clean.byte(pos) == 91u8 { // '['
+            let rest = clean[(pos + 1)..clean.len()]
+            let close_rel = match try rest.find("]") {
+                .Ok(idx) => idx,
+                .Err(_) => break,
+            }
+            let inner = rest[0..close_rel]
+            let colon_rel = match try inner.find(":") {
+                .Ok(idx) => idx,
+                .Err(_) => break,
+            }
+            let min_s = inner[0..colon_rel]
+            let sec_s = inner[(colon_rel + 1)..inner.len()]
+            if !is_ascii_digits(min_s) { break }
+            let mins = parse_f64_simple(min_s) ?? 0.0
+            let secs = match parse_f64_simple(sec_s) {
+                .Some(v) => v,
+                .None => break,
+            }
+            timestamps.push(mins * 60.0 + secs)
+            pos = pos + 1 + close_rel + 1
+        }
+        let text = clean[pos..clean.len()].trim().clone()
+        for ts in timestamps {
+            lines.push(LrcLine { time_secs: ts, text: text.clone() })
+        }
+    }
+    // Insertion sort by time_secs ascending
+    let n = lines.len()
+    let i: u64 = 1
+    while i < n {
+        let key = lines[i].clone()
+        let j = i
+        while j > 0 && lines[j - 1].time_secs > key.time_secs {
+            lines[j] = lines[j - 1].clone()
+            j = j - 1
+        }
+        lines[j] = key
+        i = i + 1
+    }
+    lines
+}
+
+/// Find active LRC line index for `position_ms` adjusted by `offset_ms`.
+pub fn find_active_line_index(lines: [LrcLine], position_ms: u64, offset_ms: i32) -> Option<u64> {
+    if lines.len() == 0 {
+        return .None
+    }
+    let adj_ms = position_ms.to_i64() + offset_ms.to_i64()
+    if adj_ms < 0 {
+        adj_ms = 0
+    }
+    let adj_secs = adj_ms.to_f64() / 1000.0
+    let active: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].time_secs <= adj_secs {
+            active = .Some(i)
+        } else {
+            break
+        }
+    }
+    active
+}
+
+fn sanitize_cache_filename(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len())
+    let count: u64 = 0
+    for i in 0..key.len() {
+        if count >= 100 { break }
+        let b = key.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) ||
+                 (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+        count = count + 1
+    }
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "track",
+    }
+}
+
+pub struct LyricsManager {
+    pub active_lines: Vec<LrcLine>
+    pub current_track_key: str
+    pub last_emitted_idx: Option<u64>
+    pub mem_cache: Vec<LyricsCacheEntry>
+}
+
+pub fn LyricsManager.new() -> LyricsManager {
+    LyricsManager {
+        active_lines: [],
+        current_track_key: "",
+        last_emitted_idx: .None,
+        mem_cache: [],
+    }
+}
+
+pub fn LyricsManager.clear_active(mut m: LyricsManager) {
+    m.active_lines = []
+    m.current_track_key = ""
+    m.last_emitted_idx = .None
+}
+
+fn LyricsManager.find_mem_cache(m: LyricsManager, key: str) -> Option<LyricsCacheEntry> {
+    for e in m.mem_cache {
+        if e.key == key {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+fn LyricsManager.store_mem_cache(mut m: LyricsManager, key: str, has_lyrics: bool, move lines: Vec<LrcLine>) {
+    for i in 0..m.mem_cache.len() {
+        if m.mem_cache[i].key == key {
+            m.mem_cache[i] = LyricsCacheEntry { key: key.clone(), has_lyrics, lines: move lines }
+            return
+        }
+    }
+    m.mem_cache.push(LyricsCacheEntry { key: key.clone(), has_lyrics, lines: move lines })
+}
+
+pub fn default_lyrics_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(xdg) {
+        std.path.join(xdg, "kitsu/lyrics")
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        std.path.join(home, ".cache/kitsu/lyrics")
+    } else {
+        ".cache/kitsu/lyrics"
+    }
+}
+
+fn parse_lrclib_search_best(body: str, duration_secs: u64) -> Option<str> {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let best_lrc: Option<str> = .None
+    let min_diff: i64 = 999999
+    let i: u64 = 0
+    while true {
+        let item = match try cur.index(i) {
+            .Ok(it) => it,
+            .Err(_) => break,
+        }
+        i = i + 1
+        if (try item.opt_str("syncedLyrics")) is .Ok(.Some(lrc)) {
+            if !lrc.is_empty() {
+                if duration_secs > 0 {
+                    if (try item.opt_f64("duration")) is .Ok(.Some(d)) {
+                        let diff = (d.to_i64() - duration_secs.to_i64())
+                        let abs_diff = if diff < 0 { -diff } else { diff }
+                        if abs_diff < min_diff {
+                            min_diff = abs_diff
+                            best_lrc = .Some(lrc)
+                        }
+                        continue
+                    }
+                }
+                return .Some(lrc)
+            }
+        }
+    }
+    best_lrc
+}
+
+/// Fetch synced LRC lyrics for (title, artist, duration_secs) using memory cache, disk cache, and LRCLIB.
+pub fn LyricsManager.load_track(
+    mut m: LyricsManager,
+    title: str,
+    artist: str,
+    duration_secs: u64,
+    cache_dir: str,
+) -> bool needs { http.Client, std.sys.Fs } {
+    let (clean_t, clean_a) = clean_song_info(title, artist)
+    if clean_t.is_empty() {
+        m.clear_active()
+        return false
+    }
+    let key = kitsu_core.ascii_lower("${clean_a}::${clean_t}")
+    if m.current_track_key == key && m.active_lines.len() > 0 {
+        return true
+    }
+    m.current_track_key = key.clone()
+    m.last_emitted_idx = .None
+
+    if m.find_mem_cache(key) is .Some(entry) {
+        if entry.has_lyrics {
+            m.active_lines = entry.lines
+            return true
+        } else {
+            m.active_lines = []
+            return false
+        }
+    }
+
+    let dpath = if !cache_dir.is_empty() {
+        std.path.join(cache_dir, "${sanitize_cache_filename(key)}.lrc")
+    } else {
+        ""
+    }
+    if !dpath.is_empty() {
+        let disk_opt: Option<str> = try std.sys.Fs.read_text_os(std.path.OsPath.from_str(dpath))
+        if disk_opt is .Some(raw_lrc) {
+            let parsed = parse_lrc(raw_lrc)
+            if parsed.len() > 0 {
+                m.active_lines = parsed.clone()
+                m.store_mem_cache(key, true, parsed)
+                return true
+            }
+        }
+    }
+
+    // 1. LRCLIB /api/get
+    let enc_a = url_encode_part(clean_a)
+    let enc_t = url_encode_part(clean_t)
+    let get_url = if duration_secs > 0 {
+        "https://lrclib.net/api/get?artist_name=${enc_a}&track_name=${enc_t}&duration=${duration_secs}"
+    } else {
+        "https://lrclib.net/api/get?artist_name=${enc_a}&track_name=${enc_t}"
+    }
+    if http_get_text(get_url) is .Some(body) {
+        let bytes = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if (try cur.opt_bool("instrumental")) is .Ok(.Some(true)) {
+            m.active_lines = []
+            m.store_mem_cache(key, false, [])
+            return false
+        }
+        if (try cur.opt_str("syncedLyrics")) is .Ok(.Some(raw_lrc)) {
+            let parsed = parse_lrc(raw_lrc)
+            if parsed.len() > 0 {
+                if !dpath.is_empty() {
+                    ensure_parent_dir(dpath)
+                    let _ = try std.sys.Fs.write_atomic(dpath, std.bytes.of_str(raw_lrc).view_of())
+                }
+                m.active_lines = parsed.clone()
+                m.store_mem_cache(key, true, parsed)
+                return true
+            }
+        }
+    }
+
+    // 2. LRCLIB /api/search fallback
+    let q = if !clean_a.is_empty() { "${clean_a} ${clean_t}" } else { clean_t.clone() }
+    let enc_q = url_encode_part(q)
+    if http_get_text("https://lrclib.net/api/search?q=${enc_q}") is .Some(sbody) {
+        if parse_lrclib_search_best(sbody, duration_secs) is .Some(raw_lrc) {
+            let parsed = parse_lrc(raw_lrc)
+            if parsed.len() > 0 {
+                if !dpath.is_empty() {
+                    ensure_parent_dir(dpath)
+                    let _ = try std.sys.Fs.write_atomic(dpath, std.bytes.of_str(raw_lrc).view_of())
+                }
+                m.active_lines = parsed.clone()
+                m.store_mem_cache(key, true, parsed)
+                return true
+            }
+        }
+    }
+
+    m.active_lines = []
+    m.store_mem_cache(key, false, [])
+    false
+}
+
+/// Update active line for `position_ms` + `offset_ms`; returns `Some(LyricsLineEvent)` when the line changes.
+pub fn LyricsManager.tick_position(
+    mut m: LyricsManager,
+    position_ms: u64,
+    offset_ms: i32,
+    source: str,
+) -> Option<kitsu_core.LyricsLineEvent> {
+    let idx = match find_active_line_index(m.active_lines.view_of(), position_ms, offset_ms) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if m.last_emitted_idx is .Some(prev) {
+        if prev == idx {
+            return .None
+        }
+    }
+    m.last_emitted_idx = .Some(idx)
+    let line = m.active_lines[idx].clone()
+    let next_text = if idx + 1 < m.active_lines.len() {
+        m.active_lines[idx + 1].text.clone()
+    } else {
+        ""
+    }
+    .Some(kitsu_core.LyricsLineEvent {
+        text: line.text,
+        next_text,
+        timestamp_ms: (line.time_secs * 1000.0).to_u64(),
+        source: source.clone(),
+    })
+}

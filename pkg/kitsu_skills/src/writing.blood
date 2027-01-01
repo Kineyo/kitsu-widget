@@ -1,0 +1,125 @@
+namespace kitsu_skills
+
+@derive(Eq, Show)
+pub struct WritingAction {
+    pub id: str
+    pub name: str
+    pub label: str
+    pub short_label: str
+    pub instruction: str
+}
+
+pub fn all_writing_actions() -> Vec<WritingAction> {
+    [
+        WritingAction {
+            id: "skill_grammar",
+            name: "grammar",
+            label: "Corregir Gramatica",
+            short_label: "Corregir Gramatica",
+            instruction: "Corrige la sintaxis, concordancia gramatical, tildes y puntuacion del texto en espanol",
+        },
+        WritingAction {
+            id: "skill_spelling",
+            name: "spelling",
+            label: "Mejorar Ortografia",
+            short_label: "Mejorar Ortografia",
+            instruction: "Corrige minuciosamente todas las faltas de ortografia, acentuacion y grafias dudosas en espanol",
+        },
+        WritingAction {
+            id: "skill_formalize",
+            name: "formalize",
+            label: "Formalizar Texto",
+            short_label: "Formalizar",
+            instruction: "Convierte el siguiente texto a un tono formal, profesional, cortes y claro en espanol",
+        },
+        WritingAction {
+            id: "skill_summarize",
+            name: "summarize",
+            label: "Resumir Texto",
+            short_label: "Resumir",
+            instruction: "Sintetiza y resume el texto extrayendo unicamente las ideas principales en espanol",
+        },
+        WritingAction {
+            id: "skill_simplify",
+            name: "simplify",
+            label: "Simplificar y Clarificar",
+            short_label: "Simplificar",
+            instruction: "Simplifica y clarifica el texto haciendolo conciso, directo y facil de entender en espanol",
+        },
+        WritingAction {
+            id: "skill_humanize",
+            name: "humanize",
+            label: "Humanizar Texto",
+            short_label: "Humanizar",
+            instruction: "Reescribe el texto para que suene totalmente natural, fluido y humano en espanol",
+        },
+        WritingAction {
+            id: "skill_expand",
+            name: "expand",
+            label: "Desarrollar Ideas",
+            short_label: "Alargar Texto",
+            instruction: "Expande y enriquece este texto con mayor precision y desarrollo de ideas en espanol",
+        },
+    ]
+}
+
+pub fn get_writing_action(id_or_name: str) -> Option<WritingAction> {
+    let key = kitsu_core.ascii_lower(id_or_name.trim())
+    for a in all_writing_actions() {
+        if a.id == key || a.name == key ||
+           kitsu_core.ascii_lower(a.label) == key ||
+           kitsu_core.ascii_lower(a.short_label) == key {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+pub fn is_writing_action_enabled(flags: kitsu_core.SkillFlags, action_id: str) -> bool {
+    match action_id {
+        "skill_grammar" => flags.skill_grammar,
+        "skill_spelling" => flags.skill_spelling,
+        "skill_formalize" => flags.skill_formalize,
+        "skill_summarize" => flags.skill_summarize,
+        "skill_simplify" => flags.skill_simplify,
+        "skill_humanize" => flags.skill_humanize,
+        "skill_expand" => flags.skill_expand,
+        _ => false,
+    }
+}
+
+pub fn enabled_writing_actions(flags: kitsu_core.SkillFlags) -> Vec<WritingAction> {
+    let out: Vec<WritingAction> = []
+    for a in all_writing_actions() {
+        if is_writing_action_enabled(flags, a.id) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+pub fn transform_writing(
+    action_id: str,
+    input_text: str,
+    cfg: kitsu_core.Config,
+    secrets: kitsu_core.Secrets,
+) -> (bool, str) needs { http.Client, std.sys.Clock } {
+    let act = match get_writing_action(action_id) {
+        .Some(a) => a,
+        .None => return (false, "Accion gramatical no encontrada"),
+    }
+    if !is_writing_action_enabled(cfg.skills, act.id) {
+        return (false, "Esta habilidad esta desactivada en configuracion")
+    }
+    let clean = input_text.trim()
+    if clean.is_empty() {
+        return (false, "Texto de entrada vacio")
+    }
+    let client = kitsu_ai.AiClient.new()
+    let res = client.transform_text(cfg, secrets, act.instruction, clean)
+    if res.ok {
+        (true, res.text)
+    } else {
+        (false, res.error)
+    }
+}

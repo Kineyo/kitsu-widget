@@ -1,0 +1,220 @@
+namespace kitsu_sensors
+
+pub const DEFAULT_PREMID_PORT: u16 = 9932
+
+pub fn resolve_premid_port(cfg_port: u16) -> u16 needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("KITSU_PREMID_PORT") is .Some(v) {
+        let parsed: u32 = 0
+        let ok = true
+        for i in 0..v.len() {
+            let b = v.byte(i)
+            if b < 48u8 || b > 57u8 {
+                ok = false
+                break
+            }
+            parsed = parsed * 10 + (b - 48u8).to_u32()
+        }
+        if ok && parsed >= 1 && parsed <= 65535 {
+            return parsed.to_u16()
+        }
+    }
+    if cfg_port > 0 { cfg_port } else { DEFAULT_PREMID_PORT }
+}
+
+pub fn resolve_premid_token() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("KITSU_PREMID_TOKEN") ?? ""
+}
+
+/// Exact origin allowlist matching `src/sensor_premid.c` and `userscript/kitsu-premid.user.js`.
+pub fn is_allowed_origin(origin: str) -> bool {
+    if origin.is_empty() {
+        return false
+    }
+    let exact: Vec<str> = [
+        "https://music.youtube.com",
+        "https://www.youtube.com",
+        "https://youtube.com",
+        "https://m.youtube.com",
+        "https://colab.research.google.com",
+        "https://colab.sandbox.google.com",
+        "https://colab.google",
+        "https://www.netflix.com",
+        "https://netflix.com",
+        "https://www.crunchyroll.com",
+        "https://crunchyroll.com",
+        "https://www.primevideo.com",
+        "https://primevideo.com",
+        "https://www.disneyplus.com",
+        "https://disneyplus.com",
+        "https://play.max.com",
+        "https://www.hbomax.com",
+        "https://www.twitch.tv",
+        "https://twitch.tv",
+        "https://vimeo.com",
+        "https://www.vimeo.com",
+        "https://kick.com",
+        "https://open.spotify.com",
+        "https://www.kaggle.com",
+        "https://kaggle.com",
+        "https://github.com",
+    ]
+    for e in exact {
+        if origin == e {
+            return true
+        }
+    }
+    if origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost") {
+        let prefix_len: u64 = if origin.starts_with("http://127.0.0.1") { 16 } else { 16 }
+        let rest = origin[prefix_len..origin.len()]
+        if rest.is_empty() {
+            return true
+        }
+        if rest.starts_with(":") && rest.len() > 1 {
+            for i in 1..rest.len() {
+                let b = rest.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
+    }
+    if origin.starts_with("https://") {
+        let host = origin[8..origin.len()]
+        if host == "animeflv.net" || host.ends_with(".animeflv.net") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_premid_event_json(body: str) -> Option<kitsu_core.PreMidEvent> {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let activity = match try cur.str_or("activity", "") { .Ok(v) => v, .Err(_) => "" }
+    let title = match try cur.str_or("title", "") { .Ok(v) => v, .Err(_) => "" }
+    let subtitle = match try cur.str_or("subtitle", "") { .Ok(v) => v, .Err(_) => "" }
+    let url = match try cur.str_or("url", "") { .Ok(v) => v, .Err(_) => "" }
+    let app = match try cur.str_or("app", "") { .Ok(v) => v, .Err(_) => "" }
+
+    let low_act = kitsu_core.ascii_lower(activity)
+    let is_clear = low_act == "idle" || low_act == "paused"
+    if title.is_empty() && !is_clear {
+        return .None
+    }
+    if activity.is_empty() {
+        activity = "web"
+    }
+    .Some(kitsu_core.PreMidEvent {
+        activity,
+        title,
+        subtitle,
+        url,
+        app,
+    })
+}
+
+@derive(Eq, Show)
+pub struct PreMidHttpReply {
+    pub status: u16
+    pub cors_origin: str
+    pub body: str
+    pub event: Option<kitsu_core.PreMidEvent>
+}
+
+/// Pure HTTP handler for PreMiD (`/health`, `/event`, `OPTIONS` CORS), 100% unit-testable.
+pub fn handle_premid_http(
+    method: str,
+    path: str,
+    origin: str,
+    token_header: str,
+    body: str,
+    expected_token: str,
+) -> PreMidHttpReply {
+    let cors_origin = ""
+    if !origin.is_empty() {
+        if !is_allowed_origin(origin) {
+            return PreMidHttpReply {
+                status: 403,
+                cors_origin: "",
+                body: "{\"ok\":false,\"error\":\"forbidden origin\"}",
+                event: .None,
+            }
+        }
+        cors_origin = origin.clone()
+    }
+
+    let m = std.text.ascii_upper_str(method.trim())
+    if m == "OPTIONS" {
+        return PreMidHttpReply { status: 204, cors_origin, body: "", event: .None }
+    }
+    if m == "GET" && path == "/health" {
+        return PreMidHttpReply {
+            status: 200,
+            cors_origin,
+            body: "{\"status\":\"ok\",\"service\":\"kitsu-premid\"}",
+            event: .None,
+        }
+    }
+    if m == "POST" && path == "/event" {
+        if !expected_token.is_empty() && token_header != expected_token {
+            return PreMidHttpReply {
+                status: 403,
+                cors_origin,
+                body: "{\"ok\":false,\"error\":\"invalid token\"}",
+                event: .None,
+            }
+        }
+        if body.len() > 4096 {
+            return PreMidHttpReply {
+                status: 413,
+                cors_origin,
+                body: "{\"ok\":false,\"error\":\"payload too large\"}",
+                event: .None,
+            }
+        }
+        match parse_premid_event_json(body) {
+            .Some(ev) => return PreMidHttpReply {
+                status: 200,
+                cors_origin,
+                body: "{\"ok\":true}",
+                event: .Some(ev),
+            },
+            .None => return PreMidHttpReply {
+                status: 400,
+                cors_origin,
+                body: "{\"ok\":false,\"error\":\"missing title\"}",
+                event: .None,
+            },
+        }
+    }
+    PreMidHttpReply { status: 404, cors_origin, body: "{\"ok\":false}", event: .None }
+}
+
+/// Build an `http.Response` with PreMiD CORS headers from a `PreMidHttpReply`.
+pub fn reply_to_http_response(r: PreMidHttpReply) -> http.Response {
+    let resp = if r.status == 204 {
+        http.Response.no_content()
+    } else {
+        http.Response.text(r.status, r.body.clone()).with_content_type("application/json")
+    }
+    if !r.cors_origin.is_empty() {
+        resp = resp
+            .with_header("Access-Control-Allow-Origin", r.cors_origin)
+            .with_header("Vary", "Origin")
+            .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", "Content-Type, X-Kitsu-Token")
+            .with_header("Access-Control-Allow-Private-Network", "true")
+    }
+    resp
+}
+
+/// Bind a pure Blood `http.BoundServer` strictly to `127.0.0.1:<port>`.
+pub fn bind_premid_server(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    let cfg = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port,
+    }
+    http.BoundServer.bind(move cfg)?
+}

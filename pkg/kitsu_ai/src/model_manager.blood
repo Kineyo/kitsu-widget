@@ -1,0 +1,144 @@
+namespace kitsu_ai
+
+pub const DEFAULT_CHAT_MODEL_FILENAME: str = "LFM3-1.7B-Q4_K_M.gguf"
+pub const DEFAULT_MODEL_URL: str = "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf"
+pub const MIN_GGUF_BYTES: u64 = 10_485_760 // 10 MiB
+
+@derive(Eq, Show)
+pub struct ModelSpec {
+    pub id: str
+    pub filename: str
+    pub label: str
+    pub min_mb: u64
+    pub url: str
+}
+
+@derive(Eq, Show)
+pub struct ModelVerifyResult {
+    pub ok: bool
+    pub size_mb: u64
+    pub error: str
+}
+
+pub fn default_model_spec() -> ModelSpec {
+    ModelSpec {
+        id: "lfm3-1.7b",
+        filename: DEFAULT_CHAT_MODEL_FILENAME,
+        label: "LiquidAI LFM3 1.7B (Q4_K_M GGUF)",
+        min_mb: 900,
+        url: DEFAULT_MODEL_URL,
+    }
+}
+
+/// Verify GGUF magic header ("GGUF") and minimum file size from raw header bytes + reported size.
+pub fn verify_gguf_header_and_size(header: [u8], total_bytes: u64) -> ModelVerifyResult {
+    if header.len() < 4 {
+        return ModelVerifyResult { ok: false, size_mb: 0, error: "Archivo truncado o vacio" }
+    }
+    let is_gguf = header[0] == 71u8 && header[1] == 71u8 && header[2] == 85u8 && header[3] == 70u8
+    if !is_gguf {
+        return ModelVerifyResult { ok: false, size_mb: 0, error: "Encabezado GGUF invalido" }
+    }
+    if total_bytes < MIN_GGUF_BYTES {
+        return ModelVerifyResult { ok: false, size_mb: 0, error: "Archivo truncado o incompleto" }
+    }
+    let mb = total_bytes / (1024 * 1024)
+    ModelVerifyResult { ok: true, size_mb: mb, error: "" }
+}
+
+/// Verify GGUF file on disk (existence, size >= 10 MiB, and "GGUF" magic header).
+pub fn verify_gguf(filepath: str) -> ModelVerifyResult needs { std.sys.Fs } {
+    if filepath.is_empty() {
+        return ModelVerifyResult { ok: false, size_mb: 0, error: "Ruta de modelo vacia" }
+    }
+    let st = match try std.sys.Fs.lstat(filepath) {
+        .Ok(s) => s,
+        .Err(_) => return ModelVerifyResult { ok: false, size_mb: 0, error: "Archivo no encontrado" },
+    }
+    let total_bytes = st.len
+    if total_bytes < MIN_GGUF_BYTES {
+        return ModelVerifyResult { ok: false, size_mb: 0, error: "Archivo truncado o incompleto" }
+    }
+    let os_path = std.path.OsPath.from_str(filepath)
+    let fd = match try std.sys.Fs.open_os(os_path, std.sys.OpenHow.Read) {
+        .Ok(f) => f,
+        .Err(_) => return ModelVerifyResult { ok: false, size_mb: 0, error: "No se pudo abrir el modelo" },
+    }
+    let hdr = match try std.sys.Fs.read_exact_at(fd, 0, 4) {
+        .Ok(b) => b,
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            return ModelVerifyResult { ok: false, size_mb: 0, error: "Error leyendo encabezado GGUF" }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    verify_gguf_header_and_size(hdr.view_of(), total_bytes)
+}
+
+pub fn user_models_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(xdg) {
+        std.path.join(xdg, "kitsu/models")
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        std.path.join(home, ".local/share/kitsu/models")
+    } else {
+        ".local/share/kitsu/models"
+    }
+}
+
+/// Resolve the first valid GGUF model path across env, project, system, and user directories.
+pub fn resolve_model_path(requested_name: str, base_dir: str = ".") -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("KITSU_LLAMA_MODEL") is .Some(env_m) {
+        if verify_gguf(env_m).ok {
+            return env_m
+        }
+    }
+    let fname = if requested_name.is_empty() { DEFAULT_CHAT_MODEL_FILENAME } else { requested_name }
+    if fname.starts_with("/") {
+        return fname.clone()
+    }
+    let udir = user_models_dir()
+    let candidates: Vec<str> = [
+        std.path.join(std.path.join(base_dir, "models"), fname),
+        std.path.join("/opt/kitsu/models", fname),
+        std.path.join(udir, fname),
+        std.path.join(std.path.join(base_dir, "models"), DEFAULT_CHAT_MODEL_FILENAME),
+        std.path.join("/opt/kitsu/models", DEFAULT_CHAT_MODEL_FILENAME),
+        std.path.join(udir, DEFAULT_CHAT_MODEL_FILENAME),
+        std.path.join(std.path.join(base_dir, "models"), "LFM2.5-1.2B-Instruct-Q4_K_M.gguf"),
+        std.path.join(std.path.join(base_dir, "models"), "LFM2-700M-Q4_K_M.gguf"),
+    ]
+    for c in candidates {
+        if verify_gguf(c).ok {
+            return c.clone()
+        }
+    }
+    std.path.join(std.path.join(base_dir, "models"), fname)
+}
+
+/// Download a GGUF model via http.Client, verify magic header + size, and write atomically.
+pub fn download_model(url: str, dest_path: str) -> ModelVerifyResult needs { http.Client, std.sys.Fs } {
+    let existing = verify_gguf(dest_path)
+    if existing.ok {
+        return existing
+    }
+    let resp = match try http.Client.get(url) {
+        .Ok(r) => r,
+        .Err(e) => return ModelVerifyResult {
+            ok: false,
+            size_mb: 0,
+            error: "Error de red al descargar modelo: ${e.describe()}",
+        },
+    }
+    if !resp.is_ok() {
+        return ModelVerifyResult { ok: false, size_mb: 0, error: "HTTP error al descargar modelo" }
+    }
+    let body = resp.bytes()
+    let check = verify_gguf_header_and_size(body, body.len())
+    if !check.ok {
+        return check
+    }
+    match try std.sys.Fs.write_atomic(dest_path, body) {
+        .Ok(_) => check,
+        .Err(_) => ModelVerifyResult { ok: false, size_mb: 0, error: "No se pudo escribir el modelo en disco" },
+    }
+}

@@ -1,0 +1,232 @@
+namespace kitsu_ai
+
+pub const DEFAULT_LLAMA_HOST: str = "127.0.0.1"
+pub const DEFAULT_LLAMA_PORT: u16 = 9931
+
+@derive(Eq, Show)
+pub struct LlamaLaunchConfig {
+    pub bin_path: str = ""
+    pub model_path: str = ""
+    pub host: str = DEFAULT_LLAMA_HOST
+    pub port: u16 = DEFAULT_LLAMA_PORT
+    pub threads: u32 = 3
+    pub ctx_size: u32 = 2048
+    pub nice_level: i32 = 15
+    pub no_auto: bool = false
+}
+
+pub fn clamp_cpu_threads(requested: u32) -> u32 {
+    kitsu_core.clamp_threads(requested)
+}
+
+pub fn clamp_ctx_size(requested: u32) -> u32 {
+    if requested < 256 {
+        256
+    } else if requested > 8192 {
+        8192
+    } else {
+        requested
+    }
+}
+
+/// Build the exact `nice -n 15` + `llama-server` argument vector.
+/// Enforces threads clamped 1..=3 (`-t` and `-tb`) and `--reasoning off --reasoning-budget 0`.
+pub fn build_llama_argv(cfg: LlamaLaunchConfig) -> Vec<str> {
+    let thr = clamp_cpu_threads(cfg.threads)
+    let ctx = clamp_ctx_size(cfg.ctx_size)
+    let thr_s = "${thr}"
+    let ctx_s = "${ctx}"
+    let port_s = "${cfg.port}"
+    let nice_s = "${cfg.nice_level}"
+    [
+        "nice",
+        "-n",
+        nice_s,
+        cfg.bin_path.clone(),
+        "-m",
+        cfg.model_path.clone(),
+        "--host",
+        cfg.host.clone(),
+        "--port",
+        port_s,
+        "-c",
+        ctx_s,
+        "-t",
+        thr_s.clone(),
+        "-tb",
+        thr_s,
+        "-b",
+        "256",
+        "-ub",
+        "128",
+        "-np",
+        "1",
+        "--reasoning",
+        "off",
+        "--reasoning-budget",
+        "0",
+        "--no-warmup",
+    ]
+}
+
+pub fn parse_u32_or(s: str, fallback: u32) -> u32 {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return fallback
+    }
+    let val: u32 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return fallback
+        }
+        val = val * 10 + (b - 48u8).to_u32()
+    }
+    val
+}
+
+pub fn resolve_llama_bin(base_dir: str = ".") -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("KITSU_LLAMA_BIN") is .Some(env_bin) {
+        if (try std.sys.Fs.lstat(env_bin)) is .Ok(_) {
+            return env_bin
+        }
+    }
+    let candidates: Vec<str> = [
+        std.path.join(base_dir, "bin/llama-server"),
+        "/opt/kitsu/bin/llama-server",
+        "/usr/local/bin/llama-server",
+    ]
+    for c in candidates {
+        if (try std.sys.Fs.lstat(c)) is .Ok(_) {
+            return c.clone()
+        }
+    }
+    ""
+}
+
+pub fn resolve_llama_config(base_dir: str = ".") -> LlamaLaunchConfig needs { std.sys.Env, std.sys.Fs } {
+    let no_auto = match std.sys.Env.var_non_empty("KITSU_NO_AUTO_LLAMA") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    let threads = match std.sys.Env.var_non_empty("KITSU_LLAMA_THREADS") {
+        .Some(v) => clamp_cpu_threads(parse_u32_or(v, 3)),
+        .None => 3,
+    }
+    let ctx_size = match std.sys.Env.var_non_empty("KITSU_LLAMA_CTX") {
+        .Some(v) => clamp_ctx_size(parse_u32_or(v, 2048)),
+        .None => 2048,
+    }
+    let port = match std.sys.Env.var_non_empty("KITSU_LLAMA_PORT") {
+        .Some(v) => {
+            let p = parse_u32_or(v, 9931)
+            if p >= 1 && p <= 65535 { p.to_u16() } else { DEFAULT_LLAMA_PORT }
+        },
+        .None => DEFAULT_LLAMA_PORT,
+    }
+    let bin_path = resolve_llama_bin(base_dir)
+    let model_path = resolve_model_path(DEFAULT_CHAT_MODEL_FILENAME, base_dir)
+    LlamaLaunchConfig {
+        bin_path,
+        model_path,
+        host: DEFAULT_LLAMA_HOST,
+        port,
+        threads,
+        ctx_size,
+        nice_level: 15,
+        no_auto,
+    }
+}
+
+pub extern service ProcShim {
+    fn kitsu_proc_spawn_llama(
+        @ptr bin_path: [u8],
+        @ptr model_path: [u8],
+        @ptr host: [u8],
+        port: i32,
+        threads: i32,
+        ctx_size: i32,
+    ) -> i64 = "kitsu_proc_spawn_llama"
+    fn kitsu_proc_is_alive(pid: i64) -> i32 = "kitsu_proc_is_alive"
+    fn kitsu_proc_kill(pid: i64) = "kitsu_proc_kill"
+}
+
+pub struct LlamaSupervisor {
+    pub config: LlamaLaunchConfig
+    priv pid: i64
+}
+
+pub fn LlamaSupervisor.new(move cfg: LlamaLaunchConfig) -> LlamaSupervisor {
+    LlamaSupervisor { config: cfg, pid: -1 }
+}
+
+pub fn LlamaSupervisor.health_url(s: LlamaSupervisor) -> str {
+    "http://${s.config.host}:${s.config.port}/health"
+}
+
+pub fn LlamaSupervisor.probe_health(s: LlamaSupervisor) -> bool needs { http.Client } {
+    match try http.Client.get(s.health_url()) {
+        .Ok(resp) => resp.is_ok(),
+        .Err(_) => false,
+    }
+}
+
+pub fn LlamaSupervisor.is_child_alive(mut s: LlamaSupervisor) -> bool needs { ProcShim } {
+    if s.pid <= 0 {
+        return false
+    }
+    if ProcShim.kitsu_proc_is_alive(s.pid) != 0 {
+        true
+    } else {
+        s.pid = -1
+        false
+    }
+}
+
+/// Ensure llama-server is running on 127.0.0.1:9931 (unless KITSU_NO_AUTO_LLAMA=1).
+/// Forks via `proc_shim.c` with `prctl(PR_SET_PDEATHSIG, SIGTERM)` and `setpriority(PRIO_PROCESS, 0, 15)`.
+pub fn LlamaSupervisor.ensure_running(mut s: LlamaSupervisor) -> bool needs { http.Client, std.sys.Fs, ProcShim } {
+    if s.config.no_auto {
+        return false
+    }
+    if s.is_child_alive() && s.probe_health() {
+        return true
+    }
+    if s.probe_health() {
+        return true
+    }
+    if s.config.bin_path.is_empty() || !verify_gguf(s.config.model_path).ok {
+        return false
+    }
+    s.stop()
+    let bin_z = std.bytes.of_str(s.config.bin_path)
+    bin_z.push_byte(0u8)
+    let mod_z = std.bytes.of_str(s.config.model_path)
+    mod_z.push_byte(0u8)
+    let host_z = std.bytes.of_str(s.config.host)
+    host_z.push_byte(0u8)
+    let thr = clamp_cpu_threads(s.config.threads).to_i32()
+    let ctx = clamp_ctx_size(s.config.ctx_size).to_i32()
+    let pid = ProcShim.kitsu_proc_spawn_llama(
+        bin_z.view_of(),
+        mod_z.view_of(),
+        host_z.view_of(),
+        s.config.port.to_i32(),
+        thr,
+        ctx,
+    )
+    if pid > 0 {
+        s.pid = pid
+        true
+    } else {
+        false
+    }
+}
+
+/// Stop managed llama-server child so zero orphan daemons survive.
+pub fn LlamaSupervisor.stop(mut s: LlamaSupervisor) needs { ProcShim } {
+    if s.pid > 0 {
+        ProcShim.kitsu_proc_kill(s.pid)
+        s.pid = -1
+    }
+}

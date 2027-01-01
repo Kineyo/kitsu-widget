@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 # ======================================================================
-#  kitsu-power  –  Control de encendido y estado de Kitsu AI Suite
+#  kitsu-power  –  Control de encendido y estado de Kitsu v4.0.0 (Blood)
 #
 #  Uso:
-#    kitsu-power           (enciende si está apagado, reinicia si está encendido)
+#    kitsu-power           (enciende si esta apagado, reinicia si esta encendido)
 #    kitsu-power on        (enciende)
-#    kitsu-power off       (apaga widget + motor llama.cpp)
+#    kitsu-power off       (apaga Kitsu + motor llama-server)
 #    kitsu-power restart   (reinicia)
+#    kitsu-power reload    (envia SIGHUP para recargar assets y reglas)
+#    kitsu-power mode      (envia SIGUSR1 para alternar widget/assistant)
 # ======================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-KITSU_DIR="${KITSU_DIR:-${KITSU_ROOT:-${QWEN_WIDGET_DIR:-$SCRIPT_DIR}}}"
-if [ ! -f "${KITSU_DIR}/lib/main.lua" ]; then
-    for cand in "/opt/kitsu" "/opt/qwen-widget"; do
-        if [ -f "${cand}/lib/main.lua" ]; then
+KITSU_DIR="${KITSU_DIR:-${KITSU_ROOT:-$SCRIPT_DIR}}"
+if [ ! -x "${KITSU_DIR}/bin/kitsu" ]; then
+    for cand in "/opt/kitsu" "$HOME/.local/share/kitsu"; do
+        if [ -x "${cand}/bin/kitsu" ]; then
             KITSU_DIR="$cand"
             break
         fi
@@ -47,6 +49,16 @@ pid_alive() {
     [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
 }
 
+active_pid() {
+    for pf in "$KITSU_RUN_DIR/kitsu.pid" "$KITSU_RUN_DIR/kitsu-widget.pid" "$KITSU_RUN_DIR/kitsu-gtk.pid"; do
+        if pid_alive "$pf"; then
+            cat "$pf"
+            return 0
+        fi
+    done
+    pgrep -x kitsu 2>/dev/null | head -n 1 || pgrep -x kitsu-widget 2>/dev/null | head -n 1 || true
+}
+
 stop_pid_file() {
     local pf="$1"
     if [ -f "$pf" ]; then
@@ -62,9 +74,10 @@ stop_pid_file() {
 is_running() {
     systemctl --user is-active app-kitsu@autostart.service >/dev/null 2>&1 || \
     systemctl --user is-active kitsu.service >/dev/null 2>&1 || \
-    systemctl --user is-active qwen-widget.service >/dev/null 2>&1 || \
+    pid_alive "$KITSU_RUN_DIR/kitsu.pid" || \
     pid_alive "$KITSU_RUN_DIR/kitsu-widget.pid" || \
     pid_alive "$KITSU_RUN_DIR/kitsu-gtk.pid" || \
+    pgrep -x kitsu >/dev/null 2>&1 || \
     pgrep -x kitsu-widget >/dev/null 2>&1
 }
 
@@ -75,9 +88,10 @@ start_widget() {
     fi
     notify "Kitsu" "[INICIANDO] Activando Kitsu Desktop AI..."
     systemctl --user start kitsu.service 2>/dev/null || \
-    systemctl --user start qwen-widget.service 2>/dev/null || \
-    systemctl --user start app-kitsu@autostart.service 2>/dev/null || \
-    nohup "${KITSU_DIR}/bin/kitsu" >"${KITSU_LOG_DIR}/kitsu.log" 2>&1 &
+    systemctl --user start app-kitsu@autostart.service 2>/dev/null || {
+        nohup "${KITSU_DIR}/bin/kitsu" >"${KITSU_LOG_DIR}/kitsu.log" 2>&1 &
+        echo $! > "${KITSU_RUN_DIR}/kitsu.pid"
+    }
 }
 
 stop_widget() {
@@ -85,12 +99,14 @@ stop_widget() {
     systemctl --user stop app-kitsu@autostart.service 2>/dev/null || true
     systemctl --user stop kitsu.service 2>/dev/null || true
     systemctl --user stop qwen-widget.service 2>/dev/null || true
+    stop_pid_file "$KITSU_RUN_DIR/kitsu.pid"
     stop_pid_file "$KITSU_RUN_DIR/kitsu-widget.pid"
     stop_pid_file "$KITSU_RUN_DIR/kitsu-gtk.pid"
+    pkill -TERM -x kitsu 2>/dev/null || true
     pkill -TERM -x kitsu-widget 2>/dev/null || true
     pkill -TERM -x llama-server 2>/dev/null || true
     for _ in $(seq 1 20); do
-        if ! pgrep -x kitsu-widget >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1; then
+        if ! pgrep -x kitsu >/dev/null 2>&1 && ! pgrep -x kitsu-widget >/dev/null 2>&1 && ! pgrep -x llama-server >/dev/null 2>&1; then
             break
         fi
         sleep 0.1
@@ -100,14 +116,21 @@ stop_widget() {
 restart_widget() {
     notify "Kitsu" "[REINICIANDO] Recargando Kitsu..."
     pkill -TERM -x llama-server 2>/dev/null || true
-    if systemctl --user is-active app-kitsu@autostart.service >/dev/null 2>&1; then
-        systemctl --user restart app-kitsu@autostart.service 2>/dev/null && return 0
+    if systemctl --user is-active kitsu.service >/dev/null 2>&1; then
+        systemctl --user restart kitsu.service 2>/dev/null && return 0
     fi
-    systemctl --user restart kitsu.service 2>/dev/null || \
-    systemctl --user restart qwen-widget.service 2>/dev/null || {
-        stop_widget
-        nohup "${KITSU_DIR}/bin/kitsu" >"${KITSU_LOG_DIR}/kitsu.log" 2>&1 &
-    }
+    stop_widget
+    nohup "${KITSU_DIR}/bin/kitsu" >"${KITSU_LOG_DIR}/kitsu.log" 2>&1 &
+    echo $! > "${KITSU_RUN_DIR}/kitsu.pid"
+}
+
+signal_widget() {
+    local sig="$1"
+    local pid
+    pid="$(active_pid)"
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+        kill "-$sig" "$pid" 2>/dev/null || true
+    fi
 }
 
 case "$ACTION" in
@@ -119,6 +142,12 @@ case "$ACTION" in
         ;;
     restart|reiniciar)
         restart_widget
+        ;;
+    reload|recargar)
+        signal_widget HUP
+        ;;
+    mode|modo)
+        signal_widget USR1
         ;;
     toggle|*)
         if is_running; then

@@ -1,0 +1,242 @@
+namespace kitsu.cli
+
+// Unified CLI parser for Kitsu v4.0.0 (Blood v0.0.29).
+// Preserves full parity with legacy bin/kitsu, bin/kitsu-widget, bin/kitsu-avatar,
+// and the Flow sprite processing pipeline.
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    RunGtkSuite
+    RunWaylandOverlay
+    SpritesProcess {
+        in_dir: str
+        manifest_json: str
+        out_states: str
+        out_sprites: str
+        out_icon: str
+    }
+    SpritesVerify { states_dir: str }
+    AvatarApply { img_path: str }
+    AvatarReset
+    Help
+    Version
+    Error(str)
+}
+
+@derive(Eq, Show)
+pub struct CliOptions {
+    command: CliCommand = .RunGtkSuite
+    mode: Option<kitsu_core.DisplayMode> = .None
+    theme: Option<str> = .None
+    assistant_dir: Option<str> = .None
+    fps: Option<u32> = .None
+    foreground: bool = false
+    wayland_beta: bool = false
+}
+
+pub fn invoked_as_wayland_widget(argv0: str) -> bool {
+    argv0 == "kitsu-widget" || argv0.ends_with("/kitsu-widget")
+}
+
+pub fn parse_args(argv0: str, args: Vec<str>) -> CliOptions {
+    let opts = CliOptions {}
+    if invoked_as_wayland_widget(argv0) {
+        opts.wayland_beta = true
+        opts.command = .RunWaylandOverlay
+    }
+
+    if !args.is_empty() {
+        let first = args[0]
+        if first == "sprites-process" {
+            return parse_sprites_process(args)
+        }
+        if first == "avatar" {
+            return parse_avatar(args)
+        }
+    }
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            opts.command = .Help
+            return opts
+        } else if arg == "-v" || arg == "--version" {
+            opts.command = .Version
+            return opts
+        } else if arg == "--wayland-beta" || arg == "--wayland" {
+            opts.wayland_beta = true
+            opts.command = .RunWaylandOverlay
+        } else if arg == "--foreground" || arg == "-f" {
+            opts.foreground = true
+        } else if arg == "--mode" || arg == "-m" {
+            if i + 1 >= args.len() {
+                opts.command = .Error("ERROR: $arg requiere un valor (widget|assistant)")
+                return opts
+            }
+            i = i + 1
+            opts.mode = .Some(kitsu_core.DisplayMode.parse(args[i]))
+        } else if arg.starts_with("--mode=") {
+            opts.mode = .Some(kitsu_core.DisplayMode.parse(arg[7u64..arg.len()]))
+        } else if arg == "--theme" {
+            if i + 1 >= args.len() {
+                opts.command = .Error("ERROR: --theme requiere un identificador de tema")
+                return opts
+            }
+            i = i + 1
+            opts.theme = .Some(args[i].clone())
+        } else if arg.starts_with("--theme=") {
+            opts.theme = .Some(arg[8u64..arg.len()].clone())
+        } else if arg == "--assistant-dir" {
+            if i + 1 >= args.len() {
+                opts.command = .Error("ERROR: --assistant-dir requiere una ruta")
+                return opts
+            }
+            i = i + 1
+            opts.assistant_dir = .Some(args[i].clone())
+        } else if arg.starts_with("--assistant-dir=") {
+            opts.assistant_dir = .Some(arg[16u64..arg.len()].clone())
+        } else if arg == "--fps" {
+            if i + 1 >= args.len() {
+                opts.command = .Error("ERROR: --fps requiere un entero (5..60)")
+                return opts
+            }
+            i = i + 1
+            match parse_fps(args[i]) {
+                .Some(f) => { opts.fps = .Some(f) },
+                .None => {
+                    let bad = args[i]
+                    opts.command = .Error("ERROR: --fps invalido '$bad' (esperado 5..60)")
+                    return opts
+                },
+            }
+        } else if arg.starts_with("--fps=") {
+            let val = arg[6u64..arg.len()]
+            match parse_fps(val) {
+                .Some(f) => { opts.fps = .Some(f) },
+                .None => {
+                    opts.command = .Error("ERROR: --fps invalido '$val' (esperado 5..60)")
+                    return opts
+                },
+            }
+        }
+        i = i + 1
+    }
+
+    opts
+}
+
+priv fn parse_fps(raw: str) -> Option<u32> {
+    let parsed: Option<u32> = try std.num.parse_u32(raw.trim())
+    match parsed {
+        .Some(v) => {
+            if v < 1 || v > 240 {
+                .None
+            } else if v < 5 {
+                .Some(5u32)
+            } else if v > 60 {
+                .Some(60u32)
+            } else {
+                .Some(v)
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_sprites_process(args: Vec<str>) -> CliOptions {
+    let opts = CliOptions {}
+    if args.len() >= 3 && args[1] == "--verify" {
+        opts.command = .SpritesVerify { states_dir: args[2].clone() }
+        return opts
+    }
+    if args.len() >= 6 {
+        opts.command = .SpritesProcess {
+            in_dir: args[1].clone(),
+            manifest_json: args[2].clone(),
+            out_states: args[3].clone(),
+            out_sprites: args[4].clone(),
+            out_icon: args[5].clone(),
+        }
+        return opts
+    }
+    opts.command = .Error("Uso: kitsu sprites-process <in_dir> <manifest_json> <out_states> <out_sprites> <out_icon> | kitsu sprites-process --verify <states_dir>")
+    opts
+}
+
+priv fn parse_avatar(args: Vec<str>) -> CliOptions {
+    let opts = CliOptions {}
+    if args.len() < 2 {
+        opts.command = .Error("Uso: kitsu avatar <img_path|--reset>")
+        return opts
+    }
+    if args[1] == "--reset" {
+        opts.command = .AvatarReset
+    } else {
+        opts.command = .AvatarApply { img_path: args[1].clone() }
+    }
+    opts
+}
+
+pub fn usage_text() -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("Uso: kitsu [opciones | subcomando]\n\n")
+    b.push_str("Opciones:\n")
+    b.push_str("  --wayland-beta                  Inicia el host nativo Wayland ARGB8888 (equivalente a kitsu-widget)\n")
+    b.push_str("  -m, --mode <widget|assistant>   Modo compacto (widget) o personaje PNG 512x512 (assistant)\n")
+    b.push_str("  --theme <id>                    Aplica un tema por ID (default, navi_lain, etc.)\n")
+    b.push_str("  --assistant-dir <ruta>          Directorio de estados PNG del asistente\n")
+    b.push_str("  --fps <5..60>                   FPS de animacion en modo assistant\n")
+    b.push_str("  -f, --foreground                Ejecuta en primer plano\n")
+    b.push_str("  -v, --version                   Muestra la version\n")
+    b.push_str("  -h, --help                      Muestra esta ayuda\n\n")
+    b.push_str("Subcomandos:\n")
+    b.push_str("  sprites-process <in_dir> <manifest_json> <out_states> <out_sprites> <out_icon>\n")
+    b.push_str("  sprites-process --verify <states_dir>\n")
+    b.push_str("  avatar <img_path|--reset>\n")
+    match try b.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "Uso: kitsu [--wayland-beta] [--mode widget|assistant] [--theme id] [--fps 5..60]\n",
+    }
+}
+
+test "cli parses default gtk suite, wayland-beta, kitsu-widget alias, and flags" {
+    let d = parse_args("kitsu", [])
+    assert d.command == .RunGtkSuite
+    assert !d.wayland_beta
+
+    let w = parse_args("/usr/local/bin/kitsu-widget", ["--mode", "widget", "--fps=30", "--foreground"])
+    assert w.command == .RunWaylandOverlay
+    assert w.wayland_beta
+    assert w.mode == .Some(.Widget)
+    assert w.fps == .Some(30u32)
+    assert w.foreground
+
+    let th = parse_args("kitsu", ["--wayland-beta", "--theme=navi_lain", "--assistant-dir", "/tmp/states"])
+    assert th.command == .RunWaylandOverlay
+    assert th.theme == .Some("navi_lain")
+    assert th.assistant_dir == .Some("/tmp/states")
+}
+
+test "cli parses sprites-process and avatar subcommands" {
+    let v = parse_args("kitsu", ["sprites-process", "--verify", "assets/states"])
+    assert v.command == .SpritesVerify { states_dir: "assets/states" }
+
+    let p = parse_args("kitsu", ["sprites-process", "in", "man.json", "st", "sp", "icon.png"])
+    assert p.command == .SpritesProcess {
+        in_dir: "in",
+        manifest_json: "man.json",
+        out_states: "st",
+        out_sprites: "sp",
+        out_icon: "icon.png",
+    }
+
+    let ar = parse_args("kitsu", ["avatar", "--reset"])
+    assert ar.command == .AvatarReset
+
+    let aa = parse_args("kitsu", ["avatar", "/tmp/me.png"])
+    assert aa.command == .AvatarApply { img_path: "/tmp/me.png" }
+
+    let bad = parse_args("kitsu", ["--fps", "notanumber"])
+    assert bad.command != .RunGtkSuite
+}

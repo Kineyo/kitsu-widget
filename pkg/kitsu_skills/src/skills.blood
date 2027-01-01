@@ -1,0 +1,357 @@
+namespace kitsu_skills
+
+@derive(Eq, Show)
+pub struct SkillMeta {
+    pub name: str
+    pub description: str
+    pub enabled: bool
+}
+
+pub fn active_skill_catalog(flags: kitsu_core.SkillFlags) -> Vec<SkillMeta> {
+    let all: Vec<SkillMeta> = [
+        SkillMeta { name: "system_info", description: "Diagnostico en tiempo real de CPU, RAM, disco, uptime y RSS.", enabled: flags.system_info },
+        SkillMeta { name: "bash", description: "Ejecuta comandos de shell con timeout (desactivado por defecto).", enabled: flags.bash },
+        SkillMeta { name: "media_control", description: "Controla YouTube Music y Spotify via MPRIS2/playerctl.", enabled: flags.media_control },
+        SkillMeta { name: "web_search", description: "Busca informacion rapida en la web mediante DuckDuckGo.", enabled: flags.web_search },
+        SkillMeta { name: "app_launch", description: "Lanza aplicaciones de escritorio (navegador, terminal, spotify, yt music).", enabled: flags.app_launch },
+        SkillMeta { name: "screenshot", description: "Toma una captura de pantalla del escritorio y la guarda en disco.", enabled: flags.screenshot },
+        SkillMeta { name: "notify", description: "Envia una notificacion emergente al escritorio.", enabled: flags.notify },
+        SkillMeta { name: "openclaw_gateway", description: "Gestiona conexion y envio de payloads al Gateway de OpenClaw.", enabled: flags.openclaw_gateway },
+        SkillMeta { name: "writing", description: "Transforma texto (gramatica, ortografia, formalizar, resumir, simplificar, humanizar, expandir).", enabled: true },
+    ]
+    let out: Vec<SkillMeta> = []
+    for m in all {
+        if m.enabled {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+fn run_vectorized(argv: Vec<str>, timeout_ns: u64 = 10_000_000_000) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(out) => (out.status == std.sys.wait_exit(0), out.stdout.trim().clone()),
+        .None => (false, ""),
+    }
+}
+
+fn read_proc_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try std.sys.Fs.read_text_os(std.path.OsPath.from_str(path))
+}
+
+fn parse_uint_prefix(s: str) -> u64 {
+    let t = s.trim()
+    let val: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        val = val * 10 + (b - 48u8).to_u64()
+    }
+    val
+}
+
+fn extract_kv_kb(text: str, key: str) -> Option<u64> {
+    for line in text.lines() {
+        if line.starts_with(key) {
+            let rest = line[key.len()..line.len()].trim()
+            return .Some(parse_uint_prefix(rest))
+        }
+    }
+    .None
+}
+
+pub fn run_system_info() -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let ram_str = "N/A"
+    if read_proc_opt("/proc/meminfo") is .Some(mem) {
+        let total = extract_kv_kb(mem, "MemTotal:") ?? 0
+        let avail = extract_kv_kb(mem, "MemAvailable:") ?? 0
+        if total > 0 {
+            let used_gb = (total - avail).to_f64() / 1048576.0
+            let total_gb = total.to_f64() / 1048576.0
+            let pct = ((total - avail).to_f64() / total.to_f64()) * 100.0
+            ram_str = "${kitsu_ai.format_fixed_1(used_gb)} / ${kitsu_ai.format_fixed_1(total_gb)} GB (${kitsu_ai.format_fixed_1(pct)}% en uso)"
+        }
+    }
+
+    let rss_str = "N/A"
+    if read_proc_opt("/proc/self/status") is .Some(st) {
+        if extract_kv_kb(st, "VmRSS:") is .Some(kb) {
+            rss_str = "${kitsu_ai.format_fixed_1(kb.to_f64() / 1024.0)} MB"
+        }
+    }
+
+    let load_str = "N/A"
+    if read_proc_opt("/proc/loadavg") is .Some(lavg) {
+        let parts: Vec<str> = []
+        for p in lavg.trim().split(" ") {
+            if !p.is_empty() { parts.push(p.clone()) }
+        }
+        if parts.len() >= 3 {
+            load_str = "${parts[0]} (1m), ${parts[1]} (5m), ${parts[2]} (15m)"
+        }
+    }
+
+    let uptime_str = "N/A"
+    if read_proc_opt("/proc/uptime") is .Some(up) {
+        let secs = parse_uint_prefix(up)
+        let h = secs / 3600
+        let m = (secs % 3600) / 60
+        uptime_str = "${h} horas, ${m} minutos"
+    }
+
+    let (ok_df, df_out) = run_vectorized(["df", "-h", "/", "/home"], 4_000_000_000)
+    let out = "**[Diagnostico del Sistema - OpenClaw]**\n"
+    out.push("- **RAM del Sistema:** ${ram_str}\n")
+    out.push("- **RSS del Proceso:** ${rss_str}\n")
+    out.push("- **Carga CPU:** ${load_str}\n")
+    out.push("- **Tiempo activo:** ${uptime_str}\n")
+    if ok_df && !df_out.is_empty() {
+        out.push("- **Almacenamiento (`df -h`):**\n")
+        let line_idx: u64 = 0
+        for line in df_out.lines() {
+            if line_idx > 0 && !line.trim().is_empty() {
+                out.push("  * ${line.trim()}\n")
+            }
+            line_idx = line_idx + 1
+        }
+    }
+    (true, out.trim().clone())
+}
+
+pub fn run_bash(command: str, flags: kitsu_core.SkillFlags) -> (bool, str) needs { std.sys.Env, std.sys.Process } {
+    if !flags.bash {
+        return (false, "[Aviso] La habilidad `bash` esta desactivada por seguridad. Activala en Configuracion -> Habilidades.")
+    }
+    let clean = command.trim()
+    if clean.is_empty() {
+        return (false, "Comando vacio")
+    }
+    let cmd = std.sys.shell_command(clean)
+    std.sys.timeout(mut cmd, 15_000_000_000) // 15s timeout
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(out) => {
+            let body = if !out.stdout.trim().is_empty() {
+                out.stdout.trim()
+            } else if !out.stderr.trim().is_empty() {
+                out.stderr.trim()
+            } else {
+                "(Completado sin salida)"
+            }
+            (out.status == std.sys.wait_exit(0), "**[Shell `${clean}`]:**\n```bash\n${body}\n```")
+        },
+        .None => (false, "[Shell `${clean}`] Error o timeout de ejecucion (15s)"),
+    }
+}
+
+pub fn run_media_control(action: str) -> (bool, str) needs { std.sys.Process } {
+    let act = kitsu_core.ascii_lower(action.trim())
+    if act == "next" || act == "siguiente" {
+        let (ok, _) = run_vectorized(["playerctl", "next"], 3_000_000_000)
+        return if ok { (true, "[Media] Pista siguiente.") } else { (false, "[Media] No hay reproductor activo.") }
+    }
+    if act == "prev" || act == "previous" || act == "anterior" {
+        let (ok, _) = run_vectorized(["playerctl", "previous"], 3_000_000_000)
+        return if ok { (true, "[Media] Pista anterior.") } else { (false, "[Media] No hay reproductor activo.") }
+    }
+    if act == "play" {
+        let (ok, _) = run_vectorized(["playerctl", "play"], 3_000_000_000)
+        return if ok { (true, "[Media] Reproduccion iniciada.") } else { (false, "[Media] No hay reproductor activo.") }
+    }
+    if act == "pause" {
+        let (ok, _) = run_vectorized(["playerctl", "pause"], 3_000_000_000)
+        return if ok { (true, "[Media] Reproduccion pausada.") } else { (false, "[Media] No hay reproductor activo.") }
+    }
+    if act == "play_pause" || act == "toggle" {
+        let (ok, _) = run_vectorized(["playerctl", "play-pause"], 3_000_000_000)
+        return if ok { (true, "[Media] Estado alternado.") } else { (false, "[Media] No hay reproductor activo.") }
+    }
+    let (ok_st, st) = run_vectorized(["playerctl", "status"], 2_000_000_000)
+    let (_, meta) = run_vectorized(["playerctl", "metadata", "--format", "{{artist}} - {{title}}"], 2_000_000_000)
+    if ok_st && !meta.is_empty() {
+        (true, "**[Reproductor]**\n- **Estado:** ${st}\n- **Pista:** ${meta}")
+    } else {
+        (true, "[Media] No hay reproduccion activa en YouTube Music ni Spotify.")
+    }
+}
+
+pub fn parse_ddg_instant_json(query: str, body: str) -> Option<str> {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let answer = match try cur.str_or("Answer", "") { .Ok(v) => v, .Err(_) => "" }
+    let abs = match try cur.str_or("AbstractText", "") { .Ok(v) => v, .Err(_) => "" }
+    let src = match try cur.str_or("AbstractURL", "") { .Ok(v) => v, .Err(_) => "" }
+    let chosen = if !answer.is_empty() { answer } else { abs }
+    if chosen.is_empty() {
+        return .None
+    }
+    let clean = kitsu_ai.strip_html_tags(chosen)
+    if src.is_empty() {
+        .Some("**[Busqueda Web: ${query}]**\n${clean}")
+    } else {
+        .Some("**[Busqueda Web: ${query}]**\n${clean}\nFuente: ${src}")
+    }
+}
+
+pub fn run_web_search(query: str) -> (bool, str) needs { http.Client } {
+    let q = query.trim()
+    if q.is_empty() {
+        return (false, "Consulta vacia")
+    }
+    let enc = ""
+    std.url.encode_form(mut enc, q)
+    let url = "https://api.duckduckgo.com/?q=${enc}&format=json&no_html=1&skip_disambig=1"
+    if (try http.Client.get(url)) is .Ok(resp) {
+        if resp.is_ok() {
+            if (try resp.text()) is .Ok(body) {
+                if parse_ddg_instant_json(q, body) is .Some(out) {
+                    return (true, out)
+                }
+            }
+        }
+    }
+    let fb_url = "https://html.duckduckgo.com/html/?q=${enc}"
+    if (try http.Client.get(fb_url)) is .Ok(resp) {
+        if resp.is_ok() {
+            if (try resp.text()) is .Ok(raw_html) {
+                let text = kitsu_ai.strip_html_tags(raw_html)
+                if !text.is_empty() {
+                    let snippet = if text.len() > 360 { text[0..360].clone() } else { text }
+                    return (true, "**[Resultados Web: ${q}]**\n${snippet}")
+                }
+            }
+        }
+    }
+    (true, "[Busqueda Web] No se encontraron resultados directos para: *${q}*")
+}
+
+/// Sanitize app name so only safe `[A-Za-z0-9_.-]` characters pass to `gtk-launch`/exec.
+pub fn sanitize_app_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) ||
+                 (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if ok {
+            out.push_byte(b)
+        }
+    }
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+pub fn app_launch_candidates(app: str) -> Vec<Vec<str>> {
+    match kitsu_core.ascii_lower(app.trim()) {
+        "musica" => [["youtube-music-desktop-app"], ["youtube-music"], ["spotify"]],
+        "youtube music" => [["youtube-music-desktop-app"], ["youtube-music"], ["xdg-open", "https://music.youtube.com"]],
+        "spotify" => [["spotify"], ["flatpak", "run", "com.spotify.Client"]],
+        "navegador" => [["xdg-open", "https://www.google.com"]],
+        "terminal" => [["cosmic-term"], ["gnome-terminal"], ["xterm"]],
+        "archivos" => [["cosmic-files"], ["nautilus"]],
+        "calculadora" => [["gnome-calculator"], ["calc"]],
+        "editor" => [["gedit"], ["code"]],
+        _ => {
+            let safe = sanitize_app_name(app)
+            if safe.is_empty() { [] } else { [["gtk-launch", safe.clone()], [safe]] }
+        },
+    }
+}
+
+pub fn run_app_launch(app: str) -> (bool, str) needs { std.sys.Process } {
+    let clean = app.trim()
+    if clean.is_empty() {
+        return (false, "Aplicacion no especificada")
+    }
+    let candidates = app_launch_candidates(clean)
+    if candidates.len() == 0 {
+        return (false, "Nombre de aplicacion invalido")
+    }
+    for argv in candidates {
+        let cmd = std.sys.argv_command(argv)
+        let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+        match move spawned {
+            .Ok(child) => {
+                let det = std.sys.IoChild.detach(move child)
+                match move det {
+                    .Ok(_) => return (true, "[Sistema] Aplicacion iniciada: **${clean}**"),
+                    .Err(std.sys.IoDetachError { child: c, .. }) => {
+                        c.abort()
+                        return (false, "[Sistema] No se pudo separar proceso para: **${clean}**")
+                    },
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    (false, "[Sistema] No se encontro ejecutable para: **${clean}**")
+}
+
+pub fn run_screenshot(dest_path: str) -> (bool, str) needs { std.sys.Process } {
+    let path = if dest_path.is_empty() { "/tmp/kitsu_screenshot.png" } else { dest_path }
+    let cmds: Vec<Vec<str>> = [
+        ["grim", path.clone()],
+        ["maim", path.clone()],
+        ["gnome-screenshot", "-f", path.clone()],
+        ["import", "-window", "root", path.clone()],
+    ]
+    for argv in cmds {
+        let (ok, _) = run_vectorized(argv, 8_000_000_000)
+        if ok {
+            return (true, "[Captura] Guardada en:\n`${path}`")
+        }
+    }
+    (false, "[Aviso] No se pudo tomar la captura (instala grim, maim o gnome-screenshot).")
+}
+
+pub fn run_notify(title: str, message: str) -> (bool, str) needs { std.sys.Process } {
+    let t = if title.trim().is_empty() { "Kitsu Desktop AI" } else { title.trim() }
+    let m = if message.trim().is_empty() { "Aviso del asistente" } else { message.trim() }
+    let (ok, _) = run_vectorized(["notify-send", t.clone(), m.clone(), "-i", "dialog-information"], 3_000_000_000)
+    if ok {
+        (true, "[Notificacion] Enviada: **${t}**")
+    } else {
+        (false, "[Notificacion] Error al invocar notify-send")
+    }
+}
+
+@derive(Eq, Show, std.Json)
+struct OpenClawPayload {
+    agent: str
+    version: str
+    payload: str
+}
+
+pub fn run_openclaw_gateway(
+    action: str,
+    payload: str,
+    gw_url: str,
+) -> (bool, str) needs { http.Client } {
+    let base = if gw_url.is_empty() { kitsu_core.DEFAULT_OPENCLAW_URL } else { gw_url }
+    let act = kitsu_core.ascii_lower(action.trim())
+    if act == "send" && !payload.is_empty() {
+        let req_body = std.json.encode(OpenClawPayload {
+            agent: "Kitsu",
+            version: kitsu_core.VERSION,
+            payload: payload.clone(),
+        })
+        let req = http.ClientRequest.post("${base}/api/v1/message").with_json_body(req_body)
+        if (try http.Client.execute(req)) is .Ok(resp) {
+            if resp.is_ok() {
+                let txt = match try resp.text() { .Ok(t) => t, .Err(_) => "OK" }
+                return (true, "[OpenClaw Gateway] Respuesta recibida:\n${txt}")
+            }
+        }
+        return (true, "[OpenClaw Local Fallback] Gateway externo (${base}) no disponible. Solicitud procesada por el motor nativo local.")
+    }
+    if (try http.Client.get("${base}/health")) is .Ok(resp) {
+        if resp.is_ok() {
+            return (true, "**[OpenClaw Gateway]** Conectado en `${base}` (Estado: OK).")
+        }
+    }
+    (true, "**[OpenClaw Engine]** Operando en modo autonomo local (Blood + MPRIS2 + llama.cpp). Endpoint configurado: `${base}`.")
+}

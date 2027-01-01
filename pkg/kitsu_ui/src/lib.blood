@@ -1,0 +1,142 @@
+namespace kitsu_ui
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct WlEvent {
+    kind: i32 = 0
+    button: u32 = 0
+    pressed: i32 = 0
+    on_bubble: i32 = 0
+    was_drag: i32 = 0
+    signo: i32 = 0
+    margin_right: i32 = 0
+    margin_bottom: i32 = 0
+}
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct GtkEvent {
+    kind: i32 = 0
+    a: i32 = 0
+    b: i32 = 0
+    c: i32 = 0
+}
+
+pub extern service NativeUi {
+    // Low-level probes
+    fn wl_display_connect(name: Option<std.ffi.CStr>) -> u64 = "wl_display_connect"
+    fn wl_display_disconnect(display: u64) = "wl_display_disconnect"
+    fn gtk_get_major_version() -> u32 = "gtk_get_major_version"
+    fn gtk_get_minor_version() -> u32 = "gtk_get_minor_version"
+
+    // Wayland layer-shell + wl_shm + pointer + toplevel + signalfd/timerfd shim
+    fn wl_init(init_w: i32, init_h: i32, timer_ms: i32) -> u64 = "kitsu_wl_init"
+    fn wl_destroy(handle: u64) = "kitsu_wl_destroy"
+    fn wl_set_timer_ms(handle: u64, interval_ms: i32) -> i32 = "kitsu_wl_set_timer_ms"
+    fn wl_resize(handle: u64, new_w: i32, new_h: i32) -> i32 = "kitsu_wl_resize"
+    fn wl_set_margins(handle: u64, margin_right: i32, margin_bottom: i32) = "kitsu_wl_set_margins"
+    fn wl_get_margins(handle: u64, mut out_right: i32, mut out_bottom: i32) = "kitsu_wl_get_margins"
+    fn wl_is_configured(handle: u64) -> i32 = "kitsu_wl_is_configured"
+    fn wl_is_closed(handle: u64) -> i32 = "kitsu_wl_is_closed"
+    fn wl_width(handle: u64) -> i32 = "kitsu_wl_width"
+    fn wl_height(handle: u64) -> i32 = "kitsu_wl_height"
+    fn wl_screen_size(handle: u64, mut out_w: i32, mut out_h: i32) = "kitsu_wl_screen_size"
+    fn wl_present(
+        handle: u64,
+        pixels: [u32],
+        w: i32,
+        h: i32,
+        sp_x: i32,
+        sp_y: i32,
+        sp_w: i32,
+        sp_h: i32,
+        bub_visible: i32,
+        bub_x: i32,
+        bub_y: i32,
+        bub_w: i32,
+        bub_h: i32,
+    ) -> i32 = "kitsu_wl_present"
+    fn wl_poll(handle: u64, timeout_ms: i32, mut out: WlEvent) -> i32 = "kitsu_wl_poll"
+    fn wl_get_window_title(handle: u64, mut buf: [u8]) -> std.ffi.CSize = "kitsu_wl_get_window_title"
+    fn wl_get_window_app_id(handle: u64, mut buf: [u8]) -> std.ffi.CSize = "kitsu_wl_get_window_app_id"
+
+    // GTK3 + gtk-layer-shell-0 + Cairo + PangoCairo suite shim
+    fn gtk_init() -> i32 = "kitsu_gtk_init"
+    fn gtk_iteration(blocking: i32) -> i32 = "kitsu_gtk_iteration"
+    fn gtk_quit() = "kitsu_gtk_quit"
+    fn gtk_is_layer_shell_supported() -> i32 = "kitsu_gtk_is_layer_shell_supported"
+    fn gtk_screen_size(mut out_w: i32, mut out_h: i32) = "kitsu_gtk_screen_size"
+    fn gtk_set_dark_theme(dark: i32) = "kitsu_gtk_set_dark_theme"
+    fn gtk_set_rounded_corners(rounded: i32) = "kitsu_gtk_set_rounded_corners"
+    fn gtk_apply_css(css: [u8]) -> i32 = "kitsu_gtk_apply_css"
+    fn gtk_poll_event(mut out: GtkEvent, mut payload: [u8], mut out_len: std.ffi.CSize) -> i32 = "kitsu_gtk_poll_event"
+
+    fn gtk_widget_create(w: i32, h: i32, x: i32, y: i32) -> i32 = "kitsu_gtk_widget_create"
+    fn gtk_widget_present(argb: [u32], w: i32, h: i32) -> i32 = "kitsu_gtk_widget_present"
+    fn gtk_widget_set_input_rect(x: i32, y: i32, w: i32, h: i32) = "kitsu_gtk_widget_set_input_rect"
+    fn gtk_widget_move_resize(x: i32, y: i32, w: i32, h: i32) = "kitsu_gtk_widget_move_resize"
+
+    fn gtk_chat_show(x: i32, y: i32) = "kitsu_gtk_chat_show"
+    fn gtk_chat_hide() = "kitsu_gtk_chat_hide"
+    fn gtk_chat_is_visible() -> i32 = "kitsu_gtk_chat_is_visible"
+    fn gtk_chat_append_markup(markup: [u8]) = "kitsu_gtk_chat_append_markup"
+    fn gtk_chat_clear() = "kitsu_gtk_chat_clear"
+    fn gtk_chat_set_header(header: [u8], provider: [u8], status: [u8]) = "kitsu_gtk_chat_set_header"
+    fn gtk_chat_set_lrc_offset_label(txt: [u8]) = "kitsu_gtk_chat_set_lrc_offset_label"
+
+    fn gtk_player_show(x: i32, y: i32) = "kitsu_gtk_player_show"
+    fn gtk_player_hide() = "kitsu_gtk_player_hide"
+    fn gtk_player_is_visible() -> i32 = "kitsu_gtk_player_is_visible"
+    fn gtk_player_update(
+        brand: [u8],
+        title: [u8],
+        artist: [u8],
+        is_playing: i32,
+        lyrics_on: i32,
+        offset_txt: [u8],
+        art_path: [u8],
+    ) = "kitsu_gtk_player_update"
+
+    fn gtk_lyrics_show(text: [u8], x: i32, y: i32, w: i32, h: i32) = "kitsu_gtk_lyrics_show"
+    fn gtk_lyrics_reposition(x: i32, y: i32) = "kitsu_gtk_lyrics_reposition"
+    fn gtk_lyrics_hide() = "kitsu_gtk_lyrics_hide"
+
+    fn gtk_bubble_show(text: [u8], category: i32, x: i32, y: i32, w: i32, h: i32, duration_ms: i32) = "kitsu_gtk_bubble_show"
+    fn gtk_bubble_reposition(x: i32, y: i32) = "kitsu_gtk_bubble_reposition"
+    fn gtk_bubble_hide() = "kitsu_gtk_bubble_hide"
+
+    fn gtk_popup_set_enabled(enabled: i32) = "kitsu_gtk_popup_set_enabled"
+    fn gtk_popup_show_menu(x: i32, y: i32) = "kitsu_gtk_popup_show_menu"
+    fn gtk_popup_show_result(title: [u8], result: [u8]) = "kitsu_gtk_popup_show_result"
+    fn gtk_popup_hide() = "kitsu_gtk_popup_hide"
+
+    fn gtk_launcher_show(x: i32, y: i32) = "kitsu_gtk_launcher_show"
+    fn gtk_launcher_hide() = "kitsu_gtk_launcher_hide"
+    fn gtk_launcher_is_visible() -> i32 = "kitsu_gtk_launcher_is_visible"
+}
+
+pub fn probe_gtk_major() -> u32 needs { NativeUi } {
+    NativeUi.gtk_get_major_version()
+}
+
+pub fn probe_gtk_minor() -> u32 needs { NativeUi } {
+    NativeUi.gtk_get_minor_version()
+}
+
+pub fn probe_wayland_connect() -> bool needs { NativeUi } {
+    let dpy = NativeUi.wl_display_connect(.None)
+    if dpy != 0 {
+        NativeUi.wl_display_disconnect(dpy)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "kitsu_ui gtk3 native ffi probe" {
+    provide { NativeUi } {
+        assert probe_gtk_major() == 3
+    }
+}

@@ -1,0 +1,1607 @@
+namespace kitsu_core
+
+pub const DEFAULT_DEBOUNCE_MUSIC_SEC: u64 = 12
+pub const DEFAULT_DEBOUNCE_WINDOW_SEC: u64 = 20
+pub const DEFAULT_COOLDOWN_SEC: u64 = 180
+pub const DEFAULT_BUBBLE_SEC: u64 = 7
+pub const PREMID_TTL_MS: u64 = 30_000
+pub const AI_WATCHDOG_MS: u64 = 35_000
+pub const IDLE_REST_POSE_MS: u64 = 60_000
+pub const SLEEPY_IDLE_MS: u64 = 300_000
+pub const MEMORY_CAP: u64 = 20
+
+pub const TRANSIENT_HAPPY_MS: u64 = 2_500
+pub const TRANSIENT_SURPRISED_MS: u64 = 1_500
+pub const TRANSIENT_ERROR_MS: u64 = 4_000
+
+pub const DEFAULT_SYSTEM_PROMPT: str = "Eres Kitsu, un companero de escritorio amigable y casual. Responde con UNA sola frase corta en espanol natural (maximo 18 palabras), sin emojis, sin comillas y sin explicar instrucciones."
+
+/// Hot-reloadable rules loaded from `~/.config/kitsu/brain_rules.json` (on SIGHUP).
+@derive(Eq, Show, std.Json)
+pub struct BrainRules {
+    debounce_music_ms: u64 = 12_000
+    debounce_window_ms: u64 = 20_000
+    cooldown_ms: u64 = 180_000
+    bubble_ms: u64 = 7_000
+    premid_ttl_ms: u64 = PREMID_TTL_MS
+    ai_watchdog_ms: u64 = AI_WATCHDOG_MS
+    idle_rest_pose_ms: u64 = IDLE_REST_POSE_MS
+    sleepy_idle_ms: u64 = SLEEPY_IDLE_MS
+    telemetry_commentary_enabled: bool = true
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    extra_ide_apps: Vec<str> = []
+    extra_game_apps: Vec<str> = []
+    extra_terminal_apps: Vec<str> = []
+    extra_writing_apps: Vec<str> = []
+}
+
+pub fn BrainRules.default() -> BrainRules {
+    BrainRules {}
+}
+
+/// Apply `KITSU_DEBOUNCE_MUSIC_SEC`, `KITSU_DEBOUNCE_WINDOW_SEC`, `KITSU_COOLDOWN_SEC`, `KITSU_BUBBLE_SEC`.
+pub fn BrainRules.apply_env(mut r: BrainRules) needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("KITSU_DEBOUNCE_MUSIC_SEC") is .Some(v) {
+        let parsed: Option<u64> = try std.num.parse_u64(v.trim())
+        if parsed is .Some(n) { r.debounce_music_ms = n * 1000 }
+    }
+    if std.sys.Env.var_non_empty("KITSU_DEBOUNCE_WINDOW_SEC") is .Some(v) {
+        let parsed: Option<u64> = try std.num.parse_u64(v.trim())
+        if parsed is .Some(n) { r.debounce_window_ms = n * 1000 }
+    }
+    if std.sys.Env.var_non_empty("KITSU_COOLDOWN_SEC") is .Some(v) {
+        let parsed: Option<u64> = try std.num.parse_u64(v.trim())
+        if parsed is .Some(n) { r.cooldown_ms = n * 1000 }
+    }
+    if std.sys.Env.var_non_empty("KITSU_BUBBLE_SEC") is .Some(v) {
+        let parsed: Option<u64> = try std.num.parse_u64(v.trim())
+        if parsed is .Some(n) { r.bubble_ms = n * 1000 }
+    }
+}
+
+pub fn parse_brain_rules_json(text: str) -> BrainRules {
+    let r = BrainRules.default()
+    let raw_bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    if (try cur.opt_u64("debounce_music_sec")) is .Ok(.Some(v)) { r.debounce_music_ms = v * 1000 }
+    if (try cur.opt_u64("debounce_music_ms")) is .Ok(.Some(v)) { r.debounce_music_ms = v }
+    if (try cur.opt_u64("debounce_window_sec")) is .Ok(.Some(v)) { r.debounce_window_ms = v * 1000 }
+    if (try cur.opt_u64("debounce_window_ms")) is .Ok(.Some(v)) { r.debounce_window_ms = v }
+    if (try cur.opt_u64("cooldown_sec")) is .Ok(.Some(v)) { r.cooldown_ms = v * 1000 }
+    if (try cur.opt_u64("cooldown_ms")) is .Ok(.Some(v)) { r.cooldown_ms = v }
+    if (try cur.opt_u64("bubble_sec")) is .Ok(.Some(v)) { r.bubble_ms = v * 1000 }
+    if (try cur.opt_u64("bubble_ms")) is .Ok(.Some(v)) { r.bubble_ms = v }
+    if (try cur.opt_u64("premid_ttl_ms")) is .Ok(.Some(v)) { r.premid_ttl_ms = v }
+    if (try cur.opt_u64("ai_watchdog_ms")) is .Ok(.Some(v)) { r.ai_watchdog_ms = v }
+    if (try cur.opt_u64("idle_rest_pose_ms")) is .Ok(.Some(v)) { r.idle_rest_pose_ms = v }
+    if (try cur.opt_u64("sleepy_idle_ms")) is .Ok(.Some(v)) { r.sleepy_idle_ms = v }
+    if (try cur.opt_bool("telemetry_commentary_enabled")) is .Ok(.Some(v)) {
+        r.telemetry_commentary_enabled = v
+    }
+    if (try cur.opt_str("system_prompt")) is .Ok(.Some(v)) {
+        if !v.is_empty() { r.system_prompt = v }
+    }
+    if (try cur.opt_field("extra_ide_apps")) is .Ok(.Some(arr)) {
+        let c = arr
+        r.extra_ide_apps = decode_str_array(mut c)
+    }
+    if (try cur.opt_field("extra_game_apps")) is .Ok(.Some(arr)) {
+        let c = arr
+        r.extra_game_apps = decode_str_array(mut c)
+    }
+    if (try cur.opt_field("extra_terminal_apps")) is .Ok(.Some(arr)) {
+        let c = arr
+        r.extra_terminal_apps = decode_str_array(mut c)
+    }
+    if (try cur.opt_field("extra_writing_apps")) is .Ok(.Some(arr)) {
+        let c = arr
+        r.extra_writing_apps = decode_str_array(mut c)
+    }
+    r
+}
+
+priv fn decode_str_array(mut cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    loop {
+        match try cur.next_elem() {
+            .Ok(.Some(elem)) => {
+                if (try elem.as_str()) is .Ok(s) {
+                    if !s.is_empty() {
+                        out.push(ascii_lower(s.trim()))
+                    }
+                }
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+pub fn load_brain_rules_at(path: str) -> BrainRules needs { std.sys.Fs } {
+    let text_res: Option<str> = try std.sys.Fs.read_text(path)
+    if text_res is .Some(text) {
+        parse_brain_rules_json(text)
+    } else {
+        BrainRules.default()
+    }
+}
+
+pub fn load_brain_rules() -> BrainRules needs { std.sys.Env, std.sys.Fs } {
+    let r = load_brain_rules_at(brain_rules_file_path())
+    r.apply_env()
+    r
+}
+
+/// Window activity classification result.
+@derive(Copy, Eq, Show)
+pub enum WindowKind {
+    Code
+    Gaming
+    Terminal
+    Writing
+    Video
+    Music
+    Collab
+    Browsing
+}
+
+pub fn WindowKind.label(k: WindowKind) -> str {
+    match k {
+        .Code => "Editor",
+        .Gaming => "Juego",
+        .Terminal => "Terminal",
+        .Writing => "Escritura",
+        .Video => "Video",
+        .Music => "Musica",
+        .Collab => "Google Colab",
+        .Browsing => "Navegador",
+    }
+}
+
+pub fn WindowKind.kind_name(k: WindowKind) -> str {
+    match k {
+        .Code => "code",
+        .Gaming => "gaming",
+        .Terminal => "terminal",
+        .Writing => "writing",
+        .Video => "video",
+        .Music => "music",
+        .Collab => "colab",
+        .Browsing => "web",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Activity {
+    kind: str = ""
+    title: str = ""
+    subtitle: str = ""
+    url: str = ""
+    key: str = ""
+    due_ms: u64 = 0
+}
+
+/// Side-effect actions emitted by `Brain` for `app/kitsu` and `kitsu_ui` to execute.
+@derive(Eq, Show)
+pub enum BrainAction {
+    SetState(State)
+    Say { text: str, duration_ms: u64 }
+    HideBubble
+    RequestAi(AiJob)
+    ToggleMode(Option<DisplayMode>)
+    ReloadRules
+    Log(str)
+}
+
+/// Reactive desktop companion brain managing all 20 Flow states and telemetry commentary.
+pub struct Brain {
+    rules: BrainRules = BrainRules {}
+    mode: DisplayMode = .Assistant
+    current_state: State = .Idle
+    music_playing: bool = false
+    video_playing: bool = false
+    mpris_music_playing: bool = false
+    mpris_video_playing: bool = false
+    mpris_from_browser: bool = false
+    last_mpris: Option<MprisEvent> = .None
+    music_from_premid: bool = false
+    video_from_premid: bool = false
+    window_kind: Option<WindowKind> = .None
+    window_from_premid: bool = false
+    active_is_browser: bool = false
+    premid_kind: Option<WindowKind> = .None
+    premid_until_ms: u64 = 0
+
+    // Idle rest cycle: Idle -> CollabPhone -> Coffee -> Idle -> CollabBook (+ Sleepy)
+    idle_rest_idx: u64 = 0
+    idle_pose_state: State = .Idle
+    last_idle_pose_ms: u64 = 0
+    idle_since_ms: u64 = 0
+    local_hour: u8 = 12
+
+    // Transient reactions (Happy 2.5s, Surprised 1.5s, Error 4s)
+    transient_state: Option<State> = .None
+    transient_until_ms: u64 = 0
+
+    // AI job & bubble tracking
+    ai_busy: bool = false
+    ai_busy_since_ms: u64 = 0
+    talking_until_ms: u64 = 0
+    bubble_visible: bool = false
+    last_comment_ms: u64 = 0
+    next_job_id: u64 = 1
+    active_job_id: u64 = 0
+    manual_click_job: u64 = 0
+    pending: Option<Activity> = .None
+    current: Option<Activity> = .None
+
+    // Telemetry state for fallback commentary when AI fails
+    last_telemetry: Option<TelemetrySnapshot> = .None
+    pending_telemetry_job: u64 = 0
+    pending_telemetry_cat: Option<TelemetryCategory> = .None
+    last_telemetry_comment_ms: u64 = 0
+
+    // 20-item circular memory ring
+    memory_ring: Vec<str> = []
+    memory_idx: u64 = 0
+}
+
+pub fn Brain.new(mode: DisplayMode = .Assistant, rules: BrainRules = BrainRules.default()) -> Brain {
+    Brain {
+        rules: rules.clone(),
+        mode: mode,
+    }
+}
+
+pub fn Brain.set_rules(mut b: Brain, rules: BrainRules) {
+    b.rules = rules.clone()
+}
+
+pub fn Brain.set_local_hour(mut b: Brain, hour: u8) {
+    b.local_hour = if hour < 24u8 { hour } else { 0u8 }
+}
+
+pub fn Brain.is_talking(b: Brain) -> bool {
+    b.bubble_visible
+}
+
+pub fn Brain.state(b: Brain) -> State {
+    b.current_state
+}
+
+pub fn Brain.mode(b: Brain) -> DisplayMode {
+    b.mode
+}
+
+pub fn Brain.memory_len(b: Brain) -> u64 {
+    b.memory_ring.len()
+}
+
+pub fn Brain.is_ai_busy(b: Brain) -> bool {
+    b.ai_busy
+}
+
+/// Idle rest cycle: `Idle` -> `CollabPhone` -> `Coffee` -> `Idle` -> `CollabBook`.
+pub fn idle_rest_pose_at(idx: u64) -> State {
+    match idx % 5u64 {
+        0 => .Idle,
+        1 => .CollabPhone,
+        2 => .Coffee,
+        3 => .Idle,
+        _ => .CollabBook,
+    }
+}
+
+/// True during late-night hours `00:00..=05:00` local time.
+pub fn is_late_night_hour(hour: u8) -> bool {
+    hour <= 5u8
+}
+
+// ---------------------------------------------------------------------------
+// App & Title Classifiers (Priority Order)
+// 1. IDE (Coding / MusicCoding)
+// 2. Games (Gaming)
+// 3. Terminals (Terminal)
+// 4. Writing apps (Writing)
+// 5. Video players (Video)
+// 6. Music players (Music)
+// 7. Google Colab / Jupyter (CollabLaptop)
+// 8. Browsers (Browsing / Video site / Music site)
+// ---------------------------------------------------------------------------
+
+priv fn matches_any_extra(s: str, extras: [str]) -> bool {
+    if s.is_empty() { return false }
+    for item in extras {
+        if !item.is_empty() && s.contains(item) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_ide_app_id(la: str) -> bool {
+    if la.is_empty() { return false }
+    la == "code" ||
+    la.contains("codium") ||
+    la.contains("vscode") ||
+    la.contains("code-oss") ||
+    la.contains("code-insiders") ||
+    la.contains("visualstudio.code") ||
+    la.contains("nvim") ||
+    la.contains("neovim") ||
+    la == "zed" || la.ends_with(".zed") || la.contains("zed-editor") ||
+    la.contains("jetbrains") ||
+    la.contains("pycharm") ||
+    la.contains("clion") ||
+    la.contains("goland") ||
+    la.contains("webstorm") ||
+    la.contains("intellij") ||
+    la.contains("android-studio") ||
+    la.contains("sublime") ||
+    la == "kate" || la.ends_with(".kate") ||
+    la.contains("helix") ||
+    la.contains("emacs") ||
+    la.contains("cursor") ||
+    la.contains("windsurf") ||
+    la.contains("antigravity")
+}
+
+pub fn is_game_app_id(la: str, lt: str) -> bool {
+    if !la.is_empty() {
+        if la.contains("steam") ||
+           la.contains("lutris") ||
+           la.contains("heroic") ||
+           la.contains("proton") ||
+           la.contains("godot") ||
+           la.contains("minecraft") ||
+           la.contains("prism") ||
+           la.contains("retroarch") ||
+           la.contains("dolphin-emu") ||
+           la.contains("rpcs3") ||
+           la.contains("yuzu") ||
+           la.contains("ryujinx") ||
+           la.contains("pcsx2") ||
+           la.contains("bottles") ||
+           la.starts_with("steam_app_") {
+            return true
+        }
+    }
+    if !lt.is_empty() {
+        if lt.contains("steam big picture") || lt.contains("godot engine") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_terminal_app_id(la: str) -> bool {
+    if la.is_empty() { return false }
+    la == "kitty" || la.contains(".kitty") ||
+    la.contains("alacritty") ||
+    la.contains("ghostty") ||
+    la.contains("cosmic-term") ||
+    la.contains("wezterm") ||
+    la == "foot" || la.contains("footclient") ||
+    la.contains("konsole") ||
+    la.contains("gnome-terminal") ||
+    la.contains("tilix") ||
+    la.contains("terminator") ||
+    la.contains("rio") ||
+    la.contains("blackbox") ||
+    la.contains("ptyxis") ||
+    la == "st" || la == "xterm"
+}
+
+pub fn is_writing_app_id(la: str, lt: str) -> bool {
+    if !la.is_empty() {
+        if la.contains("obsidian") ||
+           la.contains("notion") ||
+           la.contains("libreoffice") ||
+           la.contains("soffice") ||
+           la.contains("logseq") ||
+           la.contains("typora") ||
+           la.contains("marktext") ||
+           la.contains("apostrophe") ||
+           la.contains("zettlr") ||
+           la.contains("abiword") ||
+           la.contains("scrivener") ||
+           la.contains("anytype") {
+            return true
+        }
+    }
+    if !lt.is_empty() {
+        if lt.contains("google docs") || lt.contains("notion") || lt.contains("obsidian") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_video_player_id(s: str) -> bool {
+    if s.is_empty() { return false }
+    s.contains("mpv") ||
+    s.contains("vlc") ||
+    s.contains("celluloid") ||
+    s.contains("totem") ||
+    s.contains("haruna") ||
+    s.contains("smplayer") ||
+    s.contains("kodi") ||
+    s.contains("freetube") ||
+    s.contains("clapper") ||
+    s.contains("stremio") ||
+    s.contains("showtime") ||
+    s.contains("dragon")
+}
+
+pub fn is_music_player_id(s: str) -> bool {
+    if s.is_empty() { return false }
+    s.contains("spotify") ||
+    s.contains("youtube-music") ||
+    s.contains("youtube music") ||
+    s.contains("ytmusic") ||
+    s.contains("rhythmbox") ||
+    s.contains("audacious") ||
+    s.contains("elisa") ||
+    s.contains("lollypop") ||
+    s.contains("cmus") ||
+    s.contains("mpd") ||
+    s.contains("clementine") ||
+    s.contains("strawberry") ||
+    s.contains("amberol") ||
+    s.contains("gapless") ||
+    s.contains("tidal") ||
+    s.contains("cider") ||
+    s.contains("feishin") ||
+    s.contains("deadbeef") ||
+    s.contains("quodlibet") ||
+    s.contains("ncspot") ||
+    s.contains("supersonic")
+}
+
+pub fn is_browser_app_id(la: str) -> bool {
+    if la.is_empty() { return false }
+    la.contains("firefox") ||
+    la.contains("chrom") ||
+    la.contains("brave") ||
+    la.contains("vivaldi") ||
+    la == "zen" || la.contains("zen-browser") || la.contains("zen_browser") || la.ends_with(".zen") ||
+    la.contains("microsoft-edge") || la == "edge" ||
+    la == "opera" || la.starts_with("opera") ||
+    la.contains("librewolf") ||
+    la.contains("floorp") ||
+    la.contains("waterfox") ||
+    la.contains("thorium") ||
+    la.contains("epiphany") ||
+    la.contains("falkon") ||
+    la.contains("qutebrowser")
+}
+
+pub fn title_is_colab_or_notebook(lt: str) -> bool {
+    if lt.is_empty() { return false }
+    lt.contains("colab") ||
+    lt.contains("colaboratory") ||
+    lt.contains("jupyter") ||
+    lt.contains(".ipynb") ||
+    lt.contains("kaggle") ||
+    lt.contains("deepnote") ||
+    lt.contains("marimo")
+}
+
+pub fn title_is_music_site(lt: str) -> bool {
+    if lt.is_empty() { return false }
+    lt.contains("youtube music") ||
+    lt.contains("spotify") ||
+    lt.contains("soundcloud") ||
+    lt.contains("bandcamp") ||
+    lt.contains("deezer") ||
+    lt.contains("apple music") ||
+    lt.contains("tidal") ||
+    lt.contains("qobuz")
+}
+
+pub fn title_is_video_site(lt: str) -> bool {
+    if lt.is_empty() { return false }
+    if lt.contains("youtube music") { return false }
+    lt.contains("netflix") ||
+    lt.contains("disney") ||
+    lt.contains("prime video") ||
+    lt.contains("hbo max") ||
+    lt.contains("max - ") ||
+    lt.contains("play.max.com") ||
+    lt.contains("crunchyroll") ||
+    lt.contains("animeflv") ||
+    lt.contains("anilist") ||
+    lt.contains("twitch") ||
+    lt.contains("vimeo") ||
+    lt.contains("kick") ||
+    lt.contains("rumble") ||
+    lt.contains("jellyfin") ||
+    lt.contains("plex") ||
+    lt.contains("bilibili") ||
+    lt.contains("dailymotion") ||
+    lt.contains("youtube")
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) ||
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    b == 95u8
+}
+
+pub fn title_has_code_extension(lt: str) -> bool {
+    if lt.is_empty() { return false }
+    let exts: [str; 15] = [
+        ".blood", ".c", ".h", ".cpp", ".hpp", ".lua", ".py",
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".sh",
+    ]
+    for ext in exts {
+        let search_from: u64 = 0
+        loop {
+            match try lt.find_from(ext, search_from) {
+                .Ok(pos) => {
+                    let after = pos + ext.len()
+                    if after >= lt.len() || !is_word_byte(lt.byte(after)) {
+                        return true
+                    }
+                    search_from = pos + 1
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+    false
+}
+
+/// Priority window classifier:
+/// IDE > Games > Terminals > Writing > Video players > Music players > Colab > Browsers.
+pub fn classify_window_with_rules(title: str, app_id: str, rules: BrainRules) -> Option<WindowKind> {
+    let lt = ascii_lower(title.trim())
+    let la = ascii_lower(app_id.trim())
+
+    // 1. IDE / Code Editors FIRST
+    if is_ide_app_id(la) || matches_any_extra(la, rules.extra_ide_apps.view_of()) {
+        return .Some(.Code)
+    }
+
+    // 2. Games SECOND (Steam / Lutris / Heroic / Proton / Godot)
+    if is_game_app_id(la, lt) || matches_any_extra(la, rules.extra_game_apps.view_of()) {
+        return .Some(.Gaming)
+    }
+
+    // 3. Terminals THIRD (kitty / alacritty / ghostty / cosmic-term / wezterm)
+    if is_terminal_app_id(la) || matches_any_extra(la, rules.extra_terminal_apps.view_of()) {
+        if title_has_code_extension(lt) || lt.contains("nvim") || lt.contains("vim ") || lt.contains("helix") {
+            return .Some(.Code)
+        }
+        return .Some(.Terminal)
+    }
+
+    // 4. Writing apps FOURTH (obsidian / notion / libreoffice)
+    if is_writing_app_id(la, lt) || matches_any_extra(la, rules.extra_writing_apps.view_of()) {
+        return .Some(.Writing)
+    }
+
+    // 5. Dedicated video players FIFTH
+    if is_video_player_id(la) {
+        return .Some(.Video)
+    }
+
+    // 6. Dedicated music players SIXTH
+    if is_music_player_id(la) {
+        return .Some(.Music)
+    }
+
+    // 7. Google Colab / Jupyter notebooks SEVENTH
+    if title_is_colab_or_notebook(lt) {
+        return .Some(.Collab)
+    }
+
+    // 8. Browser / Web content EIGHTH
+    if is_browser_app_id(la) {
+        if title_is_music_site(lt) {
+            return .Some(.Music)
+        }
+        if title_is_video_site(lt) {
+            return .Some(.Video)
+        }
+        return .Some(.Browsing)
+    }
+
+    // Fallback title-only detection for untagged windows
+    if title_is_video_site(lt) {
+        return .Some(.Video)
+    }
+    if lt.contains("visual studio code") || lt.contains("vscodium") || title_has_code_extension(lt) {
+        return .Some(.Code)
+    }
+
+    .None
+}
+
+pub fn classify_window(title: str, app_id: str) -> Option<WindowKind> {
+    classify_window_with_rules(title, app_id, BrainRules.default())
+}
+
+// ---------------------------------------------------------------------------
+// Reactive Telemetry Commentary (AI Prompt + Deterministic Offline Spanish Fallback)
+// Strictly zero placeholder loading strings, zero thinking state, zero emojis.
+// ---------------------------------------------------------------------------
+
+priv fn fmt_int_round(v: f64) -> str {
+    let r = if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+    "$r"
+}
+
+priv fn fmt_fixed_1(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 10.0 + 0.5).to_i64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    if neg {
+        "-$whole.$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn fmt_fixed_2(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 100.0 + 0.5).to_i64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    if neg {
+        "-$whole.$pad$frac"
+    } else {
+        "$whole.$pad$frac"
+    }
+}
+
+/// Deterministic offline Spanish remark when LLM is unavailable.
+/// Strictly concise (<=18 words), casual Spanish, zero emojis, zero placeholder loading text.
+pub fn fallback_telemetry_remark(snap: TelemetrySnapshot, category: TelemetryCategory) -> str {
+    match category {
+        .Weather => {
+            let t_str = fmt_int_round(snap.temp_c)
+            let cond = ascii_lower(snap.condition)
+            if cond.contains("rain") || cond.contains("lluv") || cond.contains("drizzle") || cond.contains("shower") || cond.contains("storm") || cond.contains("torment") {
+                "$t_str° con lluvia afuera, mejor lleva paraguas!"
+            } else if cond.contains("snow") || cond.contains("niev") {
+                "$t_str° y nieve afuera, abrigado al maximo!"
+            } else if snap.temp_c <= 14.0 {
+                "$t_str° afuera, deberias abrigarte!"
+            } else if snap.temp_c >= 28.0 {
+                "$t_str° afuera, mantente hidratado!"
+            } else if snap.humidity >= 80u8 {
+                "$t_str° y bastante humedad hoy, toma aire fresco."
+            } else {
+                "$t_str° afuera, el clima esta agradable hoy."
+            }
+        },
+        .Forex => {
+            let ccy = if snap.forex_ccy.is_empty() { "MXN" } else { snap.forex_ccy.clone() }
+            let usd = fmt_fixed_2(snap.usd_rate)
+            let eur = fmt_fixed_2(snap.eur_rate)
+            if snap.usd_rate > 0.0 && snap.eur_rate > 0.0 {
+                "El dolar anda en $usd $ccy y el euro en $eur $ccy."
+            } else if snap.usd_rate > 0.0 {
+                "El dolar esta en $usd $ccy ahora mismo."
+            } else {
+                "Tipo de cambio actualizado para $ccy."
+            }
+        },
+        .Crypto => {
+            if snap.btc_usd > 0.0 {
+                let btc = fmt_int_round(snap.btc_usd)
+                let chg = fmt_fixed_1(snap.btc_chg)
+                if snap.btc_chg >= 4.0 {
+                    "Bitcoin subio $chg% hasta $btc USD, buen impulso!"
+                } else if snap.btc_chg <= -4.0 {
+                    "Bitcoin bajo $chg% a $btc USD, mercado movido."
+                } else if snap.eth_usd > 0.0 && snap.sol_usd > 0.0 {
+                    let eth = fmt_int_round(snap.eth_usd)
+                    let sol = fmt_int_round(snap.sol_usd)
+                    "BTC en $btc, ETH en $eth y SOL en $sol USD."
+                } else {
+                    "Bitcoin estable en $btc USD ($chg%)."
+                }
+            } else if snap.eth_usd > 0.0 {
+                let eth = fmt_int_round(snap.eth_usd)
+                "Ethereum cotiza en $eth USD hoy."
+            } else if snap.sol_usd > 0.0 {
+                let sol = fmt_int_round(snap.sol_usd)
+                "Solana anda en $sol USD ahora mismo."
+            } else {
+                "Mercado cripto actualizado."
+            }
+        },
+        .System => {
+            let pct = fmt_int_round(snap.ram_used_pct)
+            let free_gb = fmt_fixed_1(snap.ram_free_gb)
+            if snap.ram_used_pct >= 85.0 {
+                "RAM al $pct% con solo $free_gb GB libres, conviene cerrar pestanas."
+            } else if snap.cpu_load >= 80.0 {
+                let cpu = fmt_int_round(snap.cpu_load)
+                "CPU cargada al $cpu%, el equipo esta trabajando fuerte."
+            } else {
+                "Sistema fluido: $free_gb GB de RAM libres ($pct% en uso)."
+            }
+        },
+        .Clock => {
+            if is_late_night_hour(snap.local_hour) {
+                "Ya es tarde (${snap.clock}), recuerda descansar un poco."
+            } else if !snap.greeting.is_empty() && !snap.clock.is_empty() {
+                "${snap.greeting}, son las ${snap.clock}."
+            } else if !snap.clock.is_empty() {
+                "Son las ${snap.clock}, todo en orden."
+            } else {
+                "Todo listo por aqui."
+            }
+        },
+    }
+}
+
+/// Build a concise Spanish AI commentary prompt for a telemetry update (max 18 words, zero emojis).
+pub fn build_telemetry_prompt(snap: TelemetrySnapshot, category: TelemetryCategory) -> str {
+    match category {
+        .Weather => {
+            let t = fmt_int_round(snap.temp_c)
+            let f = fmt_int_round(snap.feels_like)
+            let h = snap.humidity
+            let cond = if snap.condition.is_empty() { "despejado" } else { snap.condition.clone() }
+            "[Clima | ${t}C, sensacion ${f}C, $cond, humedad ${h}%]\nHaz un comentario breve, natural y util en espanol (maximo 18 palabras, sin emojis, ejemplo: 11° afuera, deberias abrigarte!):"
+        },
+        .Forex => {
+            let ccy = if snap.forex_ccy.is_empty() { "MXN" } else { snap.forex_ccy.clone() }
+            let usd = fmt_fixed_2(snap.usd_rate)
+            let eur = fmt_fixed_2(snap.eur_rate)
+            "[Divisas | USD=${usd} $ccy, EUR=${eur} $ccy]\nHaz un comentario breve y natural en espanol (maximo 18 palabras, sin emojis):"
+        },
+        .Crypto => {
+            let btc = fmt_int_round(snap.btc_usd)
+            let bchg = fmt_fixed_1(snap.btc_chg)
+            let eth = fmt_int_round(snap.eth_usd)
+            let echg = fmt_fixed_1(snap.eth_chg)
+            let sol = fmt_int_round(snap.sol_usd)
+            let schg = fmt_fixed_1(snap.sol_chg)
+            "[Cripto | BTC ${btc} USD (${bchg}%), ETH ${eth} USD (${echg}%), SOL ${sol} USD (${schg}%)]\nHaz un comentario breve y natural en espanol (maximo 18 palabras, sin emojis):"
+        },
+        .System => {
+            let free_gb = fmt_fixed_1(snap.ram_free_gb)
+            let pct = fmt_int_round(snap.ram_used_pct)
+            let cpu = fmt_int_round(snap.cpu_load)
+            let rss = fmt_int_round(snap.rss_mb)
+            "[Sistema | RAM libre ${free_gb} GB (${pct}% usada), CPU ${cpu}%, Kitsu ${rss} MB]\nHaz un comentario breve y natural en espanol (maximo 18 palabras, sin emojis):"
+        },
+        .Clock => {
+            "[Reloj | ${snap.clock} | ${snap.greeting}]\nHaz un saludo o comentario muy breve y natural en espanol (maximo 18 palabras, sin emojis):"
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Brain Internals & Event Handlers
+// ---------------------------------------------------------------------------
+
+priv fn normalize_key(kind: str, title: str, subtitle: str) -> str {
+    let k = if kind.is_empty() { "web" } else { ascii_lower(kind) }
+    let t = normalize_spaces(ascii_lower(title))
+    let s = normalize_spaces(ascii_lower(subtitle))
+    "$k|$t|$s"
+}
+
+priv fn Brain.already_commented(b: Brain, key: str) -> bool {
+    for item in b.memory_ring {
+        if item == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Brain.remember_key(mut b: Brain, key: str) {
+    if b.memory_ring.len() < MEMORY_CAP {
+        b.memory_ring.push(key.clone())
+        b.memory_idx = b.memory_ring.len() % MEMORY_CAP
+    } else {
+        let idx = b.memory_idx % MEMORY_CAP
+        b.memory_ring[idx] = key.clone()
+        b.memory_idx = (idx + 1) % MEMORY_CAP
+    }
+}
+
+priv fn Brain.recompute_media_flags(mut b: Brain) {
+    b.music_playing = b.mpris_music_playing || b.music_from_premid
+    b.video_playing = b.mpris_video_playing || b.video_from_premid
+}
+
+priv fn Brain.is_truly_idle(b: Brain) -> bool {
+    if b.music_playing || b.video_playing {
+        return false
+    }
+    match b.window_kind {
+        .None => true,
+        .Some(.Music) => true,
+        _ => false,
+    }
+}
+
+priv fn Brain.reset_idle_pose(mut b: Brain, now_ms: u64) {
+    b.idle_rest_idx = 0
+    b.idle_pose_state = .Idle
+    b.last_idle_pose_ms = now_ms
+    b.idle_since_ms = now_ms
+}
+
+priv fn Brain.trigger_transient(mut b: Brain, st: State, duration_ms: u64, now_ms: u64) {
+    b.transient_state = .Some(st)
+    b.transient_until_ms = now_ms + duration_ms
+}
+
+/// Compute effective Flow state considering transient reactions, active apps, media, and idle/sleepy.
+pub fn Brain.compute_state(b: Brain, now_ms: u64) -> State {
+    if b.transient_state is .Some(tr) {
+        if now_ms < b.transient_until_ms {
+            return tr
+        }
+    }
+
+    match b.window_kind {
+        .Some(.Code) => {
+            if b.music_playing { .MusicCoding } else { .Coding }
+        },
+        .Some(.Gaming) => .Gaming,
+        .Some(.Terminal) => .Terminal,
+        .Some(.Writing) => .Writing,
+        .Some(.Video) => .Video,
+        .Some(.Collab) => .CollabLaptop,
+        .Some(.Browsing) => {
+            if b.video_playing {
+                .Video
+            } else if b.music_playing {
+                .Music
+            } else {
+                .Browsing
+            }
+        },
+        .Some(.Music) => {
+            if b.video_playing { .Video } else { .Music }
+        },
+        .None => {
+            if b.video_playing {
+                .Video
+            } else if b.music_playing {
+                .Music
+            } else {
+                let idle_elapsed = if now_ms >= b.idle_since_ms { now_ms - b.idle_since_ms } else { 0u64 }
+                if is_late_night_hour(b.local_hour) || idle_elapsed >= b.rules.sleepy_idle_ms {
+                    .Sleepy
+                } else {
+                    b.idle_pose_state
+                }
+            }
+        },
+    }
+}
+
+priv fn Brain.refresh_state(mut b: Brain, now_ms: u64, mut out: Vec<BrainAction>) {
+    let next = b.compute_state(now_ms)
+    if next != b.current_state {
+        b.current_state = next
+        out.push(.SetState(next))
+    }
+}
+
+priv fn Brain.classify_browser_mpris(b: Brain, ev: MprisEvent) -> WindowKind {
+    let lt = ascii_lower(ev.title.trim())
+    let lp = ascii_lower(ev.player.trim())
+    let al = ev.album.trim()
+
+    if b.window_kind == .Some(.Video) || b.premid_kind == .Some(.Video) || title_is_video_site(lt) {
+        return .Video
+    }
+    if b.window_kind == .Some(.Music) || b.premid_kind == .Some(.Music) ||
+       title_is_music_site(lt) || title_is_music_site(lp) || !al.is_empty() {
+        return .Music
+    }
+    .Video
+}
+
+priv fn Brain.apply_mpris_state(mut b: Brain, ev: MprisEvent) -> Option<WindowKind> {
+    let playing = ev.status == "Playing"
+    if !playing {
+        b.mpris_music_playing = false
+        b.mpris_video_playing = false
+        b.mpris_from_browser = false
+        b.recompute_media_flags()
+        return .None
+    }
+
+    let bn = ascii_lower(ev.bus_name.trim())
+    let pl = ascii_lower(ev.player.trim())
+    let combined = "$bn $pl"
+
+    if is_music_player_id(combined) {
+        b.mpris_music_playing = true
+        b.mpris_video_playing = false
+        b.mpris_from_browser = false
+        b.recompute_media_flags()
+        return .Some(.Music)
+    }
+    if is_video_player_id(combined) {
+        b.mpris_music_playing = false
+        b.mpris_video_playing = true
+        b.mpris_from_browser = false
+        b.recompute_media_flags()
+        return .Some(.Video)
+    }
+    if is_browser_app_id(bn) || is_browser_app_id(pl) {
+        b.mpris_from_browser = true
+        let kind = b.classify_browser_mpris(ev)
+        b.mpris_music_playing = kind == .Music
+        b.mpris_video_playing = kind == .Video
+        b.recompute_media_flags()
+        return .Some(kind)
+    }
+
+    b.mpris_music_playing = true
+    b.mpris_video_playing = false
+    b.mpris_from_browser = false
+    b.recompute_media_flags()
+    .Some(.Music)
+}
+
+priv struct ActivityInput {
+    kind: str
+    title: str
+    subtitle: str
+    url: str
+}
+
+priv fn Brain.schedule_activity(
+    mut b: Brain,
+    input: ActivityInput,
+    debounce_ms: u64,
+    now_ms: u64,
+) {
+    let clean_title = input.title.trim()
+    let clean_sub = input.subtitle.trim()
+    if clean_title.len() < 2 {
+        return
+    }
+    let key = normalize_key(input.kind, clean_title, clean_sub)
+    let cand = Activity {
+        kind: input.kind.clone(),
+        title: clean_title,
+        subtitle: clean_sub,
+        url: input.url.trim(),
+        key: key.clone(),
+        due_ms: now_ms + debounce_ms,
+    }
+    b.current = .Some(cand.clone())
+    if b.already_commented(key) {
+        b.pending = .None
+        return
+    }
+    b.pending = .Some(cand)
+}
+
+priv fn activity_label(kind: str) -> str {
+    match kind {
+        "music" => "Musica",
+        "video" | "series" | "anime" => "Video",
+        "colab" => "Colab",
+        "code" => "Codigo",
+        "gaming" => "Juego",
+        "terminal" => "Terminal",
+        "writing" => "Escritura",
+        _ => "Web",
+    }
+}
+
+priv fn Brain.dispatch_activity_ai(
+    mut b: Brain,
+    cand: Activity,
+    is_manual: bool,
+    now_ms: u64,
+    mut out: Vec<BrainAction>,
+) {
+    let label = activity_label(cand.kind)
+    let full_title = if cand.subtitle.is_empty() {
+        cand.title.clone()
+    } else {
+        "${cand.subtitle} - ${cand.title}"
+    }
+    let user_prompt = "[$label | $full_title | {{RAG}}]\nHaz un comentario breve, natural y casual sobre esto:"
+    let job_id = b.next_job_id
+    b.next_job_id = b.next_job_id + 1
+
+    b.ai_busy = true
+    b.ai_busy_since_ms = now_ms
+    b.talking_until_ms = 0
+    b.active_job_id = job_id
+    if is_manual {
+        b.manual_click_job = job_id
+    }
+    b.remember_key(cand.key)
+
+    let job = AiJob {
+        job_id: job_id,
+        kind: cand.kind.clone(),
+        title: cand.title.clone(),
+        subtitle: cand.subtitle.clone(),
+        url: cand.url.clone(),
+        system_prompt: b.rules.system_prompt.clone(),
+        user_prompt: user_prompt,
+        max_tokens: 96,
+    }
+    out.push(.RequestAi(job))
+    b.refresh_state(now_ms, mut out)
+}
+
+/// Initialize brain: greeting + `Happy` transient reaction (2.5s).
+pub fn Brain.on_init(mut b: Brain, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+    b.reset_idle_pose(now_ms)
+    b.trigger_transient(.Happy, TRANSIENT_HAPPY_MS, now_ms)
+    b.talking_until_ms = now_ms + 3500
+    b.bubble_visible = true
+    let mode_name = b.mode.name()
+    b.refresh_state(now_ms, mut out)
+    out.push(.Say {
+        text: "Kitsu en linea ($mode_name). Clic izq: alzar | Clic der/central: modo",
+        duration_ms: 3500,
+    })
+    out
+}
+
+/// Trigger a transient reaction directly (`Happy` 2.5s, `Surprised` 1.5s, `Error` 4s).
+pub fn Brain.notify_reaction(mut b: Brain, reaction: State, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+    let dur = match reaction {
+        .Happy => TRANSIENT_HAPPY_MS,
+        .Surprised => TRANSIENT_SURPRISED_MS,
+        .Error => TRANSIENT_ERROR_MS,
+        _ => TRANSIENT_HAPPY_MS,
+    }
+    b.trigger_transient(reaction, dur, now_ms)
+    b.refresh_state(now_ms, mut out)
+    out
+}
+
+/// Handle a mode switch (`Widget` <-> `Assistant`).
+pub fn Brain.on_mode_change(mut b: Brain, mode: DisplayMode, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+    b.mode = mode
+    b.talking_until_ms = now_ms + 3000
+    b.bubble_visible = true
+    b.trigger_transient(.Happy, TRANSIENT_HAPPY_MS, now_ms)
+    b.refresh_state(now_ms, mut out)
+    let msg = match mode {
+        .Assistant => "Modo asistente PNG activado.",
+        .Widget => "Modo widget compacto activado.",
+    }
+    out.push(.Say { text: msg, duration_ms: 3000 })
+    out
+}
+
+/// Dispatch any `Event` into `Brain` and receive deterministic `BrainAction`s.
+pub fn Brain.on_event(mut b: Brain, ev: Event, now_ms: u64) -> Vec<BrainAction> {
+    match ev {
+        .Mpris(m) => b.on_mpris(m, now_ms),
+        .Window(w) => b.on_window(w, now_ms),
+        .PreMid(p) => b.on_premid(p, now_ms),
+        .AiResult(r) => b.on_ai_result(r, now_ms),
+        .Click(c) => b.on_click(c, now_ms),
+        .TelemetryUpdate(t) => b.on_telemetry(t, now_ms),
+        .ModeToggle(target) => {
+            let next_mode = target ?? b.mode.toggle()
+            let actions = b.on_mode_change(next_mode, now_ms)
+            actions.push(.ToggleMode(.Some(next_mode)))
+            actions
+        },
+        .HotReload => {
+            let out: Vec<BrainAction> = []
+            out.push(.ReloadRules)
+            b.trigger_transient(.Happy, TRANSIENT_HAPPY_MS, now_ms)
+            b.refresh_state(now_ms, mut out)
+            out
+        },
+        .LyricsLine(_) | .TextSelected(_) => [],
+    }
+}
+
+pub fn Brain.on_mpris(mut b: Brain, ev: MprisEvent, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+    b.last_mpris = .Some(ev.clone())
+    let was_active = b.music_playing || b.video_playing
+    let media_kind = b.apply_mpris_state(ev)
+
+    if !b.music_playing && !b.video_playing && b.window_kind.is_none() && was_active {
+        b.reset_idle_pose(now_ms)
+    }
+    b.refresh_state(now_ms, mut out)
+
+    if media_kind is .Some(mk) {
+        let title = ev.title.trim()
+        if !title.is_empty() {
+            let artist = ev.artist.trim()
+            if mk == .Music && artist.is_empty() {
+                if (try title.find(" - ")) is .Ok(sep) {
+                    let a_part: view str = title[0..sep]
+                    let t_part: view str = title[(sep + 3)..title.len()]
+                    artist = a_part.to_owned().trim()
+                    title = t_part.to_owned().trim()
+                }
+            }
+            let sub = if !artist.is_empty() { artist } else { ev.player.trim() }
+            b.schedule_activity(
+                ActivityInput { kind: mk.kind_name(), title: title, subtitle: sub, url: "" },
+                b.rules.debounce_music_ms,
+                now_ms,
+            )
+        }
+    } else if b.pending.clone() is .Some(pend) {
+        if pend.kind == "music" || pend.kind == "video" {
+            b.pending = .None
+        }
+    }
+    out
+}
+
+pub fn Brain.on_window(mut b: Brain, ev: WindowEvent, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+    let title = ev.title.trim()
+    let app_id = ev.app_id.trim()
+
+    if title.is_empty() && app_id.is_empty() {
+        b.window_kind = .None
+        b.window_from_premid = false
+        b.active_is_browser = false
+        b.premid_kind = .None
+        b.premid_until_ms = 0
+        b.video_from_premid = false
+        b.music_from_premid = false
+        if b.mpris_from_browser {
+            if b.last_mpris.clone() is .Some(lm) {
+                let _ = b.apply_mpris_state(lm)
+            }
+        } else {
+            b.recompute_media_flags()
+        }
+        if !b.music_playing && !b.video_playing {
+            b.pending = .None
+            b.current = .None
+        }
+        b.reset_idle_pose(now_ms)
+        b.refresh_state(now_ms, mut out)
+        return out
+    }
+
+    if app_id == "kitsu-widget" || title == "kitsu-widget" || app_id == "kitsu" {
+        return out
+    }
+
+    let prev_kind = b.window_kind
+    let la = ascii_lower(app_id)
+    b.active_is_browser = is_browser_app_id(la)
+    b.window_from_premid = false
+
+    let classified = classify_window_with_rules(title, app_id, b.rules)
+    b.window_kind = classified
+
+    if !b.active_is_browser {
+        b.premid_kind = .None
+        b.premid_until_ms = 0
+        b.video_from_premid = false
+    } else if (b.window_kind.is_none() || b.window_kind == .Some(.Browsing)) && now_ms < b.premid_until_ms {
+        if b.premid_kind is .Some(pk) {
+            if pk == .Video || pk == .Collab || pk == .Code {
+                b.window_kind = .Some(pk)
+                b.window_from_premid = true
+            }
+        }
+    }
+
+    if b.mpris_from_browser {
+        if b.last_mpris.clone() is .Some(lm) {
+            let _ = b.apply_mpris_state(lm)
+        }
+    } else {
+        b.recompute_media_flags()
+    }
+
+    if prev_kind.is_some() && b.window_kind.is_none() {
+        b.reset_idle_pose(now_ms)
+    } else if b.window_kind.is_some() {
+        b.idle_since_ms = now_ms
+    }
+    b.refresh_state(now_ms, mut out)
+
+    if classified is .Some(k) {
+        b.schedule_activity(
+            ActivityInput { kind: k.kind_name(), title: title, subtitle: k.label(), url: "" },
+            b.rules.debounce_window_ms,
+            now_ms,
+        )
+    } else {
+        if b.pending.clone() is .Some(pend) {
+            if pend.kind != "music" {
+                b.pending = .None
+            }
+        }
+        if !b.music_playing && !b.video_playing {
+            b.current = .None
+        }
+    }
+    out
+}
+
+pub fn Brain.on_premid(mut b: Brain, ev: PreMidEvent, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+    let act_raw = ascii_lower(ev.activity.trim())
+    let act = if act_raw.is_empty() { "web" } else { act_raw }
+
+    if act == "idle" || act == "paused" {
+        b.premid_kind = .None
+        b.premid_until_ms = 0
+        b.music_from_premid = false
+        b.video_from_premid = false
+        if b.window_from_premid {
+            b.window_kind = .None
+            b.window_from_premid = false
+        }
+        if b.mpris_from_browser {
+            if b.last_mpris.clone() is .Some(lm) {
+                let _ = b.apply_mpris_state(lm)
+            }
+        } else {
+            b.recompute_media_flags()
+        }
+        if !b.music_playing && !b.video_playing && b.window_kind.is_none() {
+            b.reset_idle_pose(now_ms)
+        }
+        b.refresh_state(now_ms, mut out)
+        return out
+    }
+
+    if act == "music" {
+        b.premid_kind = .Some(.Music)
+        b.premid_until_ms = now_ms + b.rules.premid_ttl_ms
+        b.music_from_premid = true
+        b.video_from_premid = false
+        if b.mpris_from_browser {
+            if b.last_mpris.clone() is .Some(lm) {
+                let _ = b.apply_mpris_state(lm)
+            }
+        } else {
+            b.recompute_media_flags()
+        }
+        b.refresh_state(now_ms, mut out)
+        b.schedule_activity(
+            ActivityInput { kind: "music", title: ev.title.clone(), subtitle: ev.subtitle.clone(), url: ev.url.clone() },
+            b.rules.debounce_music_ms,
+            now_ms,
+        )
+        return out
+    }
+
+    // Ignore non-music background browser tabs when a non-browser app has focus
+    if !b.active_is_browser {
+        return out
+    }
+
+    if act == "series" || act == "anime" || act == "video" {
+        b.premid_kind = .Some(.Video)
+        b.premid_until_ms = now_ms + b.rules.premid_ttl_ms
+        b.window_kind = .Some(.Video)
+        b.window_from_premid = true
+        b.video_from_premid = true
+        b.music_from_premid = false
+    } else if act == "colab" {
+        b.premid_kind = .Some(.Collab)
+        b.premid_until_ms = now_ms + b.rules.premid_ttl_ms
+        b.window_kind = .Some(.Collab)
+        b.window_from_premid = true
+        b.video_from_premid = false
+    } else if act == "code" {
+        b.premid_kind = .Some(.Code)
+        b.premid_until_ms = now_ms + b.rules.premid_ttl_ms
+        b.window_kind = .Some(.Code)
+        b.window_from_premid = true
+        b.video_from_premid = false
+    } else {
+        b.premid_kind = .None
+        b.premid_until_ms = 0
+        b.music_from_premid = false
+        b.video_from_premid = false
+        if b.window_from_premid {
+            b.window_kind = .Some(.Browsing)
+            b.window_from_premid = false
+        }
+    }
+
+    if b.mpris_from_browser {
+        if b.last_mpris.clone() is .Some(lm) {
+            let _ = b.apply_mpris_state(lm)
+        }
+    } else {
+        b.recompute_media_flags()
+    }
+    b.refresh_state(now_ms, mut out)
+    let sub = if !ev.subtitle.trim().is_empty() { ev.subtitle.clone() } else { ev.app.clone() }
+    b.schedule_activity(
+        ActivityInput { kind: act, title: ev.title.clone(), subtitle: sub, url: ev.url.clone() },
+        b.rules.debounce_window_ms,
+        now_ms,
+    )
+    out
+}
+
+/// Reactive Telemetry Commentary handler:
+/// Builds a concise Spanish AI prompt (max 18 words, zero emojis) and records snapshot for offline fallback.
+pub fn Brain.on_telemetry(mut b: Brain, ev: TelemetryUpdateEvent, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+    b.local_hour = if ev.snapshot.local_hour < 24u8 { ev.snapshot.local_hour } else { b.local_hour }
+    b.last_telemetry = .Some(ev.snapshot.clone())
+    b.refresh_state(now_ms, mut out)
+
+    if !b.rules.telemetry_commentary_enabled {
+        return out
+    }
+    let since_last = if now_ms >= b.last_telemetry_comment_ms {
+        now_ms - b.last_telemetry_comment_ms
+    } else {
+        0u64
+    }
+    if b.last_telemetry_comment_ms > 0 && since_last < b.rules.cooldown_ms {
+        return out
+    }
+    if b.ai_busy {
+        return out
+    }
+
+    let prompt = build_telemetry_prompt(ev.snapshot, ev.category)
+    let job_id = b.next_job_id
+    b.next_job_id = b.next_job_id + 1
+
+    b.ai_busy = true
+    b.ai_busy_since_ms = now_ms
+    b.active_job_id = job_id
+    b.pending_telemetry_job = job_id
+    b.pending_telemetry_cat = .Some(ev.category)
+    b.last_telemetry_comment_ms = now_ms
+    b.last_comment_ms = now_ms
+
+    let job = AiJob {
+        job_id: job_id,
+        kind: "telemetry",
+        title: "Telemetria",
+        subtitle: "",
+        url: "",
+        system_prompt: b.rules.system_prompt.clone(),
+        user_prompt: prompt,
+        max_tokens: 64,
+    }
+    out.push(.RequestAi(job))
+    out
+}
+
+pub fn Brain.on_tick(mut b: Brain, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+
+    if b.talking_until_ms > 0 && now_ms >= b.talking_until_ms {
+        b.talking_until_ms = 0
+        b.bubble_visible = false
+        out.push(.HideBubble)
+    }
+
+    // Expire transient reactions
+    if b.transient_state.is_some() && now_ms >= b.transient_until_ms {
+        b.transient_state = .None
+        b.transient_until_ms = 0
+    }
+
+    // Expire stale PreMiD overrides after TTL (30s)
+    if b.premid_until_ms > 0 && now_ms >= b.premid_until_ms {
+        b.premid_kind = .None
+        b.premid_until_ms = 0
+        b.music_from_premid = false
+        b.video_from_premid = false
+        if b.window_from_premid {
+            b.window_kind = .None
+            b.window_from_premid = false
+        }
+        if b.mpris_from_browser {
+            if b.last_mpris.clone() is .Some(lm) {
+                let _ = b.apply_mpris_state(lm)
+            }
+        } else {
+            b.recompute_media_flags()
+        }
+        if !b.music_playing && !b.video_playing && b.window_kind.is_none() {
+            b.reset_idle_pose(now_ms)
+        }
+    }
+
+    // AI watchdog (35s): prevents ai_busy deadlock & emits telemetry fallback if needed
+    if b.ai_busy && b.ai_busy_since_ms > 0 && now_ms >= b.ai_busy_since_ms {
+        if (now_ms - b.ai_busy_since_ms) >= b.rules.ai_watchdog_ms {
+            let was_tel = b.active_job_id == b.pending_telemetry_job && b.pending_telemetry_job > 0
+            b.ai_busy = false
+            b.ai_busy_since_ms = 0
+            b.active_job_id = 0
+            b.manual_click_job = 0
+            b.pending_telemetry_job = 0
+            out.push(.Log("WARN: watchdog timeout de IA alcanzado, limpiando ai_busy"))
+            if was_tel {
+                match (b.last_telemetry.clone(), b.pending_telemetry_cat) {
+                    (.Some(snap), .Some(cat)) => {
+                        let fb = fallback_telemetry_remark(snap, cat)
+                        b.talking_until_ms = now_ms + b.rules.bubble_ms
+                        b.bubble_visible = true
+                        out.push(.Say { text: fb, duration_ms: b.rules.bubble_ms })
+                    },
+                    _ => {},
+                }
+                b.pending_telemetry_cat = .None
+            } else {
+                b.trigger_transient(.Error, TRANSIENT_ERROR_MS, now_ms)
+            }
+        }
+    }
+
+    // Idle rest cycle (Idle -> CollabPhone -> Coffee -> Idle -> CollabBook), Sleepy after >5m or 00:00..05:00
+    if b.is_truly_idle() && now_ms >= b.last_idle_pose_ms {
+        if (now_ms - b.last_idle_pose_ms) >= b.rules.idle_rest_pose_ms {
+            b.last_idle_pose_ms = now_ms
+            b.idle_rest_idx = (b.idle_rest_idx + 1) % 5u64
+            b.idle_pose_state = idle_rest_pose_at(b.idle_rest_idx)
+        }
+    }
+
+    // Dispatch debounced activity when cooldown permits
+    if !b.ai_busy {
+        if b.pending.clone() is .Some(cand) {
+            if now_ms >= cand.due_ms {
+                let since_last = if now_ms >= b.last_comment_ms {
+                    now_ms - b.last_comment_ms
+                } else {
+                    0u64
+                }
+                if b.last_comment_ms == 0 || since_last >= b.rules.cooldown_ms {
+                    b.pending = .None
+                    b.last_comment_ms = now_ms
+                    b.dispatch_activity_ai(cand, false, now_ms, mut out)
+                }
+            }
+        }
+    }
+
+    b.refresh_state(now_ms, mut out)
+    out
+}
+
+pub fn Brain.on_ai_result(mut b: Brain, res: AiResultEvent, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+    if res.job_id != b.active_job_id || res.job_id == 0 {
+        return out
+    }
+    b.ai_busy = false
+    b.ai_busy_since_ms = 0
+    b.active_job_id = 0
+    let was_manual = res.job_id == b.manual_click_job
+    if was_manual {
+        b.manual_click_job = 0
+    }
+    let was_telemetry = res.job_id == b.pending_telemetry_job && b.pending_telemetry_job > 0
+    let tel_cat = b.pending_telemetry_cat
+    if was_telemetry {
+        b.pending_telemetry_job = 0
+        b.pending_telemetry_cat = .None
+    }
+
+    let clean_text = res.text.trim()
+    if res.ok && !clean_text.is_empty() {
+        b.talking_until_ms = now_ms + b.rules.bubble_ms
+        b.bubble_visible = true
+        b.refresh_state(now_ms, mut out)
+        out.push(.Say { text: clean_text, duration_ms: b.rules.bubble_ms })
+        return out
+    }
+
+    if was_telemetry {
+        match (b.last_telemetry.clone(), tel_cat) {
+            (.Some(snap), .Some(cat)) => {
+                let fb = fallback_telemetry_remark(snap, cat)
+                b.talking_until_ms = now_ms + b.rules.bubble_ms
+                b.bubble_visible = true
+                b.refresh_state(now_ms, mut out)
+                out.push(.Say { text: fb, duration_ms: b.rules.bubble_ms })
+                return out
+            },
+            _ => {},
+        }
+    }
+
+    if was_manual {
+        let summary = if b.current.clone() is .Some(cur) {
+            if !cur.subtitle.is_empty() {
+                "${cur.subtitle} - ${cur.title}"
+            } else {
+                cur.title
+            }
+        } else {
+            "listo"
+        }
+        b.trigger_transient(.Error, TRANSIENT_ERROR_MS, now_ms)
+        b.talking_until_ms = now_ms + 5000
+        b.bubble_visible = true
+        b.refresh_state(now_ms, mut out)
+        out.push(.Say { text: "IA local offline | $summary", duration_ms: 5000 })
+    } else {
+        b.trigger_transient(.Error, TRANSIENT_ERROR_MS, now_ms)
+        b.bubble_visible = false
+        out.push(.HideBubble)
+        b.refresh_state(now_ms, mut out)
+    }
+    out
+}
+
+pub fn Brain.on_click(mut b: Brain, ev: ClickEvent, now_ms: u64) -> Vec<BrainAction> {
+    let out: Vec<BrainAction> = []
+    if ev.on_bubble {
+        b.talking_until_ms = 0
+        b.bubble_visible = false
+        out.push(.HideBubble)
+        b.refresh_state(now_ms, mut out)
+        return out
+    }
+
+    if ev.button == 2 {
+        out.push(.ToggleMode(.None))
+        return out
+    }
+
+    if ev.button == 3 {
+        if b.bubble_visible || b.talking_until_ms > now_ms {
+            b.talking_until_ms = 0
+            b.bubble_visible = false
+            out.push(.HideBubble)
+            b.refresh_state(now_ms, mut out)
+        } else {
+            out.push(.ToggleMode(.None))
+        }
+        return out
+    }
+
+    if ev.button == 1 && ev.pressed {
+        b.idle_since_ms = now_ms
+        b.trigger_transient(.Surprised, TRANSIENT_SURPRISED_MS, now_ms)
+        b.refresh_state(now_ms, mut out)
+        return out
+    }
+
+    if ev.button == 1 && !ev.pressed && !ev.was_drag {
+        b.idle_since_ms = now_ms
+        if ev.double_click {
+            b.trigger_transient(.Happy, TRANSIENT_HAPPY_MS, now_ms)
+        }
+        if b.is_truly_idle() {
+            b.idle_rest_idx = (b.idle_rest_idx + 1) % 5u64
+            b.idle_pose_state = idle_rest_pose_at(b.idle_rest_idx)
+            b.last_idle_pose_ms = now_ms
+        }
+        b.refresh_state(now_ms, mut out)
+        if !b.ai_busy {
+            if b.current.clone() is .Some(cur) {
+                b.last_comment_ms = now_ms
+                b.dispatch_activity_ai(cur, true, now_ms, mut out)
+            }
+        }
+    }
+    out
+}

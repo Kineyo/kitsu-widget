@@ -1,0 +1,110 @@
+namespace kitsu_ui.gtk_suite.lyrics_bubble
+
+// Floating Synced LRC Lyrics Bubble for GTK3 + Wayland layer-shell.
+// Zero emojis, real-time coordinate tracking and screen clamping.
+
+pub const LYRICS_MIN_W: i32 = 160
+pub const LYRICS_MAX_W: i32 = 360
+pub const LYRICS_H: i32 = 50
+pub const LYRICS_GAP: i32 = 8
+
+@derive(Copy, Eq, Show)
+pub struct LyricsGeom {
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+}
+
+pub struct LyricsBubble {
+    visible: bool = false
+    current_line: str = ""
+    last_wx: i32 = 0
+    last_wy: i32 = 0
+    last_ww: i32 = 260
+    last_wh: i32 = 280
+}
+
+pub fn LyricsBubble.new() -> LyricsBubble {
+    LyricsBubble {}
+}
+
+pub fn compute_geometry(
+    text: str,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    sw: i32,
+    sh: i32,
+) -> LyricsGeom {
+    let est_w = std.num.clamp(text.len().to_i32() * 9 + 44, LYRICS_MIN_W, LYRICS_MAX_W)
+    let est_h = if text.len() > 38 { 68 } else { LYRICS_H }
+    let raw_x = wx + (ww - est_w) / 2
+    let x = std.num.clamp(raw_x, 8, std.num.max(8, sw - est_w - 8))
+    let y = if wy - est_h - LYRICS_GAP < 8 {
+        std.num.clamp(wy + wh + LYRICS_GAP, 8, std.num.max(8, sh - est_h - 8))
+    } else {
+        std.num.clamp(wy - est_h - LYRICS_GAP, 8, std.num.max(8, sh - est_h - 8))
+    }
+    LyricsGeom { x: x, y: y, w: est_w, h: est_h }
+}
+
+pub fn LyricsBubble.show_line(
+    mut b: LyricsBubble,
+    line: str,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    sw: i32,
+    sh: i32,
+) needs { kitsu_ui.NativeUi } {
+    b.last_wx = wx
+    b.last_wy = wy
+    b.last_ww = ww
+    b.last_wh = wh
+    let clean = line.trim()
+    if clean.is_empty() {
+        b.hide()
+        return
+    }
+    b.current_line = clean.clone()
+    b.visible = true
+    let g = compute_geometry(clean, wx, wy, ww, wh, sw, sh)
+    let bytes = kitsu_ui.str_bytes(clean)
+    kitsu_ui.NativeUi.gtk_lyrics_show(bytes.view_of(), g.x, g.y, g.w, g.h)
+}
+
+pub fn LyricsBubble.reposition(
+    mut b: LyricsBubble,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    sw: i32,
+    sh: i32,
+) needs { kitsu_ui.NativeUi } {
+    b.last_wx = wx
+    b.last_wy = wy
+    b.last_ww = ww
+    b.last_wh = wh
+    if b.visible && !b.current_line.is_empty() {
+        let g = compute_geometry(b.current_line, wx, wy, ww, wh, sw, sh)
+        kitsu_ui.NativeUi.gtk_lyrics_reposition(g.x, g.y)
+    }
+}
+
+pub fn LyricsBubble.hide(mut b: LyricsBubble) needs { kitsu_ui.NativeUi } {
+    b.visible = false
+    b.current_line = ""
+    kitsu_ui.NativeUi.gtk_lyrics_hide()
+}
+
+test "lyrics_bubble geometry stays clamped inside screen" {
+    let g = compute_geometry("Verso sincronizado", 1600, 760, 260, 280, 1920, 1080)
+    assert g.x >= 8 && g.x + g.w <= 1912
+    assert g.y >= 8 && g.y + g.h <= 1072
+    let g_top = compute_geometry("Cerca del borde superior", 10, 4, 260, 280, 1920, 1080)
+    assert g_top.y >= 280
+}

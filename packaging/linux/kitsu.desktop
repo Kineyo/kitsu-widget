@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Kitsu
+GenericName=Desktop AI Companion
+Comment=Unified Blood v4 Desktop AI Companion with 20 Flow states, synced LRC lyrics, and reactive telemetry
+Exec=kitsu
+Icon=kitsu
+Terminal=false
+Categories=Utility;AudioVideo;
+Keywords=AI;Assistant;Companion;Wayland;MPRIS;Lyrics;
+StartupNotify=false
+X-GNOME-UsesNotifications=true

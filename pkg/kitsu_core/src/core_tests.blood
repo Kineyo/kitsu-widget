@@ -1,0 +1,329 @@
+namespace kitsu_core
+
+test "state enum has all 20 canonical flow states and coherent pose geometry" {
+    let all = State.all()
+    assert all.len() == STATE_COUNT
+    assert all.len() == 20
+
+    for i in 0..20u64 {
+        let st = State.from_index(i) ?? .Idle
+        assert st.index() == i
+        let name = st.name()
+        assert !name.is_empty()
+        assert name != "thinking"
+        assert State.parse(name) == st
+    }
+
+    // Aliases and legacy v3 names
+    assert State.parse("4_static") == .Idle
+    assert State.parse("1_music") == .Music
+    assert State.parse("6_music_coding") == .MusicCoding
+    assert State.parse("5_1_collab_laptop") == .CollabLaptop
+    assert State.parse("game") == .Gaming
+    assert State.parse("cafe") == .Coffee
+    assert State.try_parse("thinking") == .None
+
+    // Coherent height policy on 512x512 canvas with y_floor = 476
+    let seated = State.Idle.geometry()
+    assert seated.canvas_size == 512
+    assert seated.y_floor == 476
+    assert seated.pose_kind == .Seated
+    assert seated.target_height_px == 328
+    assert seated.anchor_bottom
+
+    let standing = State.Walking.geometry()
+    assert standing.canvas_size == 512
+    assert standing.y_floor == 476
+    assert standing.pose_kind == .Standing
+    assert standing.target_height_px == 420
+    assert standing.anchor_bottom
+
+    let airborne = State.Dragged.geometry()
+    assert airborne.canvas_size == 512
+    assert airborne.pose_kind == .Airborne
+    assert airborne.target_height_px == 405
+    assert !airborne.anchor_bottom
+
+    // RGB accents non-zero
+    let c = State.Coding.accent_rgb()
+    assert c.g == 185u8
+    assert c.to_argb_u32() == 0xFF10B981u32
+}
+
+test "config defaults, hard thread clamp 1..3, JSON parity, and legacy migration" {
+    let def = Config.default()
+    assert def.threads == 3
+    assert def.ctx_size == 2048
+    assert def.display_mode == .Assistant
+    assert def.theme == "navi_lain"
+    assert def.music_source == "auto"
+    assert def.lyrics_offset_ms == 0
+    assert def.forex_currency == "MXN"
+    assert def.skills.global_text_menu
+    assert def.skills.skill_formalize
+    assert def.skills.skill_grammar
+    assert def.skills.openclaw_gateway
+    assert !def.skills.bash
+    assert def.skills.data_bubbles
+    assert def.skills.lyrics
+    assert def.skills.player
+    assert def.skills.enabled_count() == 18
+
+    // Hard clamp threads > 3 and threads == 0, plus ollama -> llama migration
+    let json = "{\"threads\": 16, \"backend_mode\": \"ollama\", \"mode\": \"widget\", \"forex_currency\": \"EUR\", \"lyrics_offset_ms\": -250, \"skills\": {\"bash\": true, \"lyrics\": false}}"
+    let parsed = parse_config_json(json)
+    assert parsed.threads == 3
+    assert parsed.backend_mode == "llama"
+    assert parsed.display_mode == .Widget
+    assert parsed.forex_currency == "EUR"
+    assert parsed.lyrics_offset_ms == -250
+    assert parsed.skills.bash
+    assert !parsed.skills.lyrics
+
+    let zero_threads = parse_config_json("{\"threads\": 0}")
+    assert zero_threads.threads == 1
+}
+
+test "config and secrets save/load with 0600 permissions and qwen-widget migration" {
+    provide { std.sys.Host } {
+        match try std.r#test.TempDir.with_prefix("kitsu-core-cfg-") {
+            .Ok(td) => {
+                let root = td.path().clone()
+                let legacy_dir = std.path.join(root, "qwen-widget")
+                let primary_dir = std.path.join(root, "kitsu")
+                let _ = try std.sys.Fs.make_dir_all(legacy_dir)
+
+                // Seed legacy qwen-widget config & secrets
+                let leg_cfg_path = std.path.join(legacy_dir, "config.json")
+                let leg_sec_path = std.path.join(legacy_dir, "secrets.json")
+                let leg_cfg = Config.default()
+                leg_cfg.theme = "cyber_tokyo"
+                leg_cfg.threads = 9
+                let _ = try save_config_at(leg_cfg, leg_cfg_path)
+
+                let sec = Secrets.default()
+                sec.set_key_for_provider("openai", "sk-test-openai")
+                sec.set_key_for_provider("gemini", "gm-test-key")
+                sec.set_key_for_provider("anthropic", "sk-ant-test")
+                sec.set_key_for_provider("openrouter", "sk-or-test")
+                sec.set_key_for_provider("custom", "custom-token")
+                let _ = try save_secrets_at(sec, leg_sec_path)
+
+                // Migrate legacy -> primary
+                let migrated = migrate_legacy_config_from_dirs(primary_dir, legacy_dir)
+                assert migrated
+                // Second run must be a no-op
+                assert !migrate_legacy_config_from_dirs(primary_dir, legacy_dir)
+
+                let loaded_cfg = load_config_at(std.path.join(primary_dir, "config.json"))
+                assert loaded_cfg.theme == "cyber_tokyo"
+                assert loaded_cfg.threads == 3
+
+                let dst_sec_path = std.path.join(primary_dir, "secrets.json")
+                let loaded_sec = load_secrets_at(dst_sec_path)
+                assert loaded_sec.key_for_provider("openai") == "sk-test-openai"
+                assert loaded_sec.key_for_provider("gemini") == "gm-test-key"
+                assert loaded_sec.key_for_provider("anthropic") == "sk-ant-test"
+                assert loaded_sec.key_for_provider("openrouter") == "sk-or-test"
+                assert loaded_sec.key_for_provider("custom") == "custom-token"
+
+                // Verify POSIX 0600 permissions on secrets.json
+                if (try std.sys.Fs.stat(dst_sec_path)) is .Ok(st) {
+                    assert (st.mode & 511u16) == 384u16
+                } else {
+                    assert false
+                }
+
+                let _ = try std.r#test.TempDir.close(move td)
+            },
+            .Err(_) => {
+                assert false
+            },
+        }
+    }
+}
+
+test "physics lift-on-touch with sway, gravity fall 550..900ms, walk-back 4 frames, and edge snap" {
+    assert compute_fall_duration_ms(20) == 550
+    assert compute_fall_duration_ms(220) == 750
+    assert compute_fall_duration_ms(9999) == 900
+
+    let p = PhysicsState.new(16, 20)
+    assert !p.is_active()
+    assert p.state_override() == .None
+
+    // Press immediately enters Dragged
+    p.on_press(1000)
+    assert p.state_override() == .Some(.Dragged)
+    let step1 = p.tick(1100)
+    assert step1.state_override == .Some(.Dragged)
+    assert step1.lift_y < -10.0
+    assert step1.sway_deg != 0.0
+    assert step1.needs_fast_timer
+
+    // Drag across screen & release after hold -> Falling
+    p.on_drag_margins(240, 220)
+    p.on_release(1400)
+    assert p.state_override() == .Some(.Falling)
+    assert p.fall_dur_ms == 750
+
+    // Mid-fall checks quadratic drop
+    let mid_fall = p.tick(1400 + 375)
+    assert mid_fall.state_override == .Some(.Falling)
+    assert mid_fall.margin_bottom < 220 && mid_fall.margin_bottom > 20
+
+    // Land -> enters Walking back to home_right=16
+    let landed = p.tick(1400 + 760)
+    assert landed.state_override == .Some(.Walking)
+    assert landed.margin_bottom == 20
+
+    // Stride frame cycles through 0..3
+    let w0 = p.tick(1400 + 760)
+    let w1 = p.tick(1400 + 760 + 140)
+    let w2 = p.tick(1400 + 760 + 280)
+    let w3 = p.tick(1400 + 760 + 420)
+    assert w0.walk_frame == 0
+    assert w1.walk_frame == 1
+    assert w2.walk_frame == 2
+    assert w3.walk_frame == 3
+
+    // Complete walk -> Grounded at home
+    let done = p.tick(1400 + 760 + 6000)
+    assert done.state_override == .None
+    assert done.margin_right == 16
+    assert done.margin_bottom == 20
+    assert !done.needs_fast_timer
+
+    // Screen edge snap
+    let snapped = snap_to_screen_edges(30, 40, 120, 120, 1920, 1080)
+    assert snapped.0 == 16
+    assert snapped.1 == 16
+    let snapped_br = snap_to_screen_edges(1770, 930, 120, 120, 1920, 1080)
+    assert snapped_br.0 == 1920 - 120 - 16
+    assert snapped_br.1 == 1080 - 120 - 16
+}
+
+test "brain priority window classifier covers all categories" {
+    // Priority: IDE > Games > Terminals > Writing > Video > Music > Colab > Browsing
+    assert classify_window("YouTube - Chromium", "code") == .Some(.Code)
+    assert classify_window("Hades II", "steam_app_1145350") == .Some(.Gaming)
+    assert classify_window("Game Project", "godot") == .Some(.Gaming)
+    assert classify_window("bash", "kitty") == .Some(.Terminal)
+    assert classify_window("zsh", "ghostty") == .Some(.Terminal)
+    assert classify_window("shell", "cosmic-term") == .Some(.Terminal)
+    assert classify_window("nvim main.blood", "kitty") == .Some(.Code)
+    assert classify_window("Daily Notes", "obsidian") == .Some(.Writing)
+    assert classify_window("Roadmap", "libreoffice-writer") == .Some(.Writing)
+    assert classify_window("Episode 1", "mpv") == .Some(.Video)
+    assert classify_window("Track", "spotify") == .Some(.Music)
+    assert classify_window("train.ipynb - Google Colab", "firefox") == .Some(.Collab)
+    assert classify_window("Lofi Beats - YouTube Music", "firefox") == .Some(.Music)
+    assert classify_window("News - Firefox", "firefox") == .Some(.Browsing)
+}
+
+test "brain 20-state transitions, idle rest cycle, sleepy, transient reactions, and watchdog" {
+    let b = Brain.new(.Assistant)
+    b.set_local_hour(14)
+
+    // Init triggers Happy transient (2.5s)
+    let init_acts = b.on_init(1000)
+    assert b.state() == .Happy
+    assert !init_acts.is_empty()
+
+    // After 2.5s returns to Idle
+    let _ = b.on_tick(3600)
+    assert b.state() == .Idle
+
+    // Idle rest cycle: Idle -> CollabPhone -> Coffee -> Idle -> CollabBook
+    let _ = b.on_tick(61_000)
+    assert b.state() == .CollabPhone
+    let _ = b.on_tick(122_000)
+    assert b.state() == .Coffee
+    let _ = b.on_tick(183_000)
+    assert b.state() == .Idle
+    let _ = b.on_tick(244_000)
+    assert b.state() == .CollabBook
+
+    // After >5 min (300_000ms) idle -> Sleepy
+    let _ = b.on_tick(305_000)
+    assert b.state() == .Sleepy
+
+    // Coding + Music -> MusicCoding
+    let _ = b.on_window(WindowEvent { title: "main.blood", app_id: "codium" }, 310_000)
+    assert b.state() == .Coding
+    let _ = b.on_mpris(MprisEvent { status: "Playing", title: "Duvet", artist: "boa", player: "spotify", bus_name: "org.mpris.MediaPlayer2.spotify" }, 311_000)
+    assert b.state() == .MusicCoding
+
+    // Click press triggers Surprised transient (1.5s)
+    let _ = b.on_click(ClickEvent { button: 1, pressed: true }, 312_000)
+    assert b.state() == .Surprised
+    let _ = b.on_tick(313_600)
+    assert b.state() == .MusicCoding
+
+    // Late night hour (02:00) forces Sleepy when idle
+    let _ = b.on_mpris(MprisEvent { status: "Paused", player: "spotify" }, 314_000)
+    let _ = b.on_window(WindowEvent { title: "", app_id: "" }, 314_500)
+    b.set_local_hour(2)
+    let _ = b.on_tick(315_000)
+    assert b.state() == .Sleepy
+}
+
+test "brain reactive telemetry commentary and deterministic offline Spanish fallback" {
+    let cold = TelemetrySnapshot {
+        temp_c: 11.0,
+        feels_like: 9.0,
+        condition: "Clear",
+        humidity: 55,
+        has_weather: true,
+        local_hour: 10,
+    }
+    let cold_msg = fallback_telemetry_remark(cold, .Weather)
+    assert cold_msg == "11° afuera, deberias abrigarte!"
+    assert !cold_msg.ends_with("...")
+
+    let hot = TelemetrySnapshot { temp_c: 31.0, condition: "Sunny", has_weather: true }
+    assert fallback_telemetry_remark(hot, .Weather) == "31° afuera, mantente hidratado!"
+
+    let rain = TelemetrySnapshot { temp_c: 17.0, condition: "Light rain", has_weather: true }
+    assert fallback_telemetry_remark(rain, .Weather).contains("paraguas")
+
+    let fx = TelemetrySnapshot { usd_rate: 19.85, eur_rate: 21.40, forex_ccy: "MXN", has_forex: true }
+    let fx_msg = fallback_telemetry_remark(fx, .Forex)
+    assert fx_msg.contains("19.85") && fx_msg.contains("21.40") && fx_msg.contains("MXN")
+
+    let crypto = TelemetrySnapshot { btc_usd: 94200.0, btc_chg: 5.4, eth_usd: 3200.0, sol_usd: 195.0, has_crypto: true }
+    let crypto_msg = fallback_telemetry_remark(crypto, .Crypto)
+    assert crypto_msg.contains("94200") && crypto_msg.contains("5.4%")
+
+    let sys = TelemetrySnapshot { ram_free_gb: 1.2, ram_used_pct: 90.0, cpu_load: 40.0, has_system: true }
+    assert fallback_telemetry_remark(sys, .System).contains("90%")
+
+    // Brain dispatches RequestAi on TelemetryUpdate and falls back deterministically when AI fails
+    let b = Brain.new(.Assistant)
+    b.set_local_hour(10)
+    let acts = b.on_telemetry(TelemetryUpdateEvent { category: .Weather, snapshot: cold }, 10_000)
+    assert acts.len() == 1
+    assert b.is_ai_busy()
+    let job_id: u64 = match acts[0] {
+        .RequestAi(job) => {
+            assert job.kind == "telemetry"
+            assert job.user_prompt.contains("11C")
+            job.job_id
+        },
+        _ => 0,
+    }
+    assert job_id > 0
+
+    // Simulate offline AI failure -> emits deterministic Spanish fallback instead of Error
+    let fb_acts = b.on_ai_result(AiResultEvent { job_id: job_id, ok: false, error: "offline" }, 11_000)
+    assert !b.is_ai_busy()
+    let said_fallback = false
+    for a in fb_acts {
+        if a is .Say { text, .. } {
+            if text == "11° afuera, deberias abrigarte!" {
+                said_fallback = true
+            }
+        }
+    }
+    assert said_fallback
+}

@@ -1,0 +1,537 @@
+namespace kitsu_assets
+
+priv fn fs_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+/// Decode any PNG/JPEG/BMP/WebP image file into straight RGBA8 `image.Image`.
+pub fn decode_image_file(path: str) -> image.Image needs { std.sys.Fs } fails { AssetError } {
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(e) => fail .Io("failed to read $path: $e"),
+    }
+    match try image.decode(bytes.view_of(), image.Caps.default()) {
+        .Ok(img) => img,
+        .Err(e) => fail .Decode("failed to decode $path: $e"),
+    }
+}
+
+/// Decode a PNG/image file directly into a premultiplied ARGB8888 `AnimFrame`.
+pub fn load_argb_frame(path: str) -> Option<AnimFrame> needs { std.sys.Fs } {
+    if !fs_file_exists(path) {
+        return .None
+    }
+    match try decode_image_file(path) {
+        .Ok(img) => .Some(rgba_image_to_argb_frame(img)),
+        .Err(_) => .None,
+    }
+}
+
+/// High-quality bilinear resizer for straight RGBA8 images (with alpha-weighted RGB interpolation).
+pub fn resize_rgba_region(
+    src: image.Image,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> image.Image {
+    let out_len = dst_w.to_u64() * dst_h.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.filled(out_len, 0u8)
+    if src.w == 0 || src.h == 0 || crop_w == 0 || crop_h == 0 || dst_w == 0 || dst_h == 0 {
+        return image.Image { w: dst_w, h: dst_h, pixels: pixels }
+    }
+
+    let sw = src.w.to_u64()
+    let sh = src.h.to_u64()
+    let cw_f = crop_w.to_f64()
+    let ch_f = crop_h.to_f64()
+    let dw_f = dst_w.to_f64()
+    let dh_f = dst_h.to_f64()
+    let cx_f = crop_x.to_f64()
+    let cy_f = crop_y.to_f64()
+
+    for dy in 0..dst_h {
+        let fy = cy_f + ((dy.to_f64() + 0.5) * ch_f / dh_f) - 0.5
+        let clamped_y = if fy < 0.0 { 0.0 } else if fy > (sh.to_f64() - 1.0) { sh.to_f64() - 1.0 } else { fy }
+        let y0 = clamped_y.to_u64()
+        let y1 = if y0 + 1 < sh { y0 + 1 } else { y0 }
+        let wy = clamped_y - y0.to_f64()
+        let inv_wy = 1.0 - wy
+
+        for dx in 0..dst_w {
+            let fx = cx_f + ((dx.to_f64() + 0.5) * cw_f / dw_f) - 0.5
+            let clamped_x = if fx < 0.0 { 0.0 } else if fx > (sw.to_f64() - 1.0) { sw.to_f64() - 1.0 } else { fx }
+            let x0 = clamped_x.to_u64()
+            let x1 = if x0 + 1 < sw { x0 + 1 } else { x0 }
+            let wx = clamped_x - x0.to_f64()
+            let inv_wx = 1.0 - wx
+
+            let w00 = inv_wx * inv_wy
+            let w10 = wx * inv_wy
+            let w01 = inv_wx * wy
+            let w11 = wx * wy
+
+            let i00 = (y0 * sw + x0) * 4
+            let i10 = (y0 * sw + x1) * 4
+            let i01 = (y1 * sw + x0) * 4
+            let i11 = (y1 * sw + x1) * 4
+
+            let a00 = src.pixels[i00 + 3].to_f64() / 255.0
+            let a10 = src.pixels[i10 + 3].to_f64() / 255.0
+            let a01 = src.pixels[i01 + 3].to_f64() / 255.0
+            let a11 = src.pixels[i11 + 3].to_f64() / 255.0
+
+            let a = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11
+            let di = (dy.to_u64() * dst_w.to_u64() + dx.to_u64()) * 4
+            if a <= 0.0001 {
+                pixels[di] = 0u8
+                pixels[di + 1] = 0u8
+                pixels[di + 2] = 0u8
+                pixels[di + 3] = 0u8
+            } else {
+                let pr = w00 * src.pixels[i00].to_f64() * a00 +
+                         w10 * src.pixels[i10].to_f64() * a10 +
+                         w01 * src.pixels[i01].to_f64() * a01 +
+                         w11 * src.pixels[i11].to_f64() * a11
+                let pg = w00 * src.pixels[i00 + 1].to_f64() * a00 +
+                         w10 * src.pixels[i10 + 1].to_f64() * a10 +
+                         w01 * src.pixels[i01 + 1].to_f64() * a01 +
+                         w11 * src.pixels[i11 + 1].to_f64() * a11
+                let pb = w00 * src.pixels[i00 + 2].to_f64() * a00 +
+                         w10 * src.pixels[i10 + 2].to_f64() * a10 +
+                         w01 * src.pixels[i01 + 2].to_f64() * a01 +
+                         w11 * src.pixels[i11 + 2].to_f64() * a11
+
+                let rf = pr / a
+                let gf = pg / a
+                let bf = pb / a
+                let af = a * 255.0
+
+                pixels[di] = clamp_u8_f64(rf)
+                pixels[di + 1] = clamp_u8_f64(gf)
+                pixels[di + 2] = clamp_u8_f64(bf)
+                pixels[di + 3] = clamp_u8_f64(af)
+            }
+        }
+    }
+
+    image.Image { w: dst_w, h: dst_h, pixels: pixels }
+}
+
+pub fn resize_rgba(src: image.Image, dst_w: u32, dst_h: u32) -> image.Image {
+    resize_rgba_region(src, 0, 0, src.w, src.h, dst_w, dst_h)
+}
+
+pub fn clamp_u8_f64(v: f64) -> u8 {
+    if v <= 0.0 {
+        0u8
+    } else if v >= 255.0 {
+        255u8
+    } else {
+        (v + 0.5).to_u8()
+    }
+}
+
+/// Resolve states directory order:
+/// `KITSU_STATES_DIR` -> `assistant_dir` -> `KITSU_ASSISTANT_DIR` -> `<base_dir>/assets/states` -> `~/.config/kitsu/states`.
+pub fn resolve_states_dir(base_dir: str, assistant_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("KITSU_STATES_DIR") is .Some(d) {
+        if fs_file_exists(d) { return d }
+    }
+    if !assistant_dir.trim().is_empty() && fs_file_exists(assistant_dir.trim()) {
+        return assistant_dir.trim()
+    }
+    if std.sys.Env.var_non_empty("KITSU_ASSISTANT_DIR") is .Some(d) {
+        if fs_file_exists(d) { return d }
+    }
+    let bundled = std.path.join(std.path.join(base_dir, "assets"), "states")
+    if fs_file_exists(bundled) {
+        return bundled
+    }
+    let user_states = std.path.join(kitsu_core.primary_config_dir(), "states")
+    if fs_file_exists(user_states) {
+        return user_states
+    }
+    bundled
+}
+
+/// Parse `anim.json` v2 (and backward-compatible v1 keys like `idle_static_ms`, `music_ms`).
+pub fn parse_anim_manifest_json(text: str) -> AnimManifest {
+    let m = AnimManifest.default()
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw.view_of())
+
+    if (try cur.opt_u64("version")) is .Ok(.Some(v)) { m.version = v.to_u32() }
+    if (try cur.opt_bool("trimmed")) is .Ok(.Some(tr)) { m.trimmed = tr }
+    if (try cur.opt_u64("fps")) is .Ok(.Some(v)) {
+        let clamped = if v < 5 { 5u32 } else if v > 60 { 60u32 } else { v.to_u32() }
+        m.fps = clamped
+    }
+    if (try cur.opt_u64("canvas_size")) is .Ok(.Some(v)) { m.canvas_size = v.to_u32() }
+    if (try cur.opt_u64("y_floor")) is .Ok(.Some(v)) { m.y_floor = v.to_u32() }
+    if (try cur.opt_u64("reference_height_px")) is .Ok(.Some(v)) {
+        if v >= 64 && v <= 2048 { m.reference_height_px = v.to_u32() }
+    }
+    if (try cur.opt_f64("seated_height_ratio")) is .Ok(.Some(hr)) {
+        if hr > 0.05 && hr <= 0.6 { m.seated_height_ratio = hr }
+    }
+    if (try cur.opt_f64("standing_height_ratio")) is .Ok(.Some(hr)) {
+        if hr > 0.05 && hr <= 0.6 { m.standing_height_ratio = hr }
+    }
+    if (try cur.opt_f64("airborne_height_ratio")) is .Ok(.Some(hr)) {
+        if hr > 0.05 && hr <= 0.6 { m.airborne_height_ratio = hr }
+    }
+    if (try cur.opt_u64("max_height")) is .Ok(.Some(v)) { m.max_height = v.to_u32() }
+
+    // Apply v1 top-level `<state>_ms` keys
+    for st in kitsu_core.State.all() {
+        let idx = st.index()
+        let key_ms = if st == .Idle { "idle_static_ms" } else { "${st.name()}_ms" }
+        let meta = m.per_state[idx]
+        meta.fps = m.fps
+        if (try cur.opt_u64(key_ms)) is .Ok(.Some(ms)) {
+            if ms >= 40 && ms <= 5000 { meta.duration_ms = ms.to_u32() }
+        } else if st == .Idle {
+            if (try cur.opt_u64("idle_ms")) is .Ok(.Some(ms)) {
+                if ms >= 40 && ms <= 5000 { meta.duration_ms = ms.to_u32() }
+            }
+        }
+        m.per_state[idx] = meta
+    }
+
+    // Apply v2 `states` object per-state metadata
+    if (try cur.opt_field("states")) is .Ok(.Some(states_cur)) {
+        for st in kitsu_core.State.all() {
+            let idx = st.index()
+            if (try states_cur.opt_field(st.name())) is .Ok(.Some(sc)) {
+                let meta = m.per_state[idx]
+                if (try sc.opt_u64("duration_ms")) is .Ok(.Some(v)) {
+                    if v >= 40 && v <= 5000 { meta.duration_ms = v.to_u32() }
+                }
+                if (try sc.opt_u64("fps")) is .Ok(.Some(v)) {
+                    if v >= 5 && v <= 60 { meta.fps = v.to_u32() }
+                }
+                if (try sc.opt_str("pose_kind")) is .Ok(.Some(pk)) {
+                    meta.pose_kind = kitsu_core.PoseKind.parse(pk)
+                }
+                if (try sc.opt_f64("height_ratio")) is .Ok(.Some(hr)) {
+                    if hr > 0.1 && hr <= 2.0 { meta.height_ratio = hr }
+                }
+                if (try sc.opt_f64("relative_scale")) is .Ok(.Some(rs)) {
+                    if rs > 0.1 && rs <= 2.0 { meta.relative_scale = rs }
+                }
+                if (try sc.opt_u64("width")) is .Ok(.Some(wv)) {
+                    if wv > 0 && wv <= 2048 { meta.width = wv.to_u32() }
+                }
+                if (try sc.opt_u64("height")) is .Ok(.Some(hv)) {
+                    if hv > 0 && hv <= 2048 { meta.height = hv.to_u32() }
+                }
+                if (try sc.opt_u64("baseline_y")) is .Ok(.Some(by)) {
+                    if by > 0 && by <= 1024 { meta.baseline_y = by.to_u32() }
+                }
+                if (try sc.opt_u64("target_height_px")) is .Ok(.Some(th)) {
+                    if th >= 64 && th <= 512 { meta.target_height_px = th.to_u32() }
+                }
+                m.per_state[idx] = meta
+            }
+        }
+    }
+
+    m
+}
+
+pub fn load_anim_manifest(states_dir: str) -> AnimManifest needs { std.sys.Fs } {
+    let path = std.path.join(states_dir, "anim.json")
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    if text_opt is .Some(text) {
+        parse_anim_manifest_json(text)
+    } else {
+        AnimManifest.default()
+    }
+}
+
+/// Legacy v3 fallback primary filename for states that existed in v3.
+pub fn legacy_v3_primary_name(st: kitsu_core.State) -> Option<str> {
+    match st {
+        .Idle => .Some("4_static.png"),
+        .Music => .Some("1_music.png"),
+        .Video => .Some("2_video.png"),
+        .Coding => .Some("7_coding.png"),
+        .MusicCoding => .Some("6_music_coding.png"),
+        .CollabLaptop => .Some("5_1_collab_laptop.png"),
+        .CollabPhone => .Some("5_2_collab_phone.png"),
+        .CollabBook => .Some("5_3_collab_book.png"),
+        .Dragged => .Some("dragged.png"),
+        .Falling => .Some("falling.png"),
+        .Walking => .Some("walking.png"),
+        _ => .None,
+    }
+}
+
+pub fn legacy_v3_blink_name(st: kitsu_core.State) -> Option<str> {
+    match st {
+        .Idle => .Some("4_1_static_blink.png"),
+        .Music => .Some("1_1_music_blink.png"),
+        .Video => .Some("2_1_video_blink.png"),
+        .Coding => .Some("7_1_coding_blink.png"),
+        .MusicCoding => .Some("6_1_music_coding_blink.png"),
+        _ => .None,
+    }
+}
+
+pub fn legacy_v3_talking_name(st: kitsu_core.State) -> Option<str> {
+    match st {
+        .Idle => .Some("4_2_static_talking.png"),
+        .Music => .Some("1_2_music_talking.png"),
+        .Video => .Some("2_2_video_talking.png"),
+        .Coding => .Some("7_2_coding_talking.png"),
+        .MusicCoding => .Some("6_2_music_coding_talking.png"),
+        _ => .None,
+    }
+}
+
+priv fn load_state_sequence(states_dir: str, st: kitsu_core.State, meta: StateAnimMeta) -> AnimSeq needs { std.sys.Fs } {
+    let name = st.name()
+    let frames: Vec<AnimFrame> = []
+
+    // 1. Multi-frame canonical sequence: <state>_0.png .. <state>_3.png (up to MAX_ANIM_FRAMES)
+    for idx in 0..MAX_ANIM_FRAMES {
+        let p = std.path.join(states_dir, "${name}_${idx}.png")
+        if load_argb_frame(p) is .Some(fr) {
+            frames.push(move fr)
+        } else if idx >= 4 {
+            break
+        }
+    }
+
+    // 2. Single canonical file: <state>.png
+    if frames.is_empty() {
+        let single_p = std.path.join(states_dir, "${name}.png")
+        if load_argb_frame(single_p) is .Some(fr) {
+            frames.push(move fr)
+        }
+    }
+
+    // 3. v3 fallback filename (1_music.png, 4_static.png, etc.)
+    if frames.is_empty() {
+        if legacy_v3_primary_name(st) is .Some(v3name) {
+            let v3_p = std.path.join(states_dir, v3name)
+            if load_argb_frame(v3_p) is .Some(fr) {
+                frames.push(move fr)
+            }
+        }
+    }
+
+    // Blink overlay: <state>_blink.png -> v3 fallback
+    let blink: Option<AnimFrame> = load_argb_frame(std.path.join(states_dir, "${name}_blink.png"))
+    if blink.is_none() {
+        if legacy_v3_blink_name(st) is .Some(v3b) {
+            blink = load_argb_frame(std.path.join(states_dir, v3b))
+        }
+    }
+
+    // Talking overlay: <state>_talking.png -> v3 fallback
+    let talking: Option<AnimFrame> = load_argb_frame(std.path.join(states_dir, "${name}_talking.png"))
+    if talking.is_none() {
+        if legacy_v3_talking_name(st) is .Some(v3t) {
+            talking = load_argb_frame(std.path.join(states_dir, v3t))
+        }
+    }
+
+    let has_custom = !frames.is_empty()
+    AnimSeq {
+        state: st,
+        frames: frames,
+        blink: blink,
+        talking: talking,
+        meta: meta,
+        has_custom_frames: has_custom,
+    }
+}
+
+/// Generate a procedural circular fallback widget sprite if PNG is missing.
+pub fn make_fallback_widget_sprite(size: u32, accent: kitsu_core.Rgb) -> AnimFrame {
+    let pixels: Vec<u32> = Vec.filled(size.to_u64() * size.to_u64(), 0u32)
+    let cx = size.to_f64() * 0.5
+    let cy = size.to_f64() * 0.5
+    let radius = size.to_f64() * 0.44
+    let inner_r = radius - 3.5
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x.to_f64() + 0.5 - cx
+            let dy = y.to_f64() + 0.5 - cy
+            let d = std.f64.sqrt(dx * dx + dy * dy)
+            let idx = y.to_u64() * size.to_u64() + x.to_u64()
+            if d <= inner_r {
+                pixels[idx] = premul_argb8888(26u8, 28u8, 34u8, 245u8)
+            } else if d <= radius {
+                pixels[idx] = premul_argb8888(accent.r, accent.g, accent.b, 255u8)
+            } else if d <= radius + 1.0 {
+                let a = clamp_u8_f64((radius + 1.0 - d) * 255.0)
+                pixels[idx] = premul_argb8888(accent.r, accent.g, accent.b, a)
+            }
+        }
+    }
+    AnimFrame { w: size, h: size, pixels: pixels }
+}
+
+priv fn load_widget_slot(sprites_dir: str, name: str, size: u32, fallback_accent: kitsu_core.Rgb) -> AnimFrame needs { std.sys.Fs } {
+    let p = std.path.join(sprites_dir, "$name.png")
+    if fs_file_exists(p) {
+        if (try decode_image_file(p)) is .Ok(img) {
+            // Preserve aspect ratio for tightly trimmed non-square sprites (never stretch!).
+            let max_dim = if img.w > img.h { img.w } else { img.h }
+            let scaled = if max_dim == 0 || (img.w == size && img.h == size) || max_dim <= size {
+                img
+            } else {
+                let nw = std.num.max(1u32, (img.w.to_f64() * size.to_f64() / max_dim.to_f64() + 0.5).to_u32())
+                let nh = std.num.max(1u32, (img.h.to_f64() * size.to_f64() / max_dim.to_f64() + 0.5).to_u32())
+                resize_rgba(img, nw, nh)
+            }
+            return rgba_image_to_argb_frame(scaled)
+        }
+    }
+    make_fallback_widget_sprite(size, fallback_accent)
+}
+
+/// Load compact `112px` and `160px` widget sprites from `sprites_dir`.
+pub fn load_widget_sprites(sprites_dir: str) -> WidgetSprites needs { std.sys.Fs } {
+    let idle_c = kitsu_core.State.Idle.accent_rgb()
+    let hover_c = kitsu_core.State.Browsing.accent_rgb()
+    let music_c = kitsu_core.State.Music.accent_rgb()
+    let chat_c = kitsu_core.State.Coding.accent_rgb()
+    let gram_c = kitsu_core.State.Writing.accent_rgb()
+    let err_c = kitsu_core.State.Error.accent_rgb()
+    let hap_c = kitsu_core.State.Happy.accent_rgb()
+
+    WidgetSprites {
+        idle_112: load_widget_slot(sprites_dir, "idle", WIDGET_SPRITE_112, idle_c),
+        hover_112: load_widget_slot(sprites_dir, "hover", WIDGET_SPRITE_112, hover_c),
+        music_112: load_widget_slot(sprites_dir, "music", WIDGET_SPRITE_112, music_c),
+        chatting_112: load_widget_slot(sprites_dir, "chatting", WIDGET_SPRITE_112, chat_c),
+        grammar_112: load_widget_slot(sprites_dir, "grammar", WIDGET_SPRITE_112, gram_c),
+        error_112: load_widget_slot(sprites_dir, "error", WIDGET_SPRITE_112, err_c),
+        happy_112: load_widget_slot(sprites_dir, "happy", WIDGET_SPRITE_112, hap_c),
+        idle_160: load_widget_slot(sprites_dir, "idle", WIDGET_SPRITE_160, idle_c),
+        hover_160: load_widget_slot(sprites_dir, "hover", WIDGET_SPRITE_160, hover_c),
+        music_160: load_widget_slot(sprites_dir, "music", WIDGET_SPRITE_160, music_c),
+        chatting_160: load_widget_slot(sprites_dir, "chatting", WIDGET_SPRITE_160, chat_c),
+        grammar_160: load_widget_slot(sprites_dir, "grammar", WIDGET_SPRITE_160, gram_c),
+        error_160: load_widget_slot(sprites_dir, "error", WIDGET_SPRITE_160, err_c),
+        happy_160: load_widget_slot(sprites_dir, "happy", WIDGET_SPRITE_160, hap_c),
+    }
+}
+
+/// Load all 20 Flow states, `anim.json` v2 metadata, and compact `112px`/`160px` widget sprites.
+pub fn load_assets_from_dirs(states_dir: str, sprites_dir: str) -> Assets needs { std.sys.Fs } {
+    let manifest = load_anim_manifest(states_dir)
+    let seqs: Vec<AnimSeq> = Vec.with_capacity(kitsu_core.STATE_COUNT)
+    for st in kitsu_core.State.all() {
+        let meta = manifest.meta_for(st)
+        seqs.push(load_state_sequence(states_dir, st, meta))
+    }
+    let global_blink = load_argb_frame(std.path.join(states_dir, "blink.png"))
+    let widget = load_widget_sprites(sprites_dir)
+
+    Assets {
+        states: seqs,
+        global_blink: global_blink,
+        widget: widget,
+        manifest: manifest,
+        states_dir: states_dir.clone(),
+        sprites_dir: sprites_dir.clone(),
+    }
+}
+
+/// Load all assets using `Config` + environment directory resolution.
+pub fn load_assets(base_dir: str, cfg: kitsu_core.Config) -> Assets needs { std.sys.Env, std.sys.Fs } {
+    let states_dir = resolve_states_dir(base_dir, cfg.assistant_dir)
+    let sprites_dir = std.path.join(std.path.join(base_dir, "assets"), "sprites")
+    load_assets_from_dirs(states_dir, sprites_dir)
+}
+
+/// Borrow the active premultiplied ARGB8888 frame for `state` at `anim_time_ms` (handling blink, talking, and Idle fallback).
+pub fn Assets.frame_for(
+    a: Assets,
+    st: kitsu_core.State,
+    anim_time_ms: u64,
+    overlay: FrameOverlay = .Normal,
+) -> Option<view AnimFrame> from { a } {
+    let idx = st.index()
+    if idx < a.states.len() {
+        if overlay == .Talking {
+            match a.states[idx].talking {
+                .Some(tf) => return .Some(tf),
+                .None => {},
+            }
+        } else if overlay == .Blink {
+            match a.states[idx].blink {
+                .Some(bf) => return .Some(bf),
+                .None => {},
+            }
+            match a.global_blink {
+                .Some(gb) => return .Some(gb),
+                .None => {},
+            }
+        }
+        if !a.states[idx].frames.is_empty() {
+            let dur = if a.states[idx].meta.duration_ms > 0 { a.states[idx].meta.duration_ms.to_u64() } else { 250u64 }
+            let fi = (anim_time_ms / dur) % a.states[idx].frames.len()
+            return a.states[idx].frames.get_view(fi)
+        }
+    }
+    // Fallback to Idle frame if a state PNG is absent
+    if st != .Idle && !a.states.is_empty() {
+        if !a.states[0].frames.is_empty() {
+            return a.states[0].frames.get_view(0)
+        }
+    }
+    .None
+}
+
+/// Borrow the `112px` compact widget sprite corresponding to a Flow state.
+pub fn Assets.widget_sprite_112(a: Assets, st: kitsu_core.State, is_talking: bool) -> view AnimFrame from { a } {
+    if is_talking {
+        return a.widget.chatting_112
+    }
+    match st {
+        .Music | .MusicCoding => a.widget.music_112,
+        .Writing => a.widget.grammar_112,
+        .Error => a.widget.error_112,
+        .Happy | .Surprised => a.widget.happy_112,
+        .Dragged | .Falling | .Walking => a.widget.hover_112,
+        _ => a.widget.idle_112,
+    }
+}
+
+/// Borrow the `160px` HiDPI compact widget sprite corresponding to a Flow state.
+pub fn Assets.widget_sprite_160(a: Assets, st: kitsu_core.State, is_talking: bool) -> view AnimFrame from { a } {
+    if is_talking {
+        return a.widget.chatting_160
+    }
+    match st {
+        .Music | .MusicCoding => a.widget.music_160,
+        .Writing => a.widget.grammar_160,
+        .Error => a.widget.error_160,
+        .Happy | .Surprised => a.widget.happy_160,
+        .Dragged | .Falling | .Walking => a.widget.hover_160,
+        _ => a.widget.idle_160,
+    }
+}
+
+/// Count how many of the 20 states have at least one loaded frame.
+pub fn Assets.loaded_state_count(a: Assets) -> u32 {
+    let n: u32 = 0
+    for seq in a.states {
+        if !seq.frames.is_empty() {
+            n = n + 1
+        }
+    }
+    n
+}

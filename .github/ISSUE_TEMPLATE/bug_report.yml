@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Kitsu v4
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. Please provide accurate environment details so we can reproduce it.
+
+  - type: input
+    id: version
+    attributes:
+      label: Kitsu Version & Commit
+      description: Output of `kitsu --version` or git commit SHA
+      placeholder: "v4.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: os_compositor
+    attributes:
+      label: OS & Wayland Compositor / Desktop
+      description: Distribution, kernel, and compositor (e.g. Pop!_OS COSMIC, Sway, Hyprland, GNOME)
+      placeholder: "Ubuntu 24.04 / COSMIC Wayland"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: runtime_mode
+    attributes:
+      label: Component / Mode
+      options:
+        - "Unified Blood Engine (bin/kitsu)"
+        - "Wayland Layer-Shell / Rendering"
+        - "llama-server / Local AI (LFM3-1.7B)"
+        - "Telemetry / Synced LRC Lyrics"
+        - "Sprites / Flow States"
+        - "Packaging / Build"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands or actions to trigger the issue.
+      placeholder: |
+        1. Run `./bin/kitsu`
+        2. Trigger state ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Output
+      description: Output from `blood check`, terminal logs, or `journalctl --user -u kitsu`.
+      render: shell

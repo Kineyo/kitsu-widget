@@ -1,0 +1,16 @@
+Package {
+    name: "kitsu_ai"
+    version: "4.0.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "kitsu_core", caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["kitsu_proc_*"]
+        linux: Link {
+            c_sources: ["ffi/proc_shim.c"]
+        }
+    }
+}

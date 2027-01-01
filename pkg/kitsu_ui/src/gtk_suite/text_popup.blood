@@ -1,0 +1,80 @@
+namespace kitsu_ui.gtk_suite.text_popup
+
+// Global Text-Selection Writing Skills Popup (7 writing actions):
+//   1. grammar   - Corregir gramatica
+//   2. rewrite   - Reescribir mejor
+//   3. summarize - Resumir
+//   4. translate - Traducir ES/EN
+//   5. explain   - Explicar
+//   6. formal    - Tono formal
+//   7. casual    - Tono casual
+// Zero emojis, zero placeholder text.
+
+pub struct TextPopup {
+    enabled: bool = true
+    visible: bool = false
+    selected_text: str = ""
+}
+
+pub fn TextPopup.new(enabled: bool = true) -> TextPopup {
+    TextPopup { enabled: enabled }
+}
+
+pub fn all_writing_actions() -> Vec<str> {
+    ["grammar", "rewrite", "summarize", "translate", "explain", "formal", "casual"]
+}
+
+pub fn action_title(action: str) -> str {
+    match kitsu_core.ascii_lower(action.trim()) {
+        "grammar" | "spelling" => "Correccion gramatical",
+        "rewrite" | "humanize" => "Reescritura mejorada",
+        "summarize" => "Resumen",
+        "translate" => "Traduccion",
+        "explain" | "simplify" => "Explicacion",
+        "formal" | "formalize" => "Tono formal",
+        "casual" | "expand" => "Tono casual",
+        _ => "Resultado de escritura",
+    }
+}
+
+pub fn TextPopup.set_enabled(mut p: TextPopup, enabled: bool) needs { kitsu_ui.NativeUi } {
+    p.enabled = enabled
+    kitsu_ui.NativeUi.gtk_popup_set_enabled(if enabled { 1 } else { 0 })
+    if !enabled && p.visible {
+        p.hide()
+    }
+}
+
+pub fn TextPopup.on_selection(mut p: TextPopup, text: str, x: i32, y: i32) needs { kitsu_ui.NativeUi } {
+    if !p.enabled {
+        return
+    }
+    let clean = text.trim()
+    if clean.len() < 3 {
+        return
+    }
+    p.selected_text = clean.clone()
+    p.visible = true
+    kitsu_ui.NativeUi.gtk_popup_show_menu(x, y)
+}
+
+pub fn TextPopup.show_result(mut p: TextPopup, action: str, result_text: str) needs { kitsu_ui.NativeUi } {
+    p.visible = true
+    let title = action_title(action)
+    let bt = kitsu_ui.str_bytes(title)
+    let br = kitsu_ui.str_bytes(result_text)
+    kitsu_ui.NativeUi.gtk_popup_show_result(bt.view_of(), br.view_of())
+}
+
+pub fn TextPopup.hide(mut p: TextPopup) needs { kitsu_ui.NativeUi } {
+    p.visible = false
+    kitsu_ui.NativeUi.gtk_popup_hide()
+}
+
+test "text_popup covers all 7 writing actions" {
+    let acts = all_writing_actions()
+    assert acts.len() == 7
+    assert action_title("grammar") == "Correccion gramatical"
+    assert action_title("formal") == "Tono formal"
+    assert action_title("casual") == "Tono casual"
+}

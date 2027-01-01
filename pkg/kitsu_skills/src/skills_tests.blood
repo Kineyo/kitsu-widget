@@ -1,0 +1,113 @@
+namespace kitsu_skills
+
+test "writing sub-skills cover all 7 actions and call AI client" {
+    let all = all_writing_actions()
+    assert all.len() == 7
+    assert get_writing_action("formalize") is .Some(_)
+    assert get_writing_action("spelling") is .Some(_)
+    assert get_writing_action("expand") is .Some(_)
+    assert get_writing_action("summarize") is .Some(_)
+    assert get_writing_action("humanize") is .Some(_)
+    assert get_writing_action("simplify") is .Some(_)
+    assert get_writing_action("grammar") is .Some(_)
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/chat/completions" },
+            200,
+            "{\"choices\":[{\"message\":{\"content\":\"Texto corregido.\"}}]}",
+        ))
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed } {
+        let cfg = kitsu_core.Config.default()
+        let sec = kitsu_core.Secrets.default()
+        let (ok, out) = transform_writing("grammar", "hola munod", cfg, sec)
+        assert ok == true
+        assert out == "Texto corregido."
+
+        cfg.skills.skill_grammar = false
+        let (ok_dis, _) = transform_writing("grammar", "hola", cfg, sec)
+        assert ok_dis == false
+    }
+}
+
+test "bash disabled by default and app_launch sanitizes unsafe names" {
+    let flags = kitsu_core.SkillFlags.default()
+    assert flags.bash == false
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        let (ok, msg) = run_bash("id", flags)
+        assert ok == false
+        assert msg.contains("desactivada")
+    }
+    assert sanitize_app_name("spotify; rm -rf /") == "spotifyrm-rf"
+    assert app_launch_candidates("spotify").len() == 2
+}
+
+test "web_search and openclaw_gateway work with http.Client.Stub" {
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/" },
+            200,
+            "{\"AbstractText\":\"Blood is a systems language.\",\"AbstractURL\":\"https://example.org\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/health" },
+            200,
+            "{\"status\":\"ok\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/api/v1/message" },
+            200,
+            "{\"reply\":\"recibido\"}",
+        ))
+    provide { http.Client.Stub(move stub) } {
+        let (ok_w, out_w) = run_web_search("blood")
+        assert ok_w == true
+        assert out_w.contains("Blood is a systems language.")
+
+        let (ok_g, out_g) = run_openclaw_gateway("status", "", "http://127.0.0.1:18789")
+        assert ok_g == true
+        assert out_g.contains("Conectado")
+
+        let (ok_s, out_s) = run_openclaw_gateway("send", "ping", "http://127.0.0.1:18789")
+        assert ok_s == true
+        assert out_s.contains("recibido")
+    }
+}
+
+test "agent detects tool calls and handles slash commands" {
+    let c1 = detect_tool_call("Voy a buscar:\n```tool:web_search\n{\"query\": \"kitsu\"}\n```")
+    assert c1 is .Some(_)
+
+    let c2 = detect_tool_call("```tool\n{\"tool\":\"system_info\"}\n```")
+    assert c2 is .Some(_)
+
+    let c3 = detect_tool_call("{\"tool\":\"notify\",\"args\":{\"title\":\"hi\"}}")
+    assert c3 is .Some(_)
+
+    let prompt = get_system_prompt(kitsu_core.SkillFlags.default())
+    assert prompt.contains("OpenClaw")
+    assert prompt.contains("system_info")
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/health" },
+            200,
+            "{\"status\":\"ok\"}",
+        ))
+    provide { http.Client.Stub(move stub), std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Env.Test } {
+        let cfg = kitsu_core.Config.default()
+        assert handle_slash_command("/help", cfg) is .Reply(_)
+        assert handle_slash_command("/ayuda", cfg) is .Reply(_)
+        assert handle_slash_command("/skills", cfg) is .Reply(_)
+        assert handle_slash_command("/clear", cfg) is .ClearChat
+        assert handle_slash_command("/bubble", cfg) is .BubbleFact
+        assert handle_slash_command("/model qwen3", cfg) is .ModelChanged { .. }
+        assert handle_slash_command("/gateway", cfg) is .Reply(_)
+        assert handle_slash_command("hola kitsu", cfg) is .NotSlash
+    }
+}

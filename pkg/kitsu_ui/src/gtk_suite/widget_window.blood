@@ -1,0 +1,322 @@
+namespace kitsu_ui.gtk_suite.widget_window
+
+// Transparent GTK3 Character / Widget Suite Controller
+// Integrates:
+//   - gtk-layer-shell-0 on Wayland with automatic X11 fallback
+//   - Constant 512x512 scale via renderer2d (identical head size seated/standing/airborne)
+//   - Physics lift/fall/walk-back via kitsu_core.PhysicsState
+//   - Mouse bindings:
+//       Double-click left -> Chat & Settings Panel
+//       Middle-click      -> MPRIS2 Mini-Player
+//       Right-click       -> AI Telemetry Bubble
+//       Shift+Right-click -> Toggle Widget / Assistant mode
+//   - Synced LRC Lyrics bubble, Telemetry Data Bubbles, Global Text-Selection Popup,
+//     Optional Radial Launcher, and Theme Manager.
+// Strictly zero placeholder text, zero emojis.
+
+pub const EVT_WIDGET_PRESS: i32 = 1
+pub const EVT_WIDGET_RELEASE: i32 = 2
+pub const EVT_WIDGET_DRAG: i32 = 3
+pub const EVT_WIDGET_DBLCLICK: i32 = 4
+pub const EVT_WIDGET_MIDDLE: i32 = 5
+pub const EVT_WIDGET_RIGHT: i32 = 6
+pub const EVT_WIDGET_SHIFT_R: i32 = 7
+pub const EVT_CHAT_SEND: i32 = 8
+pub const EVT_CHAT_CLEAR: i32 = 9
+pub const EVT_PROVIDER_TOGGLE: i32 = 10
+pub const EVT_API_KEY_SAVE: i32 = 11
+pub const EVT_THEME_SELECT: i32 = 12
+pub const EVT_DARK_TOGGLE: i32 = 13
+pub const EVT_CORNERS_TOGGLE: i32 = 14
+pub const EVT_MODE_TOGGLE: i32 = 15
+pub const EVT_AVATAR_PICK: i32 = 16
+pub const EVT_AVATAR_RESET: i32 = 17
+pub const EVT_THEME_DOWNLOAD: i32 = 18
+pub const EVT_SKILL_TOGGLE: i32 = 19
+pub const EVT_MUSIC_SOURCE: i32 = 20
+pub const EVT_LRC_OFFSET: i32 = 21
+pub const EVT_PLAYER_ACTION: i32 = 22
+pub const EVT_BUBBLE_NEXT: i32 = 23
+pub const EVT_BUBBLE_HIDE: i32 = 24
+pub const EVT_LYRICS_HIDE: i32 = 25
+pub const EVT_TEXT_SELECTED: i32 = 26
+pub const EVT_TEXT_ACTION: i32 = 27
+pub const EVT_LAUNCHER_ACTION: i32 = 28
+pub const EVT_SIGNAL: i32 = 29
+pub const EVT_QUIT: i32 = 30
+pub const EVT_THREADS_CHANGE: i32 = 31
+
+@derive(Eq, Show)
+pub enum SuiteAction {
+    None
+    ChatSend(str)
+    ChatClear
+    ProviderToggle
+    ApiKeySave(str)
+    ThemeSelect(str)
+    DarkToggle
+    CornersToggle
+    ModeToggle
+    AvatarPick(str)
+    AvatarReset
+    ThemeDownload(str)
+    SkillToggle { name: str, enabled: bool }
+    MusicSource(str)
+    LrcOffsetDelta(i32)
+    ThreadsChange(u32)
+    PlayerAction(str)
+    RequestTelemetryBubble
+    TextAction { action: str, text: str }
+    LauncherAction(str)
+    Signal(i32)
+    Quit
+}
+
+pub struct GtkSuite {
+    initialized: bool = false
+    layer_shell: bool = false
+    screen_w: i32 = 1920
+    screen_h: i32 = 1080
+    wx: i32 = 1600
+    wy: i32 = 760
+    ww: i32 = 260
+    wh: i32 = 280
+    mode: kitsu_core.DisplayMode = .Assistant
+    theme: kitsu_ui.gtk_suite.theme_manager.ThemeState = kitsu_ui.gtk_suite.theme_manager.ThemeState.default()
+    chat: kitsu_ui.gtk_suite.chat_panel.ChatPanel = kitsu_ui.gtk_suite.chat_panel.ChatPanel.new()
+    player: kitsu_ui.gtk_suite.player_window.PlayerWindow = kitsu_ui.gtk_suite.player_window.PlayerWindow.new()
+    lyrics: kitsu_ui.gtk_suite.lyrics_bubble.LyricsBubble = kitsu_ui.gtk_suite.lyrics_bubble.LyricsBubble.new()
+    bubble: kitsu_ui.gtk_suite.bubbles.DataBubble = kitsu_ui.gtk_suite.bubbles.DataBubble.new()
+    popup: kitsu_ui.gtk_suite.text_popup.TextPopup = kitsu_ui.gtk_suite.text_popup.TextPopup {}
+    launcher: kitsu_ui.gtk_suite.launcher.RadialLauncher = kitsu_ui.gtk_suite.launcher.RadialLauncher.new()
+    frame_buf: Vec<u32> = []
+    last_sprite_rect: kitsu_ui.renderer2d.Rect = kitsu_ui.renderer2d.Rect {}
+}
+
+pub fn dims_for_mode(mode: kitsu_core.DisplayMode, screen_h: i32 = 1080) -> (i32, i32) {
+    kitsu_ui.renderer2d.gtk_char_dims(mode, screen_h)
+}
+
+pub fn GtkSuite.start(
+    base_dir: str,
+    cfg: kitsu_core.Config,
+) -> Option<GtkSuite> needs { std.sys.Env, std.sys.Fs, kitsu_ui.NativeUi } {
+    if kitsu_ui.NativeUi.gtk_init() == 0 {
+        return .None
+    }
+    let sw: i32 = 1920
+    let sh: i32 = 1080
+    kitsu_ui.NativeUi.gtk_screen_size(mut sw, mut sh)
+    let (ww, wh) = dims_for_mode(cfg.display_mode, sh)
+    let wx = std.num.max(8, sw - ww - 16)
+    let wy = std.num.max(8, sh - wh - 40)
+
+    let suite = GtkSuite {
+        initialized: true,
+        layer_shell: kitsu_ui.NativeUi.gtk_is_layer_shell_supported() != 0,
+        screen_w: sw,
+        screen_h: sh,
+        wx: wx,
+        wy: wy,
+        ww: ww,
+        wh: wh,
+        mode: cfg.display_mode,
+        frame_buf: Vec.filled((ww * wh).to_u64(), 0u32),
+    }
+
+    let dark = cfg.theme_mode != "light"
+    let _ = kitsu_ui.gtk_suite.theme_manager.apply_theme(
+        mut suite.theme,
+        base_dir,
+        cfg.theme,
+        kitsu_ui.gtk_suite.theme_manager.ThemeAppearance { dark_mode: dark, rounded_corners: cfg.rounded_corners },
+    )
+    suite.chat.header = suite.theme.chat_header.clone()
+    suite.chat.provider_label = if cfg.inference_provider == "cloud" { "Cloud API" } else { "Local (llama.cpp)" }
+    suite.player.lyrics_on = cfg.skills.lyrics
+    suite.player.lrc_offset_ms = cfg.lyrics_offset_ms
+    suite.popup.set_enabled(cfg.skills.global_text_menu)
+
+    let _ = kitsu_ui.NativeUi.gtk_widget_create(ww, wh, wx, wy)
+    .Some(suite)
+}
+
+pub fn GtkSuite.apply_mode(mut s: GtkSuite, mode: kitsu_core.DisplayMode) needs { kitsu_ui.NativeUi } {
+    s.mode = mode
+    let (nw, nh) = dims_for_mode(mode, s.screen_h)
+    s.ww = nw
+    s.wh = nh
+    s.wx = std.num.clamp(s.wx, 8, std.num.max(8, s.screen_w - nw - 8))
+    s.wy = std.num.clamp(s.wy, 8, std.num.max(8, s.screen_h - nh - 20))
+    s.frame_buf = Vec.filled((nw * nh).to_u64(), 0u32)
+    kitsu_ui.NativeUi.gtk_widget_move_resize(s.wx, s.wy, nw, nh)
+    s.reposition_docked()
+}
+
+pub fn GtkSuite.move_to(mut s: GtkSuite, x: i32, y: i32) needs { kitsu_ui.NativeUi } {
+    s.wx = std.num.clamp(x, 0, std.num.max(0, s.screen_w - s.ww))
+    s.wy = std.num.clamp(y, 0, std.num.max(0, s.screen_h - s.wh))
+    kitsu_ui.NativeUi.gtk_widget_move_resize(s.wx, s.wy, s.ww, s.wh)
+    s.reposition_docked()
+}
+
+pub fn GtkSuite.char_screen_rect(s: GtkSuite) -> (i32, i32, i32, i32) {
+    let r = s.last_sprite_rect
+    if r.w > 0 && r.h > 0 {
+        (s.wx + r.x, s.wy + r.y, r.w, r.h)
+    } else {
+        (s.wx, s.wy, s.ww, s.wh)
+    }
+}
+
+pub fn GtkSuite.reposition_docked(mut s: GtkSuite) needs { kitsu_ui.NativeUi } {
+    let (cx, cy, cw, ch) = s.char_screen_rect()
+    s.lyrics.reposition(cx, cy, cw, ch, s.screen_w, s.screen_h)
+    s.bubble.reposition(cx, cy, cw, ch, s.screen_w, s.screen_h)
+    s.player.reposition(s.wx, s.wy, s.ww, s.screen_w, s.screen_h)
+    s.chat.reposition(s.wx, s.wy, s.ww, s.screen_w, s.screen_h)
+}
+
+/// Render current state into the transparent GTK3 character window with constant 512x512 scale.
+pub fn GtkSuite.present_character(
+    mut s: GtkSuite,
+    state: kitsu_core.State,
+    src_pixels: [u32],
+    src_w: i32,
+    src_h: i32,
+    anim_time_ms: u64,
+    is_talking: bool,
+    extra_lift_y: f64,
+) needs { kitsu_ui.NativeUi } {
+    let needed = (s.ww * s.wh).to_u64()
+    if s.frame_buf.len() != needed {
+        s.frame_buf = Vec.filled(needed, 0u32)
+    }
+    let target_h = kitsu_ui.renderer2d.compute_standing_target_h(s.screen_h)
+    let out = kitsu_ui.renderer2d.compose_frame(
+        mut s.frame_buf,
+        s.ww,
+        s.wh,
+        s.mode,
+        state,
+        src_pixels,
+        src_w,
+        src_h,
+        anim_time_ms,
+        is_talking,
+        extra_lift_y,
+        target_h,
+        "",
+        "",
+    )
+    let sr_changed = out.sprite_rect.x != s.last_sprite_rect.x ||
+                     out.sprite_rect.y != s.last_sprite_rect.y ||
+                     out.sprite_rect.w != s.last_sprite_rect.w ||
+                     out.sprite_rect.h != s.last_sprite_rect.h
+    s.last_sprite_rect = out.sprite_rect
+    kitsu_ui.NativeUi.gtk_widget_set_input_rect(
+        out.sprite_rect.x, out.sprite_rect.y, out.sprite_rect.w, out.sprite_rect.h,
+    )
+    if sr_changed && (s.bubble.visible || s.lyrics.visible) {
+        s.reposition_docked()
+    }
+    let _ = kitsu_ui.NativeUi.gtk_widget_present(s.frame_buf.view_of(), s.ww, s.wh)
+}
+
+pub fn GtkSuite.pump_once(s: GtkSuite) -> bool needs { kitsu_ui.NativeUi } {
+    let _ = s.initialized
+    kitsu_ui.NativeUi.gtk_iteration(0) != 0
+}
+
+pub fn GtkSuite.poll_action(
+    mut s: GtkSuite,
+    mut physics: kitsu_core.PhysicsState,
+    now_ms: u64,
+) -> SuiteAction needs { kitsu_ui.NativeUi } {
+    let ev = kitsu_ui.GtkEvent {}
+    let pbuf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let plen = std.ffi.CSize.from_u64(0u64)
+    let got = kitsu_ui.NativeUi.gtk_poll_event(mut ev, mut pbuf.items.slice_mut(0u64, 2048u64), mut plen)
+    if got == 0 {
+        return .None
+    }
+    let n = plen.to_u64()
+    let payload = if n > 0 {
+        match try std.text.from_utf8_slice(pbuf.slice(0u64, n).view_of()) {
+            .Ok(txt) => txt,
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+
+    match ev.kind {
+        1 => {
+            physics.on_press(now_ms)
+            .None
+        },
+        2 => {
+            s.wx = ev.a
+            s.wy = ev.b
+            let mr = std.num.max(0, s.screen_w - s.ww - s.wx)
+            let mb = std.num.max(0, s.screen_h - s.wh - s.wy)
+            physics.on_drag_margins(mr, mb)
+            physics.on_release(now_ms)
+            s.reposition_docked()
+            .None
+        },
+        3 => {
+            s.wx = ev.a
+            s.wy = ev.b
+            let mr = std.num.max(0, s.screen_w - s.ww - s.wx)
+            let mb = std.num.max(0, s.screen_h - s.wh - s.wy)
+            physics.on_drag_margins(mr, mb)
+            s.reposition_docked()
+            .None
+        },
+        4 => {
+            s.chat.toggle(s.wx, s.wy, s.ww, s.screen_w, s.screen_h, s.theme.dark_mode)
+            .None
+        },
+        5 => {
+            s.player.toggle(s.wx, s.wy, s.ww, s.screen_w, s.screen_h)
+            .None
+        },
+        6 => .RequestTelemetryBubble,
+        7 => .ModeToggle,
+        8 => .ChatSend(payload),
+        9 => .ChatClear,
+        10 => .ProviderToggle,
+        11 => .ApiKeySave(payload),
+        12 => .ThemeSelect(payload),
+        13 => .DarkToggle,
+        14 => .CornersToggle,
+        15 => .ModeToggle,
+        16 => .AvatarPick(payload),
+        17 => .AvatarReset,
+        18 => .ThemeDownload(payload),
+        19 => .SkillToggle { name: payload, enabled: ev.a != 0 },
+        20 => .MusicSource(payload),
+        21 => .LrcOffsetDelta(ev.a),
+        22 => .PlayerAction(payload),
+        23 => .RequestTelemetryBubble,
+        24 => {
+            s.bubble.hide()
+            .None
+        },
+        25 => {
+            s.lyrics.hide()
+            .None
+        },
+        26 => {
+            s.popup.on_selection(payload, s.wx - 120, s.wy - 80)
+            .None
+        },
+        27 => .TextAction { action: payload, text: s.popup.selected_text.clone() },
+        28 => .LauncherAction(payload),
+        29 => .Signal(ev.a),
+        30 => .Quit,
+        31 => .ThreadsChange(kitsu_core.clamp_threads(ev.a.to_u32())),
+        _ => .None,
+    }
+}

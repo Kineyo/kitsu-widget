@@ -1,0 +1,198 @@
+namespace kitsu_ui.gtk_suite.chat_panel
+
+// Floating Chat & Live Settings Panel (Markdown/Pango chat, slash commands,
+// tabs: Chat, Local/Cloud Inference + 0600 API keys, Themes/Dark-Light/Corners/Avatar,
+// Skills toggles, Music source & LRC offset).
+// Strictly zero placeholder thinking text, zero emojis.
+
+pub const CHAT_W: i32 = 420
+pub const CHAT_H: i32 = 540
+
+pub struct ChatPanel {
+    visible: bool = false
+    header: str = "KITSU // AI WORKSPACE"
+    provider_label: str = "Local (llama.cpp)"
+    status: str = "Listo"
+    initialized_welcome: bool = false
+}
+
+pub fn ChatPanel.new() -> ChatPanel {
+    ChatPanel {}
+}
+
+pub fn escape_pango(text: str) -> str {
+    text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+}
+
+/// Convert lightweight Markdown (**bold**, `code`, headers, tags) to safe Pango markup.
+pub fn markdown_to_pango(text: str, dark_mode: bool) -> str {
+    let esc = escape_pango(text)
+    let code_bg = if dark_mode { "#1E2235" } else { "#E2E8F0" }
+    let code_fg = if dark_mode { "#93C5FD" } else { "#1D4ED8" }
+    let bold_fg = if dark_mode { "#FFFFFF" } else { "#0F172A" }
+    let tag_user = if dark_mode { "#60A5FA" } else { "#1D4ED8" }
+    let tag_ai = if dark_mode { "#EC5DA3" } else { "#BE185D" }
+    let tag_sys = if dark_mode { "#34D399" } else { "#047857" }
+
+    // Replace inline `code` and **bold** spans safely without regex
+    let out = std.bytes.Bytes.with_capacity(esc.len() + 64u64)
+    let n = esc.len()
+    let i: u64 = 0
+    let in_bold = false
+    let in_code = false
+    while i < n {
+        if i + 1 < n && esc.byte(i) == 42u8 && esc.byte(i + 1) == 42u8 && !in_code {
+            if !in_bold {
+                out.push_str("<span weight=\"bold\" foreground=\"$bold_fg\">")
+                in_bold = true
+            } else {
+                out.push_str("</span>")
+                in_bold = false
+            }
+            i = i + 2
+        } else if esc.byte(i) == 96u8 {
+            if !in_code {
+                out.push_str("<span font_family=\"Monospace\" background=\"$code_bg\" foreground=\"$code_fg\"> ")
+                in_code = true
+            } else {
+                out.push_str(" </span>")
+                in_code = false
+            }
+            i = i + 1
+        } else {
+            out.push_byte(esc.byte(i))
+            i = i + 1
+        }
+    }
+    if in_code {
+        out.push_str(" </span>")
+    }
+    if in_bold {
+        out.push_str("</span>")
+    }
+
+    let rendered = match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => esc,
+    }
+    rendered
+        .replace("[Tu]", "<span weight=\"bold\" foreground=\"$tag_user\">[Tu]</span>")
+        .replace("[Kitsu]", "<span weight=\"bold\" foreground=\"$tag_ai\">[Kitsu]</span>")
+        .replace("[OpenClaw]", "<span weight=\"bold\" foreground=\"$tag_sys\">[OpenClaw]</span>")
+        .replace("[Sistema]", "<span weight=\"bold\" foreground=\"$tag_sys\">[Sistema]</span>")
+}
+
+pub fn compute_position(wx: i32, wy: i32, ww: i32, sw: i32, sh: i32) -> (i32, i32) {
+    let on_right = (wx + ww / 2) >= (sw / 2)
+    let raw_x = if on_right { wx - CHAT_W - 10 } else { wx + ww + 10 }
+    let x = std.num.clamp(raw_x, 8, std.num.max(8, sw - CHAT_W - 8))
+    let raw_y = wy + 20 - CHAT_H / 2
+    let y = std.num.clamp(raw_y, 8, std.num.max(8, sh - CHAT_H - 8))
+    (x, y)
+}
+
+pub fn ChatPanel.toggle(
+    mut p: ChatPanel,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    sw: i32,
+    sh: i32,
+    dark_mode: bool,
+) needs { kitsu_ui.NativeUi } {
+    if p.visible {
+        p.hide()
+    } else {
+        p.show(wx, wy, ww, sw, sh, dark_mode)
+    }
+}
+
+pub fn ChatPanel.show(
+    mut p: ChatPanel,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    sw: i32,
+    sh: i32,
+    dark_mode: bool,
+) needs { kitsu_ui.NativeUi } {
+    let (x, y) = compute_position(wx, wy, ww, sw, sh)
+    p.visible = true
+    p.sync_header()
+    if !p.initialized_welcome {
+        p.initialized_welcome = true
+        p.append_markdown(
+            "**KITSU v4.0.0 WORKSPACE (BLOOD)**\nEscribe una consulta o usa `/help` para comandos de sistema y OpenClaw.\n\n",
+            dark_mode,
+        )
+    }
+    kitsu_ui.NativeUi.gtk_chat_show(x, y)
+}
+
+pub fn ChatPanel.hide(mut p: ChatPanel) needs { kitsu_ui.NativeUi } {
+    p.visible = false
+    kitsu_ui.NativeUi.gtk_chat_hide()
+}
+
+pub fn ChatPanel.reposition(p: ChatPanel, wx: i32, wy: i32, ww: i32, sw: i32, sh: i32) needs { kitsu_ui.NativeUi } {
+    if p.visible {
+        let (x, y) = compute_position(wx, wy, ww, sw, sh)
+        kitsu_ui.NativeUi.gtk_chat_show(x, y)
+    }
+}
+
+pub fn ChatPanel.append_markdown(p: ChatPanel, md: str, dark_mode: bool) needs { kitsu_ui.NativeUi } {
+    let _ = p.visible
+    let markup = markdown_to_pango(md, dark_mode)
+    let bytes = kitsu_ui.str_bytes(markup)
+    kitsu_ui.NativeUi.gtk_chat_append_markup(bytes.view_of())
+}
+
+pub fn ChatPanel.clear(p: ChatPanel, dark_mode: bool) needs { kitsu_ui.NativeUi } {
+    kitsu_ui.NativeUi.gtk_chat_clear()
+    p.append_markdown("**[Historial reiniciado]**\nEscribe un mensaje o usa `/help`.\n\n", dark_mode)
+}
+
+pub fn ChatPanel.sync_header(p: ChatPanel) needs { kitsu_ui.NativeUi } {
+    let bh = kitsu_ui.str_bytes(p.header)
+    let bp = kitsu_ui.str_bytes(p.provider_label)
+    let bs = kitsu_ui.str_bytes(p.status)
+    kitsu_ui.NativeUi.gtk_chat_set_header(bh.view_of(), bp.view_of(), bs.view_of())
+}
+
+pub fn ChatPanel.set_lrc_offset(p: ChatPanel, offset_ms: i32) needs { kitsu_ui.NativeUi } {
+    let _ = p.visible
+    let txt = "Offset LRC: $offset_ms ms"
+    let b = kitsu_ui.str_bytes(txt)
+    kitsu_ui.NativeUi.gtk_chat_set_lrc_offset_label(b.view_of())
+}
+
+/// Persist an API key into secrets.json (0600 permissions) from a `provider=key` event payload.
+pub fn apply_api_key_payload(payload: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+    match try payload.find("=") {
+        .Err(_) => (false, "Formato invalido"),
+        .Ok(eq_idx) => {
+            let prov = payload[0u64..eq_idx].trim()
+            let key = payload[(eq_idx + 1u64)..payload.len()].trim()
+            if prov.is_empty() || key.is_empty() {
+                return (false, "Proveedor o clave vacia")
+            }
+            let sec = kitsu_core.load_secrets()
+            sec.set_key_for_provider(prov, key)
+            match try kitsu_core.save_secrets(sec) {
+                .Ok(_) => (true, "Clave guardada en secrets.json (0600) para $prov"),
+                .Err(_) => (false, "No se pudo guardar secrets.json"),
+            }
+        },
+    }
+}
+
+test "chat_panel markdown to pango escapes xml and renders tags" {
+    let mk = markdown_to_pango("[Tu] Usa `make test` y **Blood** <ok> & listo", true)
+    assert mk.contains("&lt;ok&gt;")
+    assert mk.contains("&amp;")
+    assert mk.contains("weight=\"bold\"")
+    assert mk.contains("font_family=\"Monospace\"")
+}

@@ -1,0 +1,289 @@
+namespace kitsu_core
+
+pub const HOME_MARGIN_RIGHT: i32 = 16
+pub const HOME_MARGIN_BOTTOM: i32 = 20
+pub const LIFT_MIN_HOLD_MS: u64 = 220
+pub const LIFT_RISE_MS: f64 = 140.0
+pub const LIFT_TARGET_Y: f64 = -42.0
+pub const FALL_MIN_MS: u64 = 550
+pub const FALL_MAX_MS: u64 = 900
+pub const WALK_MIN_MS: u64 = 1000
+pub const WALK_MAX_MS: u64 = 5500
+pub const WALK_STRIDE_MS: u64 = 140
+pub const WALK_STRIDE_FRAMES: u32 = 4
+pub const SWAY_FREQ_RAD_PER_SEC: f64 = 7.5
+pub const SWAY_AMPLITUDE_DEG: f64 = 9.0
+pub const SWAY_OFFSET_X_PX: f64 = 6.0
+pub const EDGE_SNAP_THRESHOLD_PX: i32 = 50
+
+@derive(Copy, Eq, Show)
+pub enum PhysicsPhase {
+    Grounded
+    Lifted
+    Falling
+    Walking
+}
+
+@derive(Show)
+pub struct PhysicsState {
+    phase: PhysicsPhase = .Grounded
+    margin_right: i32 = HOME_MARGIN_RIGHT
+    margin_bottom: i32 = HOME_MARGIN_BOTTOM
+    home_right: i32 = HOME_MARGIN_RIGHT
+    home_bottom: i32 = HOME_MARGIN_BOTTOM
+    release_pending: bool = false
+    lift_start_ms: u64 = 0
+    lift_y: f64 = 0.0
+    sway_deg: f64 = 0.0
+    sway_x: f64 = 0.0
+    fall_start_ms: u64 = 0
+    fall_dur_ms: u64 = FALL_MIN_MS
+    fall_from_bottom: i32 = HOME_MARGIN_BOTTOM
+    fall_from_lift_y: f64 = 0.0
+    walk_start_ms: u64 = 0
+    walk_dur_ms: u64 = WALK_MIN_MS
+    walk_from_right: i32 = HOME_MARGIN_RIGHT
+    walk_frame: u32 = 0
+    facing_left: bool = false
+}
+
+@derive(Copy, Show)
+pub struct PhysicsStep {
+    state_override: Option<State>
+    margin_right: i32
+    margin_bottom: i32
+    lift_y: f64
+    sway_deg: f64
+    sway_x: f64
+    walk_frame: u32
+    facing_left: bool
+    needs_fast_timer: bool
+    margins_changed: bool
+}
+
+pub fn PhysicsState.new(home_right: i32 = HOME_MARGIN_RIGHT, home_bottom: i32 = HOME_MARGIN_BOTTOM) -> PhysicsState {
+    PhysicsState {
+        margin_right: home_right,
+        margin_bottom: home_bottom,
+        home_right: home_right,
+        home_bottom: home_bottom,
+    }
+}
+
+pub fn abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+/// Gravity fall duration clamped strictly to 550..=900 ms (parity with src/main.c).
+pub fn compute_fall_duration_ms(from_bottom: i32, home_bottom: i32 = HOME_MARGIN_BOTTOM) -> u64 {
+    let drop_dist = abs_i32(from_bottom - home_bottom).to_u64()
+    let dur = FALL_MIN_MS + drop_dist
+    if dur < FALL_MIN_MS {
+        FALL_MIN_MS
+    } else if dur > FALL_MAX_MS {
+        FALL_MAX_MS
+    } else {
+        dur
+    }
+}
+
+/// Walk-back duration proportional to horizontal distance, clamped to 1000..=5500 ms.
+pub fn compute_walk_duration_ms(from_right: i32, home_right: i32 = HOME_MARGIN_RIGHT) -> u64 {
+    let dist = abs_i32(from_right - home_right).to_u64()
+    let dur = dist * 10u64
+    if dur < WALK_MIN_MS {
+        WALK_MIN_MS
+    } else if dur > WALK_MAX_MS {
+        WALK_MAX_MS
+    } else {
+        dur
+    }
+}
+
+/// Snap a dragged position to screen edges when within `snap_threshold` pixels.
+pub fn snap_to_screen_edges(
+    x: i32,
+    y: i32,
+    surface_w: i32,
+    surface_h: i32,
+    screen_w: i32,
+    screen_h: i32,
+    margin: i32 = 16,
+    snap_threshold: i32 = EDGE_SNAP_THRESHOLD_PX,
+) -> (i32, i32) {
+    let max_x = if screen_w > surface_w + margin { screen_w - surface_w - margin } else { margin }
+    let max_y = if screen_h > surface_h + margin { screen_h - surface_h - margin } else { margin }
+
+    let out_x = if x < margin {
+        margin
+    } else if x > max_x {
+        max_x
+    } else {
+        x
+    }
+    let out_y = if y < margin {
+        margin
+    } else if y > max_y {
+        max_y
+    } else {
+        y
+    }
+
+    if abs_i32(out_x - margin) <= snap_threshold {
+        out_x = margin
+    } else if abs_i32(max_x - out_x) <= snap_threshold {
+        out_x = max_x
+    }
+
+    if abs_i32(out_y - margin) <= snap_threshold {
+        out_y = margin
+    } else if abs_i32(max_y - out_y) <= snap_threshold {
+        out_y = max_y
+    }
+
+    (out_x, out_y)
+}
+
+/// Immediate lift-on-touch/hold (`Dragged` state) canceling any in-flight fall or walk.
+pub fn PhysicsState.on_press(mut p: PhysicsState, now_ms: u64) {
+    p.phase = .Lifted
+    p.release_pending = false
+    p.lift_start_ms = now_ms
+    p.sway_deg = 0.0
+    p.sway_x = 0.0
+}
+
+/// Update layer-shell margins while dragging across the screen.
+pub fn PhysicsState.on_drag_margins(mut p: PhysicsState, margin_right: i32, margin_bottom: i32) {
+    p.margin_right = if margin_right < 0 { 0 } else { margin_right }
+    p.margin_bottom = if margin_bottom < 0 { 0 } else { margin_bottom }
+}
+
+/// Release pointer: transitions to `Falling` (honoring 220ms minimum lift hold for crisp tap bounce).
+pub fn PhysicsState.on_release(mut p: PhysicsState, now_ms: u64) {
+    if p.phase != .Lifted {
+        return
+    }
+    let elapsed = if now_ms >= p.lift_start_ms { now_ms - p.lift_start_ms } else { 0u64 }
+    if elapsed < LIFT_MIN_HOLD_MS {
+        p.release_pending = true
+    } else {
+        p.begin_fall(now_ms)
+    }
+}
+
+priv fn PhysicsState.begin_fall(mut p: PhysicsState, now_ms: u64) {
+    p.phase = .Falling
+    p.release_pending = false
+    p.fall_start_ms = now_ms
+    p.fall_dur_ms = compute_fall_duration_ms(p.margin_bottom, p.home_bottom)
+    p.fall_from_bottom = p.margin_bottom
+    p.fall_from_lift_y = p.lift_y
+    p.sway_deg = 0.0
+    p.sway_x = 0.0
+}
+
+pub fn PhysicsState.is_active(p: PhysicsState) -> bool {
+    p.phase != .Grounded
+}
+
+pub fn PhysicsState.state_override(p: PhysicsState) -> Option<State> {
+    match p.phase {
+        .Grounded => .None,
+        .Lifted => .Some(.Dragged),
+        .Falling => .Some(.Falling),
+        .Walking => .Some(.Walking),
+    }
+}
+
+/// Advance physics simulation by one tick at `now_ms`.
+pub fn PhysicsState.tick(mut p: PhysicsState, now_ms: u64) -> PhysicsStep {
+    let prev_r = p.margin_right
+    let prev_b = p.margin_bottom
+
+    match p.phase {
+        .Grounded => {
+            p.lift_y = 0.0
+            p.sway_deg = 0.0
+            p.sway_x = 0.0
+            p.walk_frame = 0
+        },
+        .Lifted => {
+            let elapsed_ms = if now_ms >= p.lift_start_ms { now_ms - p.lift_start_ms } else { 0u64 }
+            let prog = elapsed_ms.to_f64() / LIFT_RISE_MS
+            let clamped = if prog > 1.0 { 1.0 } else { prog }
+            let inv = 1.0 - clamped
+            // Ease-out quadratic lift to -42px
+            p.lift_y = LIFT_TARGET_Y * (1.0 - inv * inv)
+
+            // Sinusoidal sway while held in the air
+            let t_sec = elapsed_ms.to_f64() / 1000.0
+            let s = std.f64.sin(t_sec * SWAY_FREQ_RAD_PER_SEC)
+            p.sway_deg = s * SWAY_AMPLITUDE_DEG
+            p.sway_x = s * SWAY_OFFSET_X_PX
+
+            if p.release_pending && elapsed_ms >= LIFT_MIN_HOLD_MS {
+                p.begin_fall(now_ms)
+            }
+        },
+        .Falling => {
+            let fdur = if p.fall_dur_ms >= FALL_MIN_MS { p.fall_dur_ms } else { FALL_MIN_MS }
+            let elapsed_ms = if now_ms >= p.fall_start_ms { now_ms - p.fall_start_ms } else { 0u64 }
+            let t = elapsed_ms.to_f64() / fdur.to_f64()
+            if t >= 1.0 {
+                p.lift_y = 0.0
+                p.margin_bottom = p.home_bottom
+                let dist = abs_i32(p.margin_right - p.home_right)
+                if dist <= 2 {
+                    p.margin_right = p.home_right
+                    p.phase = .Grounded
+                    p.walk_frame = 0
+                } else {
+                    p.phase = .Walking
+                    p.walk_start_ms = now_ms
+                    p.walk_from_right = p.margin_right
+                    p.walk_dur_ms = compute_walk_duration_ms(p.margin_right, p.home_right)
+                    p.walk_frame = 0
+                    p.facing_left = p.margin_right < p.home_right
+                }
+            } else {
+                // Quadratic gravity curve (g = t^2)
+                let g = t * t
+                let delta_b = (p.home_bottom - p.fall_from_bottom).to_f64() * g
+                p.margin_bottom = p.fall_from_bottom + delta_b.to_i32()
+                p.lift_y = p.fall_from_lift_y * (1.0 - g)
+            }
+        },
+        .Walking => {
+            let wdur = if p.walk_dur_ms >= WALK_MIN_MS { p.walk_dur_ms } else { WALK_MIN_MS }
+            let elapsed_ms = if now_ms >= p.walk_start_ms { now_ms - p.walk_start_ms } else { 0u64 }
+            let t = elapsed_ms.to_f64() / wdur.to_f64()
+            if t >= 1.0 {
+                p.margin_right = p.home_right
+                p.margin_bottom = p.home_bottom
+                p.phase = .Grounded
+                p.walk_frame = 0
+                p.facing_left = false
+            } else {
+                let delta_r = (p.home_right - p.walk_from_right).to_f64() * t
+                p.margin_right = p.walk_from_right + delta_r.to_i32()
+                p.margin_bottom = p.home_bottom
+                p.walk_frame = ((elapsed_ms / WALK_STRIDE_MS) % WALK_STRIDE_FRAMES.to_u64()).to_u32()
+                p.facing_left = p.walk_from_right < p.home_right
+            }
+        },
+    }
+
+    PhysicsStep {
+        state_override: p.state_override(),
+        margin_right: p.margin_right,
+        margin_bottom: p.margin_bottom,
+        lift_y: p.lift_y,
+        sway_deg: p.sway_deg,
+        sway_x: p.sway_x,
+        walk_frame: p.walk_frame,
+        facing_left: p.facing_left,
+        needs_fast_timer: p.is_active(),
+        margins_changed: (p.margin_right != prev_r) || (p.margin_bottom != prev_b),
+    }
+}

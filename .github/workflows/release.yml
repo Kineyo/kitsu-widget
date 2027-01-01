@@ -1,4 +1,4 @@
-name: Build and Release Kitsu Multiplatform Packages
+name: Build and Release Kitsu v4 (Blood)
 
 on:
   push:
@@ -14,11 +14,11 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag personalizado para el release (opcional, ej. v3.0.0)'
+        description: 'Custom release tag (e.g. v4.0.0)'
         required: false
-        default: 'v3.0.0'
+        default: 'v4.0.0'
       is_prerelease:
-        description: 'Marcar como Pre-release'
+        description: 'Mark as Pre-release'
         type: boolean
         default: false
 
@@ -29,33 +29,54 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BLOOD_VERSION: "v0.0.29"
+  BLOOD_VER_NUM: "0.0.29"
+
 jobs:
   # ---------------------------------------------------------------------------
-  # 0. Fast CI Verification (Build C11, C++17, Lua/Shell syntax & Unit Tests)
+  # 0. Fast CI Verification (Blood check/test, Make, Invariants, Sprites)
   # ---------------------------------------------------------------------------
   ci-verify:
-    name: CI Verify (C11, C++17 & Tests)
+    name: CI Verify (Blood v0.0.29 & Sprites)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build & test dependencies
+      - name: Install toolchain & Wayland/GTK3 dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ gcc make pkg-config \
-            libwayland-dev wayland-protocols libcurl4-openssl-dev libsystemd-dev zlib1g-dev \
-            libglib2.0-dev libx11-dev libxfixes-dev libxi-dev lua5.3
+          sudo apt-get install -y \
+            clang lld make pkg-config curl tar xz-utils python3 \
+            libwayland-bin libwayland-dev wayland-protocols \
+            libgtk-3-dev libgtk-layer-shell-dev libsystemd-dev \
+            libcurl4-openssl-dev zlib1g-dev
 
-      - name: Compile C11 Wayland engine & run tests
+      - name: Cache Blood v0.0.29
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood v0.0.29
+        if: steps.cache-blood.outputs.cache-hit != 'true'
         run: |
+          mkdir -p ~/.blood/bin
+          BLOOD_URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VER_NUM}-linux-x86_64.tar.gz"
+          curl -fsSL "$BLOOD_URL" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C ~/.blood --strip-components=1 || tar -xzf /tmp/blood.tar.gz -C ~/.blood/bin
+          chmod +x ~/.blood/bin/blood 2>/dev/null || true
+
+      - name: Run Blood check, test, make all & sprite verification
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          blood check
+          blood test
           make all
-          make test
-
-      - name: Compile C++17 suite extensions
-        run: |
-          cmake -S . -B build-ci -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-ci -j"$(nproc)"
+          ./bin/kitsu sprites-process --verify assets/states
 
   # ---------------------------------------------------------------------------
   # 1. Linux (Debian / Ubuntu / Pop!_OS .deb + Universal .tar.gz)
@@ -72,10 +93,27 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ gcc make pkg-config \
-            libwayland-dev wayland-protocols libcurl4-openssl-dev libsystemd-dev zlib1g-dev \
-            libglib2.0-dev libx11-dev libxfixes-dev libxi-dev \
-            lua5.3 liblua5.3-dev lua-lgi gir1.2-gtk-3.0 curl unzip python3 patchelf
+          sudo apt-get install -y \
+            clang lld make pkg-config curl tar unzip python3 patchelf \
+            libwayland-bin libwayland-dev wayland-protocols \
+            libgtk-3-dev libgtk-layer-shell-dev libsystemd-dev \
+            libcurl4-openssl-dev zlib1g-dev
+
+      - name: Restore Blood v0.0.29
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood v0.0.29 (fallback)
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.blood/bin
+          BLOOD_URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VER_NUM}-linux-x86_64.tar.gz"
+          curl -fsSL "$BLOOD_URL" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C ~/.blood --strip-components=1 || tar -xzf /tmp/blood.tar.gz -C ~/.blood/bin
+          chmod +x ~/.blood/bin/blood 2>/dev/null || true
 
       - name: Fetch latest llama.cpp runtime (Linux x86_64)
         env:
@@ -85,7 +123,7 @@ jobs:
           LLAMA_URL=$(curl -sSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "User-Agent: kitsu-ci" \
             "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" \
             | python3 -c 'import sys,json; rels=json.load(sys.stdin); print(next((a["browser_download_url"] for r in (rels if isinstance(rels,list) else []) for a in r.get("assets",[]) if "ubuntu-x64" in a["name"] and (a["name"].endswith(".tar.gz") or a["name"].endswith(".zip"))), ""))')
-          test -n "$LLAMA_URL" || { echo "ERROR: no se encontro binario ubuntu-x64 en releases recientes de llama.cpp"; exit 1; }
+          test -n "$LLAMA_URL" || { echo "ERROR: ubuntu-x64 asset not found in recent llama.cpp releases"; exit 1; }
           curl -sSL "$LLAMA_URL" -o /tmp/llama.pkg
           mkdir -p /tmp/llama_out
           if [[ "$LLAMA_URL" == *.zip ]]; then
@@ -97,8 +135,10 @@ jobs:
           chmod 755 bin/llama-server
           find /tmp/llama_out \( -type f -o -type l \) -name "lib*.so*" -exec cp -af {} lib/native/ \; || true
 
-      - name: Build native modules & generate .deb and .tar.gz
+      - name: Build Blood binary & generate .deb and .tar.gz
         run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          make all
           chmod +x scripts/build_packages.sh
           ./scripts/build_packages.sh
 
@@ -130,24 +170,33 @@ jobs:
     steps:
       - name: Install Arch dependencies
         run: |
-          pacman -Syu --noconfirm git cmake gcc pkgconf lua53 gtk3 glib2 libx11 libxfixes libxi curl unzip python wayland wayland-protocols systemd-libs zlib
+          pacman -Syu --noconfirm \
+            git clang lld make pkgconf \
+            gtk3 gtk-layer-shell glib2 wayland wayland-protocols \
+            systemd-libs curl zlib unzip python
 
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build Arch package (.pkg.tar.zst)
+      - name: Install Blood v0.0.29 & fetch llama.cpp runtime
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p bin lib/native dist
+          mkdir -p /opt/blood/bin bin lib/native dist
+          BLOOD_URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VER_NUM}-linux-x86_64.tar.gz"
+          curl -fsSL "$BLOOD_URL" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C /opt/blood --strip-components=1 || tar -xzf /tmp/blood.tar.gz -C /opt/blood/bin
+          chmod +x /opt/blood/bin/blood 2>/dev/null || true
+          ln -sf /opt/blood/bin/blood /usr/local/bin/blood
+
           LLAMA_URL=$(curl -sSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "User-Agent: kitsu-ci" \
             "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" \
-            | python -c 'import sys,json; rels=json.load(sys.stdin); print(next((a["browser_download_url"] for r in (rels if isinstance(rels,list) else []) for a in r.get("assets",[]) if "ubuntu-x64" in a["name"] and (a["name"].endswith(".tar.gz") or a["name"].endswith(".zip"))), ""))')
-          test -n "$LLAMA_URL" || { echo "ERROR: no se encontro binario ubuntu-x64 en releases recientes de llama.cpp"; exit 1; }
+            | python3 -c 'import sys,json; rels=json.load(sys.stdin); print(next((a["browser_download_url"] for r in (rels if isinstance(rels,list) else []) for a in r.get("assets",[]) if "ubuntu-x64" in a["name"] and (a["name"].endswith(".tar.gz") or a["name"].endswith(".zip"))), ""))')
+          test -n "$LLAMA_URL" || { echo "ERROR: ubuntu-x64 asset not found in recent llama.cpp releases"; exit 1; }
           curl -sSL "$LLAMA_URL" -o /tmp/llama.pkg
           mkdir -p /tmp/llama_out
           if [[ "$LLAMA_URL" == *.zip ]]; then
-            python -c "import zipfile; zipfile.ZipFile('/tmp/llama.pkg').extractall('/tmp/llama_out')"
+            python3 -c "import zipfile; zipfile.ZipFile('/tmp/llama.pkg').extractall('/tmp/llama_out')"
           else
             tar -xf /tmp/llama.pkg -C /tmp/llama_out
           fi
@@ -155,6 +204,8 @@ jobs:
           chmod 755 bin/llama-server
           find /tmp/llama_out \( -type f -o -type l \) -name "lib*.so*" -exec cp -af {} lib/native/ \; || true
 
+      - name: Build Arch package (.pkg.tar.zst)
+        run: |
           useradd -m builder && chown -R builder:builder .
           su builder -c "git config --global --add safe.directory '*'; cd packaging/arch && makepkg -f --nodeps"
           cp packaging/arch/*.pkg.tar.zst dist/ 2>/dev/null || true
@@ -172,145 +223,93 @@ jobs:
           if-no-files-found: warn
 
   # ---------------------------------------------------------------------------
-  # 3. Windows (.exe NSIS Installer + Portable .zip)
+  # 3. Cross-Platform Blood Tarballs (Linux aarch64 / macOS / Windows where supported)
   # ---------------------------------------------------------------------------
-  build-windows:
-    name: Windows (.exe NSIS Installer & Portable .zip)
+  build-cross-platform:
+    name: Cross-Platform Blood Tarballs (${{ matrix.target }})
     needs: ci-verify
     if: github.event_name != 'pull_request'
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            llama_match: ubuntu-arm64
+          - target: macos-arm64
+            os: macos-latest
+            llama_match: macos-arm64
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install NSIS
-        shell: powershell
+      - name: Install Linux aarch64 dependencies
+        if: matrix.target == 'linux-arm64'
         run: |
-          choco install nsis -y
-          echo "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang lld make pkg-config curl tar python3 \
+            libwayland-bin libwayland-dev wayland-protocols \
+            libgtk-3-dev libgtk-layer-shell-dev libsystemd-dev \
+            libcurl4-openssl-dev zlib1g-dev
 
-      - name: Fetch latest llama.cpp runtime (Windows x64)
-        shell: pwsh
+      - name: Install Blood v0.0.29 (${{ matrix.target }})
+        run: |
+          mkdir -p ~/.blood/bin
+          BLOOD_URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VER_NUM}-${{ matrix.target }}.tar.gz"
+          if curl -fsSL "$BLOOD_URL" -o /tmp/blood.tar.gz; then
+            tar -xzf /tmp/blood.tar.gz -C ~/.blood --strip-components=1 || tar -xzf /tmp/blood.tar.gz -C ~/.blood/bin
+            chmod +x ~/.blood/bin/blood 2>/dev/null || true
+            echo "BLOOD_READY=true" >> "$GITHUB_ENV"
+          else
+            echo "Prebuilt Blood tarball not available for ${{ matrix.target }}; skipping native build."
+            echo "BLOOD_READY=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Fetch llama.cpp runtime (${{ matrix.target }})
+        if: env.BLOOD_READY == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MATCH: ${{ matrix.llama_match }}
         run: |
-          New-Item -ItemType Directory -Force -Path bin, lib\native, dist
-          $headers = @{ "User-Agent" = "kitsu-ci" }
-          if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
-          $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" -Headers $headers
-          $asset = $rels | ForEach-Object { $_.assets } | Where-Object { $_.name -match "win-cpu-x64|win-avx2-x64" -and $_.name -match "\.zip$" } | Select-Object -First 1
-          if (-not $asset) { throw "No se encontro asset win-cpu-x64/win-avx2-x64 en llama.cpp" }
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile llama-win.zip
-          Expand-Archive -Path llama-win.zip -DestinationPath llama_tmp -Force
-          Get-ChildItem -Path "llama_tmp" -Filter "llama-server.exe" -Recurse | Select-Object -First 1 | Copy-Item -Destination "bin\llama-server.exe" -Force
-          Get-ChildItem -Path "llama_tmp" -Filter "*.dll" -Recurse | Copy-Item -Destination "lib\native\" -Force
-
-      - name: Configure and compile C/C++ native modules
-        shell: pwsh
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release
-
-          Get-ChildItem -Path build -Filter "*kitsu-bin.exe" -Recurse | Select-Object -First 1 | ForEach-Object {
-            Copy-Item $_.FullName -Destination "bin\kitsu-bin.exe" -Force
-            Copy-Item $_.FullName -Destination "bin\qwen-widget-bin.exe" -Force
-          }
-          Get-ChildItem -Path build -Filter "*lua53.exe" -Recurse | Select-Object -First 1 | ForEach-Object {
-            Copy-Item $_.FullName -Destination "bin\lua53.exe" -Force
-            Copy-Item $_.FullName -Destination "bin\lua.exe" -Force
-          }
-          Get-ChildItem -Path build -Filter "*lua53.dll" -Recurse | Select-Object -First 1 | ForEach-Object {
-            Copy-Item $_.FullName -Destination "bin\lua53.dll" -Force
-            Copy-Item $_.FullName -Destination "lib\lua53.dll" -Force
-          }
-          Get-ChildItem -Path build -Filter "*qwen_native.dll" -Recurse | Select-Object -First 1 | ForEach-Object {
-            Copy-Item $_.FullName -Destination "lib\qwen_native.dll" -Force
-            Copy-Item $_.FullName -Destination "lib\kitsu_native.dll" -Force
-          }
-
-      - name: Build NSIS Installer (.exe)
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist
-          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
-          if (Test-Path $makensis) {
-            & $makensis packaging/windows/installer.nsi
-          } else {
-            makensis packaging/windows/installer.nsi
-          }
-          if (Test-Path "dist\Kitsu-3.0.0-Setup-x64.exe") {
-            Copy-Item "dist\Kitsu-3.0.0-Setup-x64.exe" -Destination "dist\QwenWidget-3.0.0-Setup-x64.exe" -Force
-          }
-
-      - name: Create Portable Windows .zip
-        shell: pwsh
-        run: |
-          Compress-Archive -Path bin, lib, lua, assets, themes, README.md, LICENSE -DestinationPath "dist\kitsu-3.0.0-windows-x64.zip" -Force
-          Copy-Item "dist\kitsu-3.0.0-windows-x64.zip" -Destination "dist\qwen-widget-3.0.0-windows-x64.zip" -Force
-          cd dist
-          Get-ChildItem -File -Include *.exe, *.zip | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $($_.Path | Split-Path -Leaf)" } | Out-File -Encoding utf8 "SHA256SUMS-windows.txt"
-
-      - name: Upload Windows Installer and Portable
-        uses: actions/upload-artifact@v4
-        with:
-          name: packages-windows
-          path: |
-            dist/*.exe
-            dist/*.zip
-            dist/SHA256SUMS-windows.txt
-          if-no-files-found: warn
-
-  # ---------------------------------------------------------------------------
-  # 4. macOS (.dmg & .pkg Native Installer)
-  # ---------------------------------------------------------------------------
-  build-macos:
-    name: macOS (.dmg & .pkg)
-    needs: ci-verify
-    if: github.event_name != 'pull_request'
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Fetch latest llama.cpp runtime (macOS arm64 Metal)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p bin lib/native dist /tmp/llama_mac
+          mkdir -p bin lib/native dist /tmp/llama_out
           LLAMA_URL=$(curl -sSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "User-Agent: kitsu-ci" \
             "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" \
-            | python3 -c 'import sys,json; rels=json.load(sys.stdin); print(next((a["browser_download_url"] for r in (rels if isinstance(rels,list) else []) for a in r.get("assets",[]) if "macos-arm64" in a["name"] and (a["name"].endswith(".tar.gz") or a["name"].endswith(".zip"))), ""))')
-          test -n "$LLAMA_URL" || { echo "ERROR: no se encontro binario macos-arm64 en releases recientes de llama.cpp"; exit 1; }
-          curl -sSL "$LLAMA_URL" -o /tmp/llama-mac.pkg
-          if [[ "$LLAMA_URL" == *.zip ]]; then
-            unzip -q /tmp/llama-mac.pkg -d /tmp/llama_mac
-          else
-            tar -xf /tmp/llama-mac.pkg -C /tmp/llama_mac
+            | python3 -c 'import sys,json,os; m=os.environ["MATCH"]; rels=json.load(sys.stdin); print(next((a["browser_download_url"] for r in (rels if isinstance(rels,list) else []) for a in r.get("assets",[]) if m in a["name"] and (a["name"].endswith(".tar.gz") or a["name"].endswith(".zip"))), ""))') || true
+          if [ -n "$LLAMA_URL" ]; then
+            curl -sSL "$LLAMA_URL" -o /tmp/llama.pkg
+            if [[ "$LLAMA_URL" == *.zip ]]; then
+              unzip -q /tmp/llama.pkg -d /tmp/llama_out
+            else
+              tar -xf /tmp/llama.pkg -C /tmp/llama_out
+            fi
+            find /tmp/llama_out -type f -name "llama-server" -exec cp -f {} bin/llama-server \; || true
+            chmod 755 bin/llama-server || true
           fi
-          find /tmp/llama_mac -type f -name "llama-server" -exec cp -f {} bin/llama-server \; || true
-          chmod 755 bin/llama-server || true
-          find /tmp/llama_mac \( -type f -o -type l \) -name "*.dylib" -exec cp -PRf {} lib/native/ \; 2>/dev/null || true
 
-      - name: Build C/C++ native layer & macOS DMG/PKG
+      - name: Build and package tarball (${{ matrix.target }})
+        if: env.BLOOD_READY == 'true'
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j$(sysctl -n hw.ncpu || echo 2)
-          chmod +x packaging/macos/build_dmg.sh
-          ./packaging/macos/build_dmg.sh
-          cd dist && shasum -a 256 *.dmg > SHA256SUMS-macos.txt 2>/dev/null || true
+          export PATH="$HOME/.blood/bin:$PATH"
+          make all
+          mkdir -p dist
+          tar --exclude='assets/backup_v3' -czf "dist/kitsu-v4.0.0-${{ matrix.target }}.tar.gz" \
+            bin/ assets/ themes/ packaging/ README.md LICENSE RELEASE_NOTES.md
+          cd dist && sha256sum "kitsu-v4.0.0-${{ matrix.target }}.tar.gz" > "SHA256SUMS-${{ matrix.target }}.txt"
 
-      - name: Upload macOS Installers
+      - name: Upload cross-platform artifacts
+        if: env.BLOOD_READY == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: packages-macos
+          name: packages-${{ matrix.target }}
           path: |
-            dist/*.dmg
-            dist/*.pkg
-            dist/SHA256SUMS-macos.txt
+            dist/*.tar.gz
+            dist/SHA256SUMS-*.txt
           if-no-files-found: warn
 
   # ---------------------------------------------------------------------------
-  # 5. Publish Consolidated GitHub Release
+  # 4. Publish Consolidated GitHub Release
   # ---------------------------------------------------------------------------
   publish-release:
     name: Publish GitHub Release
@@ -318,8 +317,7 @@ jobs:
       - ci-verify
       - build-debian-and-universal
       - build-archlinux
-      - build-windows
-      - build-macos
+      - build-cross-platform
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     steps:
@@ -335,7 +333,7 @@ jobs:
         id: prep
         run: |
           mkdir -p final-release
-          find release-assets/ -type f \( -name "*.deb" -o -name "*.tar.gz" -o -name "*.pkg.tar.zst" -o -name "*.exe" -o -name "*.zip" -o -name "*.dmg" -o -name "*.pkg" -o -name "PKGBUILD" \) -exec cp -f {} final-release/ \;
+          find release-assets/ -type f \( -name "*.deb" -o -name "*.tar.gz" -o -name "*.pkg.tar.zst" -o -name "PKGBUILD" \) -exec cp -f {} final-release/ \;
 
           cd final-release
           sha256sum * > SHA256SUMS.txt 2>/dev/null || true
@@ -350,14 +348,14 @@ jobs:
             RELEASE_NAME="Kitsu ${RELEASE_TAG}"
             PRERELEASE="false"
           else
-            RELEASE_TAG="v3.0.0"
-            RELEASE_NAME="Kitsu v3.0.0"
+            RELEASE_TAG="v4.0.0"
+            RELEASE_NAME="Kitsu v4.0.0"
             PRERELEASE="false"
           fi
 
-          echo "release_tag=${RELEASE_TAG}" >> $GITHUB_OUTPUT
-          echo "release_name=${RELEASE_NAME}" >> $GITHUB_OUTPUT
-          echo "is_prerelease=${PRERELEASE}" >> $GITHUB_OUTPUT
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_name=${RELEASE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
@@ -371,10 +369,6 @@ jobs:
             final-release/*.deb
             final-release/*.tar.gz
             final-release/*.pkg.tar.zst
-            final-release/*.exe
-            final-release/*.zip
-            final-release/*.dmg
-            final-release/*.pkg
             final-release/PKGBUILD
             final-release/SHA256SUMS.txt
           generate_release_notes: true

@@ -1,0 +1,1070 @@
+namespace kitsu_assets
+
+/// Bounding box of opaque pixels in an RGBA image (inclusive min, exclusive max).
+@derive(Copy, Eq, Show)
+pub struct AlphaBBox {
+    min_x: u32
+    min_y: u32
+    max_x: u32
+    max_y: u32
+}
+
+pub fn AlphaBBox.width(b: AlphaBBox) -> u32 {
+    if b.max_x > b.min_x { b.max_x - b.min_x } else { 0 }
+}
+
+pub fn AlphaBBox.height(b: AlphaBBox) -> u32 {
+    if b.max_y > b.min_y { b.max_y - b.min_y } else { 0 }
+}
+
+/// Compute HSV (hue in 0..360, sat in 0..1, val in 0..1) from RGB8 bytes.
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let rf = r.to_f64() / 255.0
+    let gf = g.to_f64() / 255.0
+    let bf = b.to_f64() / 255.0
+
+    let cmax = std.f64.max(rf, std.f64.max(gf, bf))
+    let cmin = std.f64.min(rf, std.f64.min(gf, bf))
+    let delta = cmax - cmin
+
+    let sat = if cmax <= 0.00001 { 0.0 } else { delta / cmax }
+    let hue = if delta <= 0.00001 {
+        0.0
+    } else if cmax == rf {
+        let raw = 60.0 * ((gf - bf) / delta)
+        if raw < 0.0 { raw + 360.0 } else { raw }
+    } else if cmax == gf {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    }
+    (hue, sat, cmax)
+}
+
+/// True if pixel is part of a flat `#00FF00` chroma-key green backdrop.
+/// Strictly protects white socks, white laces, and glasses reflections (low saturation or high R/B).
+pub fn is_chroma_green_pixel(r: u8, g: u8, b: u8) -> bool {
+    if g < 95u8 {
+        return false
+    }
+    let max_rb = if r > b { r } else { b }
+    if g.to_u32() <= max_rb.to_u32() + 28u32 {
+        return false
+    }
+    let hsv = rgb_to_hsv(r, g, b)
+    let h = hsv.0
+    let s = hsv.1
+    let v = hsv.2
+    // Narrow chroma-key green cone around 120 deg; low-saturation whites/greys are strictly excluded
+    h >= 78.0 && h <= 162.0 && s >= 0.36 && v >= 0.35
+}
+
+/// Softer green-fringe predicate used ONLY for flood-fill neighbors already touching cleared chroma pixels.
+priv fn is_chroma_fringe_pixel(r: u8, g: u8, b: u8) -> bool {
+    if g < 75u8 {
+        return false
+    }
+    let max_rb = if r > b { r } else { b }
+    if g.to_u32() <= max_rb.to_u32() + 18u32 {
+        return false
+    }
+    let hsv = rgb_to_hsv(r, g, b)
+    let h = hsv.0
+    let s = hsv.1
+    let v = hsv.2
+    h >= 72.0 && h <= 168.0 && s >= 0.28 && v >= 0.28
+}
+
+/// Strip `#00FF00` chroma-key green background using 4-edge BFS flood-fill + HSV green distance
+/// + 2px boundary green edge despill, protecting white socks, laces, and glasses reflections.
+pub fn strip_chroma_green(src: image.Image) -> image.Image {
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let n = w * h
+    let pixels = src.pixels.clone()
+    if n == 0 {
+        return image.Image { w: src.w, h: src.h, pixels: pixels }
+    }
+
+    let bg_mask: Vec<u8> = Vec.filled(n, 0u8)
+    let queue: Vec<u64> = Vec.with_capacity(w * 2 + h * 2)
+
+    // Seed 4 edges with pixels matching chroma-key green (or already transparent)
+    for x in 0..w {
+        let top_i = x
+        let bot_i = (h - 1) * w + x
+        let tb = top_i * 4
+        if pixels[tb + 3] < 16u8 || is_chroma_green_pixel(pixels[tb], pixels[tb + 1], pixels[tb + 2]) {
+            if bg_mask[top_i] == 0u8 {
+                bg_mask[top_i] = 1u8
+                queue.push(top_i)
+            }
+        }
+        let bb = bot_i * 4
+        if pixels[bb + 3] < 16u8 || is_chroma_green_pixel(pixels[bb], pixels[bb + 1], pixels[bb + 2]) {
+            if bg_mask[bot_i] == 0u8 {
+                bg_mask[bot_i] = 1u8
+                queue.push(bot_i)
+            }
+        }
+    }
+    for y in 0..h {
+        let left_i = y * w
+        let right_i = y * w + (w - 1)
+        let lb = left_i * 4
+        if pixels[lb + 3] < 16u8 || is_chroma_green_pixel(pixels[lb], pixels[lb + 1], pixels[lb + 2]) {
+            if bg_mask[left_i] == 0u8 {
+                bg_mask[left_i] = 1u8
+                queue.push(left_i)
+            }
+        }
+        let rb = right_i * 4
+        if pixels[rb + 3] < 16u8 || is_chroma_green_pixel(pixels[rb], pixels[rb + 1], pixels[rb + 2]) {
+            if bg_mask[right_i] == 0u8 {
+                bg_mask[right_i] = 1u8
+                queue.push(right_i)
+            }
+        }
+    }
+
+    // 4-connected BFS flood-fill over chroma-key backdrop
+    let head: u64 = 0
+    while head < queue.len() {
+        let idx = queue[head]
+        head = head + 1
+        let cx = idx % w
+        let cy = idx / w
+
+        if cx > 0 {
+            let ni = idx - 1
+            if bg_mask[ni] == 0u8 {
+                let b = ni * 4
+                if pixels[b + 3] < 16u8 || is_chroma_fringe_pixel(pixels[b], pixels[b + 1], pixels[b + 2]) {
+                    bg_mask[ni] = 1u8
+                    queue.push(ni)
+                }
+            }
+        }
+        if cx + 1 < w {
+            let ni = idx + 1
+            if bg_mask[ni] == 0u8 {
+                let b = ni * 4
+                if pixels[b + 3] < 16u8 || is_chroma_fringe_pixel(pixels[b], pixels[b + 1], pixels[b + 2]) {
+                    bg_mask[ni] = 1u8
+                    queue.push(ni)
+                }
+            }
+        }
+        if cy > 0 {
+            let ni = idx - w
+            if bg_mask[ni] == 0u8 {
+                let b = ni * 4
+                if pixels[b + 3] < 16u8 || is_chroma_fringe_pixel(pixels[b], pixels[b + 1], pixels[b + 2]) {
+                    bg_mask[ni] = 1u8
+                    queue.push(ni)
+                }
+            }
+        }
+        if cy + 1 < h {
+            let ni = idx + w
+            if bg_mask[ni] == 0u8 {
+                let b = ni * 4
+                if pixels[b + 3] < 16u8 || is_chroma_fringe_pixel(pixels[b], pixels[b + 1], pixels[b + 2]) {
+                    bg_mask[ni] = 1u8
+                    queue.push(ni)
+                }
+            }
+        }
+    }
+
+    // Clear all flood-filled backdrop pixels to fully transparent (0,0,0,0)
+    for i in 0..n {
+        if bg_mask[i] != 0u8 {
+            let b = i * 4
+            pixels[b] = 0u8
+            pixels[b + 1] = 0u8
+            pixels[b + 2] = 0u8
+            pixels[b + 3] = 0u8
+        }
+    }
+
+    // 2px green edge despill on boundary pixels adjacent to cleared chroma background
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x
+            if bg_mask[idx] != 0u8 {
+                continue
+            }
+            let near_bg = false
+            let y_lo = if y >= 2 { y - 2 } else { 0u64 }
+            let y_hi = if y + 2 < h { y + 2 } else { h - 1 }
+            let x_lo = if x >= 2 { x - 2 } else { 0u64 }
+            let x_hi = if x + 2 < w { x + 2 } else { w - 1 }
+            for ny in y_lo..=y_hi {
+                for nx in x_lo..=x_hi {
+                    if bg_mask[ny * w + nx] != 0u8 {
+                        near_bg = true
+                        break
+                    }
+                }
+                if near_bg { break }
+            }
+            if near_bg {
+                let b = idx * 4
+                let r = pixels[b]
+                let g = pixels[b + 1]
+                let bl = pixels[b + 2]
+                let max_rb = if r > bl { r } else { bl }
+                if g > max_rb {
+                    let excess = (g - max_rb).to_u32()
+                    // Suppress green spill while preserving neutral white/grey tones
+                    pixels[b + 1] = max_rb
+                    // Soften semi-green halo alpha on outer 1px edge if green spill was strong
+                    if excess > 45u32 {
+                        let keep = if excess >= 160u32 { 0.0 } else { (160.0 - excess.to_f64()) / 115.0 }
+                        let new_a = clamp_u8_f64(pixels[b + 3].to_f64() * keep)
+                        pixels[b + 3] = new_a
+                    }
+                }
+            }
+        }
+    }
+
+    image.Image { w: src.w, h: src.h, pixels: pixels }
+}
+
+/// Find tight bounding box of pixels with `alpha >= min_alpha`.
+pub fn find_alpha_bbox(img: image.Image, min_alpha: u8 = 16u8) -> Option<AlphaBBox> {
+    let w = img.w
+    let h = img.h
+    if w == 0 || h == 0 {
+        return .None
+    }
+    let min_x = w
+    let min_y = h
+    let max_x: u32 = 0
+    let max_y: u32 = 0
+    let found = false
+
+    for y in 0..h {
+        for x in 0..w {
+            let a = img.pixels[(y.to_u64() * w.to_u64() + x.to_u64()) * 4 + 3]
+            if a >= min_alpha {
+                found = true
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x + 1 > max_x { max_x = x + 1 }
+                if y + 1 > max_y { max_y = y + 1 }
+            }
+        }
+    }
+
+    if !found {
+        .None
+    } else {
+        .Some(AlphaBBox {
+            min_x: min_x,
+            min_y: min_y,
+            max_x: max_x,
+            max_y: max_y,
+        })
+    }
+}
+
+/// Exact 1D Felzenszwalb-Huttenlocher squared distance transform in O(n).
+priv fn edt_1d(f: [f64], mut d: Vec<f64>, n: u64) {
+    if n == 0 { return }
+    let v: Vec<u64> = Vec.filled(n, 0u64)
+    let z: Vec<f64> = Vec.filled(n + 1, 0.0)
+    let k: u64 = 0
+    v[0] = 0
+    z[0] = -1.0e20
+    z[1] = 1.0e20
+
+    for q in 1..n {
+        let qf = q.to_f64()
+        let fq = f[q]
+        loop {
+            let vk = v[k]
+            let vkf = vk.to_f64()
+            let s = ((fq + qf * qf) - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf))
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q
+                    z[0] = -1.0e20
+                    z[1] = 1.0e20
+                    break
+                }
+                k = k - 1
+            } else {
+                k = k + 1
+                v[k] = q
+                z[k] = s
+                z[k + 1] = 1.0e20
+                break
+            }
+        }
+    }
+
+    let j: u64 = 0
+    for q in 0..n {
+        let qf = q.to_f64()
+        while z[j + 1] < qf {
+            j = j + 1
+        }
+        let diff = qf - v[j].to_f64()
+        d[q] = diff * diff + f[v[j]]
+    }
+}
+
+/// Compute exact Euclidean distance from every pixel to the nearest foreground pixel (`alpha >= 128`).
+pub fn euclidean_distance_to_fg(img: image.Image, fg_alpha_threshold: u8 = 128u8) -> Vec<f64> {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let n = w * h
+    let inf = 1.0e12
+    let grid: Vec<f64> = Vec.filled(n, inf)
+    for i in 0..n {
+        if img.pixels[i * 4 + 3] >= fg_alpha_threshold {
+            grid[i] = 0.0
+        }
+    }
+
+    // Pass 1: transform columns
+    let col_in: Vec<f64> = Vec.filled(h, 0.0)
+    let col_out: Vec<f64> = Vec.filled(h, 0.0)
+    for x in 0..w {
+        for y in 0..h {
+            col_in[y] = grid[y * w + x]
+        }
+        edt_1d(col_in.view_of(), mut col_out, h)
+        for y in 0..h {
+            grid[y * w + x] = col_out[y]
+        }
+    }
+
+    // Pass 2: transform rows
+    let row_in: Vec<f64> = Vec.filled(w, 0.0)
+    let row_out: Vec<f64> = Vec.filled(w, 0.0)
+    for y in 0..h {
+        let off = y * w
+        for x in 0..w {
+            row_in[x] = grid[off + x]
+        }
+        edt_1d(row_in.view_of(), mut row_out, w)
+        for x in 0..w {
+            grid[off + x] = std.f64.sqrt(row_out[x])
+        }
+    }
+
+    grid
+}
+
+/// Apply a crisp uniform `outline_px` (default 6px) sharp white die-cut sticker outline with 1px anti-aliasing.
+pub fn apply_white_sticker_outline(fg: image.Image, outline_px: u32 = STICKER_OUTLINE_PX) -> image.Image {
+    let w = fg.w.to_u64()
+    let h = fg.h.to_u64()
+    let n = w * h
+    let dists = euclidean_distance_to_fg(fg, 128u8)
+    let out: Vec<u8> = Vec.filled(n * 4, 0u8)
+    let r_out = outline_px.to_f64()
+
+    for i in 0..n {
+        let d = dists[i]
+        let b = i * 4
+        let sr = fg.pixels[b].to_f64()
+        let sg = fg.pixels[b + 1].to_f64()
+        let sb = fg.pixels[b + 2].to_f64()
+        let sa = fg.pixels[b + 3].to_f64() / 255.0
+
+        let oa = if d <= r_out {
+            1.0
+        } else if d < r_out + 1.0 {
+            (r_out + 1.0) - d
+        } else {
+            0.0
+        }
+
+        if sa <= 0.0001 && oa <= 0.0001 {
+            continue
+        }
+
+        // SrcOver composite: foreground character over pure white (#FFFFFF) sticker outline
+        let out_a = sa + oa * (1.0 - sa)
+        if out_a <= 0.0001 {
+            continue
+        }
+        let inv_sa = 1.0 - sa
+        let cr = (sr * sa + 255.0 * oa * inv_sa) / out_a
+        let cg = (sg * sa + 255.0 * oa * inv_sa) / out_a
+        let cb = (sb * sa + 255.0 * oa * inv_sa) / out_a
+
+        out[b] = clamp_u8_f64(cr)
+        out[b + 1] = clamp_u8_f64(cg)
+        out[b + 2] = clamp_u8_f64(cb)
+        out[b + 3] = clamp_u8_f64(out_a * 255.0)
+    }
+
+    image.Image { w: fg.w, h: fg.h, pixels: out }
+}
+
+/// Crop an RGBA image tightly to the bounding box of pixels with `alpha >= min_alpha`.
+pub fn trim_to_alpha_bbox(src: image.Image, min_alpha: u8 = 1u8) -> image.Image fails { AssetError } {
+    let bbox = match find_alpha_bbox(src, min_alpha) {
+        .Some(b) => b,
+        .None => fail .EmptyForeground("no opaque pixels found when trimming"),
+    }
+    let nw = bbox.width()
+    let nh = bbox.height()
+    if nw == 0 || nh == 0 {
+        fail .EmptyForeground("degenerate trimmed bounding box")
+    }
+    if nw == src.w && nh == src.h {
+        return image.Image { w: src.w, h: src.h, pixels: src.pixels.clone() }
+    }
+    let out: Vec<u8> = Vec.filled(nw.to_u64() * nh.to_u64() * 4u64, 0u8)
+    let sw = src.w.to_u64()
+    let nw_u = nw.to_u64()
+    for y in 0..nh {
+        let sy = (bbox.min_y + y).to_u64()
+        for x in 0..nw {
+            let sx = (bbox.min_x + x).to_u64()
+            let si = (sy * sw + sx) * 4
+            let di = (y.to_u64() * nw_u + x.to_u64()) * 4
+            out[di] = src.pixels[si]
+            out[di + 1] = src.pixels[si + 1]
+            out[di + 2] = src.pixels[si + 2]
+            out[di + 3] = src.pixels[si + 3]
+        }
+    }
+    image.Image { w: nw, h: nh, pixels: out }
+}
+
+/// Normalize a raw Flow image (with `#00FF00` background) into a tightly-trimmed RGBA sticker:
+/// - Strips chroma-key green & despills edges
+/// - Scales to exact coherent anatomical height (`Standing=420`, `Seated=328`, `Airborne=405`, inclusive of 6px outline)
+/// - Draws 6px sharp white die-cut sticker outline with 1px AA
+/// - Trims all dead transparent borders around the visible silhouette (`alpha >= 1`)
+pub fn normalize_flow_image(raw: image.Image, pose_kind: kitsu_core.PoseKind) -> image.Image fails { AssetError } {
+    let keyed = strip_chroma_green(raw)
+    let bbox_opt = find_alpha_bbox(keyed, 16u8)
+    let bbox = match bbox_opt {
+        .Some(b) => b,
+        .None => fail .EmptyForeground("no opaque pixels remained after chroma-key removal"),
+    }
+
+    let bw = bbox.width()
+    let bh = bbox.height()
+    if bw == 0 || bh == 0 {
+        fail .EmptyForeground("degenerate bounding box")
+    }
+
+    let geom = pose_kind.geometry()
+    // Reserve 2 * STICKER_OUTLINE_PX so final sticker span (with 6px top + 6px bottom outline) equals target_height_px
+    let inner_target_h = if geom.target_height_px > STICKER_OUTLINE_PX * 2 {
+        geom.target_height_px - STICKER_OUTLINE_PX * 2
+    } else {
+        geom.target_height_px
+    }
+    let max_inner_w = SPRITE_CANVAS_SIZE - STICKER_OUTLINE_PX * 2 - 16
+
+    let scale_h = inner_target_h.to_f64() / bh.to_f64()
+    let scale_w = max_inner_w.to_f64() / bw.to_f64()
+    let scale = if scale_h < scale_w { scale_h } else { scale_w }
+
+    let scaled_w_u = (bw.to_f64() * scale + 0.5).to_u32()
+    let scaled_h_u = (bh.to_f64() * scale + 0.5).to_u32()
+    let dst_w = if scaled_w_u < 1 { 1u32 } else if scaled_w_u > max_inner_w { max_inner_w } else { scaled_w_u }
+    let dst_h = if scaled_h_u < 1 { 1u32 } else if scaled_h_u > inner_target_h { inner_target_h } else { scaled_h_u }
+
+    let scaled = resize_rgba_region(keyed, bbox.min_x, bbox.min_y, bw, bh, dst_w, dst_h)
+
+    // Place scaled character onto blank 512x512 RGBA canvas
+    let canvas_pixels: Vec<u8> = Vec.filled(SPRITE_CANVAS_SIZE.to_u64() * SPRITE_CANVAS_SIZE.to_u64() * 4u64, 0u8)
+    let off_x = (SPRITE_CANVAS_SIZE - dst_w) / 2
+    let off_y = if geom.anchor_bottom {
+        // Bottom of character sits at y_floor - STICKER_OUTLINE_PX so 6px outline touches y_floor=476 cleanly
+        let char_bottom = Y_FLOOR - STICKER_OUTLINE_PX
+        if char_bottom > dst_h { char_bottom - dst_h } else { STICKER_OUTLINE_PX }
+    } else {
+        (SPRITE_CANVAS_SIZE - dst_h) / 2
+    }
+
+    for y in 0..dst_h {
+        let cy = off_y + y
+        if cy >= SPRITE_CANVAS_SIZE { continue }
+        for x in 0..dst_w {
+            let cx = off_x + x
+            if cx >= SPRITE_CANVAS_SIZE { continue }
+            let si = (y.to_u64() * dst_w.to_u64() + x.to_u64()) * 4
+            let di = (cy.to_u64() * SPRITE_CANVAS_SIZE.to_u64() + cx.to_u64()) * 4
+            canvas_pixels[di] = scaled.pixels[si]
+            canvas_pixels[di + 1] = scaled.pixels[si + 1]
+            canvas_pixels[di + 2] = scaled.pixels[si + 2]
+            canvas_pixels[di + 3] = scaled.pixels[si + 3]
+        }
+    }
+
+    let placed = image.Image {
+        w: SPRITE_CANVAS_SIZE,
+        h: SPRITE_CANVAS_SIZE,
+        pixels: canvas_pixels,
+    }
+    let outlined = apply_white_sticker_outline(placed, STICKER_OUTLINE_PX)
+    trim_to_alpha_bbox(outlined, 1u8)?
+}
+
+/// Encode an `image.Image` as PNG and write atomically to `path`.
+pub fn write_png_file(img: image.Image, path: str) needs { std.sys.Fs } fails { AssetError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            match try std.sys.Fs.make_dir_all(parent) {
+                .Ok(_) => {},
+                .Err(e) => fail .Io("mkdir $parent failed: $e"),
+            }
+        }
+    }
+    let encoded = match try image.png_encode(img) {
+        .Ok(b) => b,
+        .Err(e) => fail .Encode("png encode failed for $path: $e"),
+    }
+    match try std.sys.Fs.write_atomic(path, encoded.view_of()) {
+        .Ok(_) => {},
+        .Err(e) => fail .Io("write failed for $path: $e"),
+    }
+}
+
+priv struct ManifestEntry {
+    file: str
+    state: kitsu_core.State
+    pose_kind: kitsu_core.PoseKind
+}
+
+priv fn parse_scene_array(mut cur: std.json.Cursor, mut out: Vec<ManifestEntry>) {
+    loop {
+        match try cur.next_elem() {
+            .Ok(.Some(elem)) => {
+                let file = match try elem.opt_str("file") {
+                    .Ok(.Some(s)) => s,
+                    _ => "",
+                }
+                let state_s = match try elem.opt_str("state") {
+                    .Ok(.Some(s)) => s,
+                    _ => "",
+                }
+                if !file.is_empty() {
+                    let st = if !state_s.is_empty() {
+                        kitsu_core.State.parse(state_s)
+                    } else {
+                        infer_state_from_filename(file)
+                    }
+                    let pk = match try elem.opt_str("pose_kind") {
+                        .Ok(.Some(p)) if !p.is_empty() => kitsu_core.PoseKind.parse(p),
+                        _ => st.pose_kind(),
+                    }
+                    out.push(ManifestEntry { file: file, state: st, pose_kind: pk })
+                }
+            },
+            _ => break,
+        }
+    }
+}
+
+/// Infer canonical Flow `State` from a filename such as `walking_2.png`, `music_coding_blink.png`, `4_static.png`.
+pub fn infer_state_from_filename(filename: str) -> kitsu_core.State {
+    let low = kitsu_core.ascii_lower(filename.trim())
+    // Strip extension
+    let stem = if low.ends_with(".png") {
+        let v: view str = low[0..(low.len() - 4)]
+        v.to_owned()
+    } else if low.ends_with(".jpg") {
+        let v: view str = low[0..(low.len() - 4)]
+        v.to_owned()
+    } else if low.ends_with(".jpeg") {
+        let v: view str = low[0..(low.len() - 5)]
+        v.to_owned()
+    } else {
+        low
+    }
+
+    // Direct or legacy parse first
+    if kitsu_core.State.try_parse(stem) is .Some(st) {
+        return st
+    }
+
+    // Strip known suffixes (_blink, _talking, _0.._9)
+    let suffixes: [str; 12] = [
+        "_blink", "_talking", "_0", "_1", "_2", "_3", "_4", "_5", "_6", "_7", "_8", "_9",
+    ]
+    let cleaned = stem
+    for suf in suffixes {
+        if cleaned.ends_with(suf) {
+            let v: view str = cleaned[0..(cleaned.len() - suf.len())]
+            cleaned = v.to_owned()
+            break
+        }
+    }
+    if kitsu_core.State.try_parse(cleaned) is .Some(st) {
+        return st
+    }
+
+    // Legacy v3 prefixed blink/talking
+    if cleaned.contains("music_coding") { return .MusicCoding }
+    if cleaned.contains("collab_laptop") { return .CollabLaptop }
+    if cleaned.contains("collab_phone") { return .CollabPhone }
+    if cleaned.contains("collab_book") { return .CollabBook }
+    if cleaned.contains("coding") { return .Coding }
+    if cleaned.contains("music") { return .Music }
+    if cleaned.contains("video") { return .Video }
+    if cleaned.contains("static") { return .Idle }
+    .Idle
+}
+
+priv fn resolve_raw_input_file(in_dir: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    let direct = std.path.join(in_dir, file)
+    if fs_file_exists(direct) {
+        return .Some(direct)
+    }
+    // Check alternate extension (.jpg / .jpeg / .png) if Flow downloaded JPEG instead of PNG
+    let base = if file.ends_with(".png") {
+        let v: view str = file[0..(file.len() - 4)]
+        v.to_owned()
+    } else if file.ends_with(".jpg") {
+        let v: view str = file[0..(file.len() - 4)]
+        v.to_owned()
+    } else if file.ends_with(".jpeg") {
+        let v: view str = file[0..(file.len() - 5)]
+        v.to_owned()
+    } else {
+        file.clone()
+    }
+    let alts: [str; 3] = ["$base.png", "$base.jpg", "$base.jpeg"]
+    for alt in alts {
+        let cand = std.path.join(in_dir, alt)
+        if fs_file_exists(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn ensure_png_ext(name: str) -> str {
+    let low = kitsu_core.ascii_lower(name)
+    if low.ends_with(".png") {
+        name.clone()
+    } else if low.ends_with(".jpg") {
+        let v: view str = name[0..(name.len() - 4)]
+        "${v.to_owned()}.png"
+    } else if low.ends_with(".jpeg") {
+        let v: view str = name[0..(name.len() - 5)]
+        "${v.to_owned()}.png"
+    } else {
+        "$name.png"
+    }
+}
+
+/// Generate `assets/states/anim.json` v2 JSON string with trimmed relative-scale metadata
+/// plus legacy v1 `<state>_ms` keys for backward compatibility.
+pub fn encode_anim_manifest_v2_json(fps: u32 = DEFAULT_ANIM_FPS) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("{\n")
+    b.push_str("  \"version\": 2,\n")
+    b.push_str("  \"trimmed\": true,\n")
+    b.push_str("  \"fps\": $fps,\n")
+    b.push_str("  \"canvas_size\": $SPRITE_CANVAS_SIZE,\n")
+    b.push_str("  \"y_floor\": $Y_FLOOR,\n")
+    b.push_str("  \"reference_height_px\": $STANDING_HEIGHT_PX,\n")
+    b.push_str("  \"seated_height_ratio\": 0.215,\n")
+    b.push_str("  \"standing_height_ratio\": 0.275,\n")
+    b.push_str("  \"airborne_height_ratio\": 0.265,\n")
+    b.push_str("  \"max_height\": 220,\n")
+    for st in kitsu_core.State.all() {
+        let key = if st == .Idle { "idle_static_ms" } else { "${st.name()}_ms" }
+        let ms = st.default_frame_ms()
+        b.push_str("  \"$key\": $ms,\n")
+    }
+    b.push_str("  \"states\": {\n")
+    let all = kitsu_core.State.all()
+    for i in 0..all.len() {
+        let st = all[i]
+        let meta = StateAnimMeta.for_state(st, fps)
+        let comma = if i + 1 < all.len() { "," } else { "" }
+        let pk_name = meta.pose_kind.name()
+        let ratio_str = match meta.pose_kind {
+            .Standing => "1.00",
+            .Seated => "0.78",
+            .Airborne => "0.96",
+        }
+        let rel_str = match meta.pose_kind {
+            .Standing => "1.0000",
+            .Seated => "0.7810",
+            .Airborne => "0.9643",
+        }
+        b.push_str("    \"${st.name()}\": { \"duration_ms\": ${meta.duration_ms}, \"fps\": ${meta.fps}, \"pose_kind\": \"$pk_name\", \"height_ratio\": $ratio_str, \"relative_scale\": $rel_str, \"baseline_y\": ${meta.target_height_px}, \"target_height_px\": ${meta.target_height_px} }$comma\n")
+    }
+    b.push_str("  }\n")
+    b.push_str("}\n")
+    match try b.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "{}",
+    }
+}
+
+/// Resize a trimmed character preserving aspect ratio for compact widget sprites & icon (zero dead borders).
+pub fn render_compact_square(src: image.Image, dst_size: u32) -> image.Image {
+    let trimmed = match try trim_to_alpha_bbox(src, 1u8) {
+        .Ok(t) => t,
+        .Err(_) => image.Image { w: src.w, h: src.h, pixels: src.pixels.clone() },
+    }
+    let max_dim = if trimmed.w > trimmed.h { trimmed.w } else { trimmed.h }
+    if max_dim == 0 {
+        return trimmed
+    }
+    let nw = std.num.max(1u32, (trimmed.w.to_f64() * dst_size.to_f64() / max_dim.to_f64() + 0.5).to_u32())
+    let nh = std.num.max(1u32, (trimmed.h.to_f64() * dst_size.to_f64() / max_dim.to_f64() + 0.5).to_u32())
+    resize_rgba(trimmed, nw, nh)
+}
+
+priv fn find_processed_state_png(out_states_dir: str, st: kitsu_core.State) -> Option<str> needs { std.sys.Fs } {
+    let name = st.name()
+    let c0 = std.path.join(out_states_dir, "${name}_0.png")
+    if fs_file_exists(c0) { return .Some(c0) }
+    let c1 = std.path.join(out_states_dir, "${name}.png")
+    if fs_file_exists(c1) { return .Some(c1) }
+    if legacy_v3_primary_name(st) is .Some(v3) {
+        let c2 = std.path.join(out_states_dir, v3)
+        if fs_file_exists(c2) { return .Some(c2) }
+    }
+    .None
+}
+
+/// Paths configuration for `process_flow_pack`.
+@derive(Eq, Show)
+pub struct FlowPackPaths {
+    in_dir: str
+    manifest_path: str = ""
+    out_states_dir: str
+    out_sprites_dir: str = ""
+    icon_path: str = ""
+}
+
+/// Process a complete Flow sprite pack:
+/// - Reads raw JPEG/PNG files listed in `paths.manifest_path` (supports `prompts.json` `base_scenes`/`variant_scenes`,
+///   `entries`/`scenes`, or directory scan fallback)
+/// - Strips `#00FF00` chroma-key green with 4-edge flood-fill + HSV + edge despill
+/// - Normalizes to `512x512` RGBA on `y_floor=476` with coherent heights (`Standing=420`, `Seated=328`, `Airborne=405`)
+/// - Draws 6px sharp white die-cut sticker outline with 1px AA
+/// - Writes `anim.json` v2, `160x160` compact widget sprites (`idle, hover, music, chatting, grammar, error, happy`), and `icon.png`.
+pub fn process_flow_pack(paths: FlowPackPaths) -> ProcessReport needs { std.sys.Fs } fails { AssetError } {
+    let in_dir = paths.in_dir
+    let manifest_path = paths.manifest_path
+    let out_states_dir = paths.out_states_dir
+    let out_sprites_dir = paths.out_sprites_dir
+    let icon_path = paths.icon_path
+    let report = ProcessReport {}
+    let entries: Vec<ManifestEntry> = []
+
+    if !manifest_path.trim().is_empty() && fs_file_exists(manifest_path) {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(manifest_path)
+        if text_opt is .Some(text) {
+            let raw = std.bytes.of_str(text)
+            let cur = std.json.Cursor.new(raw.view_of())
+            if (try cur.opt_field("base_scenes")) is .Ok(.Some(arr)) {
+                let c = arr
+                parse_scene_array(mut c, mut entries)
+            }
+            if (try cur.opt_field("variant_scenes")) is .Ok(.Some(arr)) {
+                let c = arr
+                parse_scene_array(mut c, mut entries)
+            }
+            if (try cur.opt_field("scenes")) is .Ok(.Some(arr)) {
+                let c = arr
+                parse_scene_array(mut c, mut entries)
+            }
+            if (try cur.opt_field("entries")) is .Ok(.Some(arr)) {
+                let c = arr
+                parse_scene_array(mut c, mut entries)
+            }
+        }
+    }
+
+    // Fallback: scan in_dir for PNG/JPEG files if manifest yielded nothing
+    if entries.is_empty() {
+        if (try std.sys.Fs.list(in_dir)) is .Ok(dir_entries) {
+            for de in dir_entries {
+                let low = kitsu_core.ascii_lower(de.name)
+                if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") {
+                    let st = infer_state_from_filename(de.name)
+                    entries.push(ManifestEntry {
+                        file: de.name.clone(),
+                        state: st,
+                        pose_kind: st.pose_kind(),
+                    })
+                }
+            }
+        }
+    }
+
+    if !out_states_dir.is_empty() {
+        match try std.sys.Fs.make_dir_all(out_states_dir) {
+            .Ok(_) => {},
+            .Err(e) => fail .Io("mkdir $out_states_dir failed: $e"),
+        }
+    }
+
+    for entry in entries {
+        if resolve_raw_input_file(in_dir, entry.file) is .Some(src_path) {
+            let raw_img = decode_image_file(src_path)?
+            let norm = normalize_flow_image(raw_img, entry.pose_kind)?
+            let out_name = ensure_png_ext(entry.file)
+            let out_path = std.path.join(out_states_dir, out_name)
+            write_png_file(norm, out_path)?
+            report.processed_states = report.processed_states + 1
+        } else {
+            report.warnings.push("missing input file: ${entry.file}")
+        }
+    }
+
+    // Write anim.json v2
+    let anim_json = encode_anim_manifest_v2_json(DEFAULT_ANIM_FPS)
+    let anim_path = std.path.join(out_states_dir, "anim.json")
+    let anim_bytes = std.bytes.of_str(anim_json)
+    match try std.sys.Fs.write_atomic(anim_path, anim_bytes.view_of()) {
+        .Ok(_) => { report.anim_json_written = true },
+        .Err(e) => fail .Io("write anim.json failed: $e"),
+    }
+
+    // Generate 160x160 compact widget sprites
+    if !out_sprites_dir.is_empty() {
+        match try std.sys.Fs.make_dir_all(out_sprites_dir) {
+            .Ok(_) => {},
+            .Err(e) => fail .Io("mkdir $out_sprites_dir failed: $e"),
+        }
+        let sprite_map: [(str, kitsu_core.State); 7] = [
+            ("idle", .Idle),
+            ("hover", .Surprised),
+            ("music", .Music),
+            ("chatting", .Idle),
+            ("grammar", .Writing),
+            ("error", .Error),
+            ("happy", .Happy),
+        ]
+        let idle_fallback = find_processed_state_png(out_states_dir, .Idle) ?? ""
+        for pair in sprite_map {
+            let sprite_name = pair.0
+            let target_st = pair.1
+            let src_opt: Option<str> = if sprite_name == "chatting" {
+                let talk_p = std.path.join(out_states_dir, "idle_talking.png")
+                if fs_file_exists(talk_p) {
+                    .Some(talk_p)
+                } else {
+                    find_processed_state_png(out_states_dir, target_st)
+                }
+            } else {
+                find_processed_state_png(out_states_dir, target_st)
+            }
+            let write_one = false
+            match src_opt {
+                .Some(p) => {
+                    let img = decode_image_file(p)?
+                    let compact = render_compact_square(img, WIDGET_SPRITE_160)
+                    write_png_file(compact, std.path.join(out_sprites_dir, "$sprite_name.png"))?
+                    write_one = true
+                },
+                .None => {
+                    if !idle_fallback.is_empty() {
+                        let img = decode_image_file(idle_fallback)?
+                        let compact = render_compact_square(img, WIDGET_SPRITE_160)
+                        write_png_file(compact, std.path.join(out_sprites_dir, "$sprite_name.png"))?
+                        write_one = true
+                    }
+                },
+            }
+            if write_one {
+                report.generated_sprites = report.generated_sprites + 1
+            }
+        }
+    }
+
+    // Generate app icon (256x256)
+    if !icon_path.trim().is_empty() {
+        let icon_src: Option<str> = match find_processed_state_png(out_states_dir, .Idle) {
+            .Some(p) => .Some(p),
+            .None => find_processed_state_png(out_states_dir, .Happy),
+        }
+        if icon_src is .Some(sp) {
+            let img = decode_image_file(sp)?
+            let icon_img = render_compact_square(img, ICON_SIZE)
+            write_png_file(icon_img, icon_path)?
+            report.icon_written = true
+        }
+    }
+
+    report
+}
+
+/// Validate a states directory:
+/// - Every `.png` is tightly trimmed to visible silhouette (no dead transparent margins around any side)
+/// - Real transparency (background pixels with alpha=0 exist)
+/// - Zero residual `#00FF00` chroma-key green pixels
+/// - Coherent seated (`~328px`) vs standing (`~420px`) vs airborne (`~405px`) heights.
+pub fn verify_states_dir(states_dir: str) -> VerifyReport needs { std.sys.Fs } {
+    let report = VerifyReport {}
+    let entries = match try std.sys.Fs.list(states_dir) {
+        .Ok(e) => e,
+        .Err(e) => {
+            report.ok = false
+            report.issues.push("cannot list states_dir $states_dir: $e")
+            return report
+        },
+    }
+
+    let seated_sum: f64 = 0.0
+    let standing_sum: f64 = 0.0
+
+    for de in entries {
+        let low = kitsu_core.ascii_lower(de.name)
+        if !low.ends_with(".png") {
+            continue
+        }
+        let full_path = std.path.join(states_dir, de.name)
+        let img = match try decode_image_file(full_path) {
+            .Ok(im) => im,
+            .Err(e) => {
+                report.ok = false
+                report.issues.push("${de.name}: decode failed ($e)")
+                continue
+            },
+        }
+        report.checked_files = report.checked_files + 1
+
+        // 1. Sanity bounds & no empty dimensions
+        if img.w < 64 || img.h < 64 || img.w > SPRITE_CANVAS_SIZE || img.h > SPRITE_CANVAS_SIZE {
+            report.ok = false
+            report.issues.push("${de.name}: invalid dimensions ${img.w}x${img.h}")
+            continue
+        }
+
+        // 2. Transparency + zero residual #00FF00 chroma green pixels
+        let transparent_count: u64 = 0
+        let chroma_leaks: u64 = 0
+        let total = img.w.to_u64() * img.h.to_u64()
+        for i in 0..total {
+            let b = i * 4
+            let r = img.pixels[b]
+            let g = img.pixels[b + 1]
+            let bl = img.pixels[b + 2]
+            let a = img.pixels[b + 3]
+            if a == 0u8 {
+                transparent_count = transparent_count + 1
+            } else if a >= 16u8 && is_chroma_green_pixel(r, g, bl) {
+                chroma_leaks = chroma_leaks + 1
+            }
+        }
+        if transparent_count == 0 {
+            report.ok = false
+            report.issues.push("${de.name}: no transparent pixels found")
+        }
+        if chroma_leaks > 0 {
+            report.ok = false
+            report.issues.push("${de.name}: found $chroma_leaks residual chroma-key green pixels")
+        }
+
+        // 3. Tight trim check: no dead transparent borders (> 2px) on any side
+        if find_alpha_bbox(img, 1u8) is .Some(tight) {
+            let m_left = tight.min_x
+            let m_top = tight.min_y
+            let m_right = img.w - tight.max_x
+            let m_bottom = img.h - tight.max_y
+            if m_left > 2u32 || m_top > 2u32 || m_right > 2u32 || m_bottom > 2u32 {
+                report.ok = false
+                report.issues.push("${de.name}: untrimmed transparent borders L=${m_left} T=${m_top} R=${m_right} B=${m_bottom}")
+            }
+        } else {
+            report.ok = false
+            report.issues.push("${de.name}: completely empty/transparent image")
+            continue
+        }
+
+        // 4. Coherent seated (~328px) vs standing (~420px) vs airborne (~405px) heights
+        if find_alpha_bbox(img, 16u8) is .Some(bbox) {
+            let span_h = bbox.height()
+            let st = infer_state_from_filename(de.name)
+            let pk = st.pose_kind()
+            match pk {
+                .Seated => {
+                    report.seated_count = report.seated_count + 1
+                    seated_sum = seated_sum + span_h.to_f64()
+                    if span_h < 308u32 || span_h > 348u32 {
+                        report.ok = false
+                        report.issues.push("${de.name}: seated height ${span_h}px outside coherent range 308..348px (target 328px)")
+                    }
+                },
+                .Standing => {
+                    report.standing_count = report.standing_count + 1
+                    standing_sum = standing_sum + span_h.to_f64()
+                    if span_h < 400u32 || span_h > 440u32 {
+                        report.ok = false
+                        report.issues.push("${de.name}: standing height ${span_h}px outside coherent range 400..440px (target 420px)")
+                    }
+                },
+                .Airborne => {
+                    report.airborne_count = report.airborne_count + 1
+                    if span_h < 375u32 || span_h > 435u32 {
+                        report.ok = false
+                        report.issues.push("${de.name}: airborne height ${span_h}px outside coherent range 375..435px (target 405px)")
+                    }
+                },
+            }
+        } else {
+            report.ok = false
+            report.issues.push("${de.name}: completely empty/transparent image")
+        }
+    }
+
+    if report.checked_files == 0 {
+        report.ok = false
+        report.issues.push("no PNG files found in $states_dir")
+    }
+    if report.seated_count > 0 {
+        report.avg_seated_h = seated_sum / report.seated_count.to_f64()
+    }
+    if report.standing_count > 0 {
+        report.avg_standing_h = standing_sum / report.standing_count.to_f64()
+    }
+    if report.seated_count > 0 && report.standing_count > 0 {
+        if report.avg_standing_h <= report.avg_seated_h + 50.0 {
+            report.ok = false
+            report.issues.push("standing avg (${report.avg_standing_h}) not coherently taller than seated avg (${report.avg_seated_h})")
+        }
+    }
+
+    report
+}
+
+/// Apply a custom avatar image: 1:1 center square crop + bilinear resize to `size x size` PNG.
+pub fn apply_avatar(src_path: str, dst_path: str, size: u32 = AVATAR_SIZE) needs { std.sys.Fs } fails { AssetError } {
+    if size < 32 || size > 1024 {
+        fail .InvalidInput("avatar size $size out of bounds 32..1024")
+    }
+    let img = decode_image_file(src_path)?
+    if img.w == 0 || img.h == 0 {
+        fail .InvalidInput("source avatar has zero dimensions")
+    }
+    let side = if img.w < img.h { img.w } else { img.h }
+    let sx = (img.w - side) / 2
+    let sy = (img.h - side) / 2
+    let cropped = resize_rgba_region(img, sx, sy, side, side, size, size)
+    write_png_file(cropped, dst_path)?
+}
+
+/// Reset custom avatar by removing `custom_avatar_path` if it exists.
+pub fn reset_avatar(custom_avatar_path: str) -> bool needs { std.sys.Fs } fails { AssetError } {
+    if !fs_file_exists(custom_avatar_path) {
+        return false
+    }
+    match try std.sys.Fs.remove(custom_avatar_path) {
+        .Ok(_) => true,
+        .Err(e) => fail .Io("failed to remove $custom_avatar_path: $e"),
+    }
+}

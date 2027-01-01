@@ -1,0 +1,248 @@
+namespace kitsu_assets
+
+pub const SPRITE_CANVAS_SIZE: u32 = kitsu_core.CANVAS_SIZE
+pub const Y_FLOOR: u32 = kitsu_core.Y_FLOOR
+pub const STANDING_HEIGHT_PX: u32 = kitsu_core.STANDING_HEIGHT_PX
+pub const SEATED_HEIGHT_PX: u32 = kitsu_core.SEATED_HEIGHT_PX
+pub const AIRBORNE_HEIGHT_PX: u32 = kitsu_core.AIRBORNE_HEIGHT_PX
+pub const STICKER_OUTLINE_PX: u32 = 6
+pub const WIDGET_SPRITE_112: u32 = 112
+pub const WIDGET_SPRITE_160: u32 = 160
+pub const ICON_SIZE: u32 = 256
+pub const AVATAR_SIZE: u32 = 256
+pub const DEFAULT_ANIM_FPS: u32 = 24
+pub const MAX_ANIM_FRAMES: u64 = 16
+
+pub fn sprite_canvas_size() -> u32 {
+    SPRITE_CANVAS_SIZE
+}
+
+pub fn y_floor() -> u32 {
+    Y_FLOOR
+}
+
+pub fn seated_height_px() -> u32 {
+    SEATED_HEIGHT_PX
+}
+
+pub fn standing_height_px() -> u32 {
+    STANDING_HEIGHT_PX
+}
+
+pub fn airborne_height_px() -> u32 {
+    AIRBORNE_HEIGHT_PX
+}
+
+pub fn default_state() -> kitsu_core.State {
+    .Idle
+}
+
+/// Optional facial expression overlay when querying a frame for a Flow state.
+@derive(Copy, Eq, Show)
+pub enum FrameOverlay {
+    Normal
+    Blink
+    Talking
+}
+
+/// Premultiplied ARGB8888 decoded sprite frame ready for Wayland SHM / Cairo blitting.
+pub struct AnimFrame {
+    w: u32 = 0
+    h: u32 = 0
+    pixels: Vec<u32> = []
+}
+
+pub fn AnimFrame.empty() -> AnimFrame {
+    AnimFrame {}
+}
+
+pub fn AnimFrame.is_valid(f: AnimFrame) -> bool {
+    f.w > 0 && f.h > 0 && f.pixels.len() == (f.w.to_u64() * f.h.to_u64())
+}
+
+/// Per-state geometry and animation metadata stored in `assets/states/anim.json` v2.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StateAnimMeta {
+    duration_ms: u32 = 300
+    fps: u32 = DEFAULT_ANIM_FPS
+    pose_kind: kitsu_core.PoseKind = .Seated
+    height_ratio: f64 = 0.78
+    relative_scale: f64 = 0.781
+    width: u32 = 0
+    height: u32 = 0
+    baseline_y: u32 = SEATED_HEIGHT_PX
+    target_height_px: u32 = SEATED_HEIGHT_PX
+}
+
+pub fn StateAnimMeta.for_state(st: kitsu_core.State, fps: u32 = DEFAULT_ANIM_FPS) -> StateAnimMeta {
+    let g = st.geometry()
+    let rel = g.target_height_px.to_f64() / STANDING_HEIGHT_PX.to_f64()
+    StateAnimMeta {
+        duration_ms: st.default_frame_ms(),
+        fps: fps,
+        pose_kind: g.pose_kind,
+        height_ratio: g.height_ratio,
+        relative_scale: rel,
+        width: 0,
+        height: g.target_height_px,
+        baseline_y: g.target_height_px,
+        target_height_px: g.target_height_px,
+    }
+}
+
+/// Animation sequence for one of the 20 Flow states.
+pub struct AnimSeq {
+    state: kitsu_core.State = .Idle
+    frames: Vec<AnimFrame> = []
+    blink: Option<AnimFrame> = .None
+    talking: Option<AnimFrame> = .None
+    meta: StateAnimMeta = StateAnimMeta {}
+    has_custom_frames: bool = false
+}
+
+pub fn AnimSeq.empty_for(st: kitsu_core.State) -> AnimSeq {
+    AnimSeq {
+        state: st,
+        meta: StateAnimMeta.for_state(st),
+    }
+}
+
+pub fn AnimSeq.frame_count(seq: AnimSeq) -> u64 {
+    seq.frames.len()
+}
+
+/// Parsed `assets/states/anim.json` v2 (trimmed relative-scale and backward-compatible v1).
+pub struct AnimManifest {
+    version: u32 = 2
+    trimmed: bool = true
+    fps: u32 = DEFAULT_ANIM_FPS
+    canvas_size: u32 = SPRITE_CANVAS_SIZE
+    y_floor: u32 = Y_FLOOR
+    reference_height_px: u32 = STANDING_HEIGHT_PX
+    seated_height_ratio: f64 = 0.215
+    standing_height_ratio: f64 = 0.275
+    airborne_height_ratio: f64 = 0.265
+    max_height: u32 = 220
+    per_state: Vec<StateAnimMeta> = []
+}
+
+pub fn AnimManifest.default() -> AnimManifest {
+    let list: Vec<StateAnimMeta> = []
+    for st in kitsu_core.State.all() {
+        list.push(StateAnimMeta.for_state(st, DEFAULT_ANIM_FPS))
+    }
+    AnimManifest {
+        version: 2,
+        trimmed: true,
+        fps: DEFAULT_ANIM_FPS,
+        canvas_size: SPRITE_CANVAS_SIZE,
+        y_floor: Y_FLOOR,
+        reference_height_px: STANDING_HEIGHT_PX,
+        seated_height_ratio: 0.215,
+        standing_height_ratio: 0.275,
+        airborne_height_ratio: 0.265,
+        max_height: 220,
+        per_state: list,
+    }
+}
+
+pub fn AnimManifest.meta_for(m: AnimManifest, st: kitsu_core.State) -> StateAnimMeta {
+    let idx = st.index()
+    if idx < m.per_state.len() {
+        m.per_state[idx]
+    } else {
+        StateAnimMeta.for_state(st, m.fps)
+    }
+}
+
+/// Compact widget sprite slots (`112px` for Wayland widget mode, `160px` for HiDPI/GTK).
+pub struct WidgetSprites {
+    idle_112: AnimFrame = AnimFrame {}
+    hover_112: AnimFrame = AnimFrame {}
+    music_112: AnimFrame = AnimFrame {}
+    chatting_112: AnimFrame = AnimFrame {}
+    grammar_112: AnimFrame = AnimFrame {}
+    error_112: AnimFrame = AnimFrame {}
+    happy_112: AnimFrame = AnimFrame {}
+    idle_160: AnimFrame = AnimFrame {}
+    hover_160: AnimFrame = AnimFrame {}
+    music_160: AnimFrame = AnimFrame {}
+    chatting_160: AnimFrame = AnimFrame {}
+    grammar_160: AnimFrame = AnimFrame {}
+    error_160: AnimFrame = AnimFrame {}
+    happy_160: AnimFrame = AnimFrame {}
+}
+
+/// Complete preloaded asset bundle for both Assistant (20 Flow states) and Compact Widget modes.
+pub struct Assets {
+    states: Vec<AnimSeq> = []
+    global_blink: Option<AnimFrame> = .None
+    widget: WidgetSprites = WidgetSprites {}
+    manifest: AnimManifest = AnimManifest {}
+    states_dir: str = ""
+    sprites_dir: str = ""
+}
+
+@derive(Eq, Show)
+pub enum AssetError {
+    Io(str)
+    Decode(str)
+    Encode(str)
+    EmptyForeground(str)
+    InvalidInput(str)
+}
+
+/// Summary produced by `process_flow_pack`.
+@derive(Eq, Show)
+pub struct ProcessReport {
+    processed_states: u32 = 0
+    generated_sprites: u32 = 0
+    icon_written: bool = false
+    anim_json_written: bool = false
+    warnings: Vec<str> = []
+}
+
+/// Summary produced by `verify_states_dir`.
+@derive(Eq, Show)
+pub struct VerifyReport {
+    ok: bool = true
+    checked_files: u32 = 0
+    seated_count: u32 = 0
+    standing_count: u32 = 0
+    airborne_count: u32 = 0
+    avg_seated_h: f64 = 0.0
+    avg_standing_h: f64 = 0.0
+    issues: Vec<str> = []
+}
+
+/// Pack premultiplied ARGB8888 pixel from straight RGBA8 bytes.
+pub fn premul_argb8888(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let au = a.to_u32()
+    let pr = (r.to_u32() * au + 127u32) / 255u32
+    let pg = (g.to_u32() * au + 127u32) / 255u32
+    let pb = (b.to_u32() * au + 127u32) / 255u32
+    (au << 24) | (pr << 16) | (pg << 8) | pb
+}
+
+/// Convert an `image.Image` (straight RGBA8) to a premultiplied ARGB8888 `AnimFrame`.
+pub fn rgba_image_to_argb_frame(img: image.Image) -> AnimFrame {
+    let total = img.w.to_u64() * img.h.to_u64()
+    let out: Vec<u32> = Vec.with_capacity(total)
+    for i in 0..total {
+        let base = i * 4
+        if base + 3 < img.pixels.len() {
+            let r = img.pixels[base]
+            let g = img.pixels[base + 1]
+            let b = img.pixels[base + 2]
+            let a = img.pixels[base + 3]
+            out.push(premul_argb8888(r, g, b, a))
+        } else {
+            out.push(0u32)
+        }
+    }
+    AnimFrame {
+        w: img.w,
+        h: img.h,
+        pixels: out,
+    }
+}

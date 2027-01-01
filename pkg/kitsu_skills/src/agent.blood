@@ -1,0 +1,249 @@
+namespace kitsu_skills
+
+@derive(Eq, Show)
+pub struct ToolCall {
+    pub name: str
+    pub args_json: str
+}
+
+@derive(Eq, Show)
+pub enum SlashOutcome {
+    NotSlash
+    Reply(str)
+    ClearChat
+    BubbleFact
+    ModelChanged { model: str, reply: str }
+}
+
+/// Safe parser for ```` ```tool:name {...}``` ````, ```` ```tool {...}``` ````, and `{"tool": "...", "args": {...}}`.
+pub fn detect_tool_call(text: str) -> Option<ToolCall> {
+    if text.is_empty() {
+        return .None
+    }
+    if (try text.find("```tool:")) is .Ok(start) {
+        let after = text[(start + 8)..text.len()]
+        if (try after.find("```")) is .Ok(end_fence) {
+            let block = after[0..end_fence]
+            if (try block.find("{")) is .Ok(brace) {
+                let name = block[0..brace].trim().clone()
+                let json_body = block[brace..block.len()].trim().clone()
+                if !name.is_empty() && !json_body.is_empty() {
+                    return .Some(ToolCall { name, args_json: json_body })
+                }
+            }
+        }
+    }
+    if (try text.find("```tool")) is .Ok(start) {
+        let after = text[(start + 7)..text.len()]
+        if (try after.find("```")) is .Ok(end_fence) {
+            let block = after[0..end_fence].trim()
+            if (try block.find("{")) is .Ok(brace) {
+                let json_body = block[brace..block.len()].trim()
+                let bytes = std.bytes.of_str(json_body)
+                let cur = std.json.Cursor.new(bytes.view_of())
+                let name = match try cur.opt_str("tool") {
+                    .Ok(.Some(v)) => v,
+                    _ => match try cur.opt_str("name") {
+                        .Ok(.Some(v2)) => v2,
+                        _ => "",
+                    },
+                }
+                if !name.is_empty() {
+                    return .Some(ToolCall { name, args_json: json_body.clone() })
+                }
+            }
+        }
+    }
+    if (try text.find("{\"tool\"")) is .Ok(start) {
+        let sub = text[start..text.len()]
+        if (try sub.find("}")) is .Ok(last_b) {
+            let candidate = sub[0..(last_b + 1)]
+            let bytes = std.bytes.of_str(candidate)
+            let cur = std.json.Cursor.new(bytes.view_of())
+            if (try cur.opt_str("tool")) is .Ok(.Some(name)) {
+                if !name.is_empty() {
+                    return .Some(ToolCall { name, args_json: candidate.clone() })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Zero-emoji system prompt listing active OpenClaw skills.
+pub fn get_system_prompt(flags: kitsu_core.SkillFlags) -> str {
+    let lines = ""
+    let idx: u64 = 1
+    for m in active_skill_catalog(flags) {
+        lines.push("${idx}. ${m.name}: ${m.description}\n")
+        idx = idx + 1
+    }
+    "Eres Kitsu (OpenClaw), un asistente de escritorio local ultraligero impulsado por llama.cpp.\nHabilidades activas del sistema:\n${lines}\nSi el usuario solicita explicitamente ejecutar una accion del sistema, usa el bloque:\n```tool:nombre_habilidad\n{\"parametro\": \"valor\"}\n```\nSi el usuario conversa o hace una pregunta general, responde directamente en espanol con claridad, sin usar emojis y sin invocar herramientas innecesarias."
+}
+
+pub fn help_text() -> str {
+    "**[OpenClaw Agent - Comandos Disponibles]**\n- `/sys` o `/status` - Diagnostico de CPU, RAM del sistema, RSS y almacenamiento\n- `/music` o `/player` - Estado actual de YouTube Music y Spotify\n- `/next`, `/prev`, `/play`, `/pause` - Controles directos de reproduccion\n- `/sh <comando>` - Ejecuta un comando en terminal con control de timeout\n- `/search <consulta>` - Busqueda rapida en la web\n- `/app <nombre>` - Inicia una aplicacion (spotify, youtube music, terminal, navegador)\n- `/shot` o `/screenshot` - Toma una captura de pantalla\n- `/skills` - Lista el catalogo de habilidades activas\n- `/gateway [mensaje]` - Verifica o envia un payload al Gateway de OpenClaw\n- `/model <nombre>` - Cambia el modelo local GGUF o Cloud\n- `/bubble` - Muestra un dato en vivo del sistema o telemetria\n- `/clear` - Reinicia el historial de conversacion y libera memoria"
+}
+
+fn split_slash(text: str) -> Option<(str, str)> {
+    let t = text.trim()
+    if !t.starts_with("/") || t.len() < 2 {
+        return .None
+    }
+    let rest = t[1..t.len()].clone()
+    if (try rest.find(" ")) is .Ok(sp) {
+        let head = kitsu_core.ascii_lower(rest[0..sp].clone())
+        let tail = rest[(sp + 1)..rest.len()].trim().clone()
+        .Some((head, tail))
+    } else {
+        .Some((kitsu_core.ascii_lower(rest), ""))
+    }
+}
+
+pub fn handle_slash_command(
+    text: str,
+    cfg: kitsu_core.Config,
+) -> SlashOutcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (cmd, arg) = match split_slash(text) {
+        .Some(pair) => pair,
+        .None => return .NotSlash,
+    }
+    match cmd {
+        "help" | "ayuda" => .Reply(help_text()),
+        "skills" | "habilidades" => {
+            let out = "**[Catalogo de Habilidades OpenClaw Activas]**\n"
+            for m in active_skill_catalog(cfg.skills) {
+                out.push("- **${m.name}**: ${m.description}\n")
+            }
+            .Reply(out.trim().clone())
+        },
+        "sys" | "status" => {
+            let (_, res) = run_system_info()
+            .Reply(res)
+        },
+        "music" | "player" | "reproductor" => {
+            let (_, res) = run_media_control("status")
+            .Reply(res)
+        },
+        "next" | "siguiente" => {
+            let (_, res) = run_media_control("next")
+            .Reply(res)
+        },
+        "prev" | "anterior" => {
+            let (_, res) = run_media_control("prev")
+            .Reply(res)
+        },
+        "play" => {
+            let (_, res) = run_media_control("play")
+            .Reply(res)
+        },
+        "pause" => {
+            let (_, res) = run_media_control("pause")
+            .Reply(res)
+        },
+        "toggle" => {
+            let (_, res) = run_media_control("play_pause")
+            .Reply(res)
+        },
+        "sh" | "bash" | "exec" => {
+            if arg.is_empty() {
+                .Reply("[Aviso] Uso: `/sh <comando bash>` (ejemplo: `/sh free -h`)")
+            } else {
+                let (_, res) = run_bash(arg, cfg.skills)
+                .Reply(res)
+            }
+        },
+        "search" | "buscar" => {
+            if arg.is_empty() {
+                .Reply("[Aviso] Uso: `/search <termino>`")
+            } else {
+                let (_, res) = run_web_search(arg)
+                .Reply(res)
+            }
+        },
+        "app" | "abrir" => {
+            if arg.is_empty() {
+                .Reply("[Aviso] Uso: `/app <nombre>` (ejemplo: `/app spotify` o `/app youtube music`)")
+            } else {
+                let (_, res) = run_app_launch(arg)
+                .Reply(res)
+            }
+        },
+        "shot" | "screenshot" | "captura" => {
+            let (_, res) = run_screenshot("")
+            .Reply(res)
+        },
+        "gateway" | "openclaw" => {
+            let act = if arg.is_empty() { "status" } else { "send" }
+            let (_, res) = run_openclaw_gateway(act, arg, cfg.openclaw_gateway_url)
+            .Reply(res)
+        },
+        "bubble" | "burbuja" | "info" => .BubbleFact,
+        "clear" | "limpiar" => .ClearChat,
+        "model" | "modelo" => {
+            if arg.is_empty() {
+                .Reply("**[Modelos Configurados]**\n- Chat Local: `${cfg.chat_model}`\n- Gramatica Local: `${cfg.grammar_model}`\n- Proveedor Activo: `${cfg.inference_provider}`")
+            } else {
+                .ModelChanged {
+                    model: arg.clone(),
+                    reply: "[Configuracion] Modelo conversacional actualizado a: **${arg}**",
+                }
+            }
+        },
+        _ => .NotSlash,
+    }
+}
+
+pub fn execute_tool_call(
+    call: ToolCall,
+    cfg: kitsu_core.Config,
+    secrets: kitsu_core.Secrets,
+) -> (bool, str) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let bytes = std.bytes.of_str(call.args_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let args_cur = match try cur.opt_field("args") {
+        .Ok(.Some(a)) => a,
+        _ => cur,
+    }
+    match kitsu_core.ascii_lower(call.name) {
+        "system_info" => run_system_info(),
+        "bash" => {
+            let cmd = match try args_cur.str_or("command", "") { .Ok(v) => v, .Err(_) => "" }
+            if cmd.is_empty() {
+                let cmd2 = match try args_cur.str_or("cmd", "") { .Ok(v) => v, .Err(_) => "" }
+                run_bash(cmd2, cfg.skills)
+            } else {
+                run_bash(cmd, cfg.skills)
+            }
+        },
+        "media_control" => {
+            let act = match try args_cur.str_or("action", "status") { .Ok(v) => v, .Err(_) => "status" }
+            run_media_control(act)
+        },
+        "web_search" => {
+            let q = match try args_cur.str_or("query", "") { .Ok(v) => v, .Err(_) => "" }
+            run_web_search(q)
+        },
+        "app_launch" => {
+            let app = match try args_cur.str_or("app", "") { .Ok(v) => v, .Err(_) => "" }
+            run_app_launch(app)
+        },
+        "screenshot" => run_screenshot(""),
+        "notify" => {
+            let t = match try args_cur.str_or("title", "Kitsu Desktop AI") { .Ok(v) => v, .Err(_) => "Kitsu Desktop AI" }
+            let m = match try args_cur.str_or("message", "Aviso del asistente") { .Ok(v) => v, .Err(_) => "Aviso del asistente" }
+            run_notify(t, m)
+        },
+        "openclaw_gateway" => {
+            let act = match try args_cur.str_or("action", "status") { .Ok(v) => v, .Err(_) => "status" }
+            let p = match try args_cur.str_or("payload", "") { .Ok(v) => v, .Err(_) => "" }
+            run_openclaw_gateway(act, p, cfg.openclaw_gateway_url)
+        },
+        "writing" => {
+            let act = match try args_cur.str_or("action", "grammar") { .Ok(v) => v, .Err(_) => "grammar" }
+            let txt = match try args_cur.str_or("text", "") { .Ok(v) => v, .Err(_) => "" }
+            transform_writing(act, txt, cfg, secrets)
+        },
+        _ => (false, "[OpenClaw] Habilidad desconocida: ${call.name}"),
+    }
+}

@@ -1,0 +1,136 @@
+namespace kitsu_ui.gtk_suite.bubbles
+
+// Floating Telemetry & AI Commentary Data Bubbles for GTK3 + Wayland layer-shell.
+// Zero emojis, zero placeholder text, category accent coloring, real-time repositioning.
+
+pub const CAT_SYSTEM: i32 = 0
+pub const CAT_WEATHER: i32 = 1
+pub const CAT_FINANCE: i32 = 2
+pub const CAT_MUSIC: i32 = 3
+pub const CAT_NOTIF: i32 = 4
+
+@derive(Copy, Eq, Show)
+pub struct BubbleGeom {
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+}
+
+pub struct DataBubble {
+    visible: bool = false
+    current_text: str = ""
+    current_cat: i32 = CAT_SYSTEM
+    cycle_index: u64 = 0
+}
+
+pub fn DataBubble.new() -> DataBubble {
+    DataBubble {}
+}
+
+pub fn category_from_telemetry(cat: kitsu_core.TelemetryCategory) -> i32 {
+    match cat {
+        .Weather => CAT_WEATHER,
+        .Forex | .Crypto => CAT_FINANCE,
+        .System | .Clock => CAT_SYSTEM,
+    }
+}
+
+pub fn category_from_text(text: str) -> i32 {
+    if text.contains("Clima") || text.contains("°") {
+        CAT_WEATHER
+    } else if text.contains("BTC") || text.contains("ETH") || text.contains("SOL") || text.contains("USD") || text.contains("EUR") {
+        CAT_FINANCE
+    } else if text.contains("Music") || text.contains("Spotify") {
+        CAT_MUSIC
+    } else if text.contains("Aviso") || text.contains("Notificacion") {
+        CAT_NOTIF
+    } else {
+        CAT_SYSTEM
+    }
+}
+
+pub fn compute_geometry(
+    text: str,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    sw: i32,
+    sh: i32,
+) -> BubbleGeom {
+    let bw = std.num.clamp(text.len().to_i32() * 7 + 40, 170, 320)
+    let lines = std.num.clamp((text.len().to_i32() / 36) + 1, 1, 4)
+    let bh = std.num.clamp(lines * 20 + 26, 48, 120)
+    let on_right_half = (wx + ww / 2) >= (sw / 2)
+    let raw_x = if on_right_half { wx - bw - 8 } else { wx + ww + 8 }
+    let x = std.num.clamp(raw_x, 8, std.num.max(8, sw - bw - 8))
+    let raw_y = wy + (wh - bh) / 2
+    let y = std.num.clamp(raw_y, 8, std.num.max(8, sh - bh - 8))
+    BubbleGeom { x: x, y: y, w: bw, h: bh }
+}
+
+pub fn DataBubble.show(
+    mut b: DataBubble,
+    text: str,
+    category: i32,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    sw: i32,
+    sh: i32,
+    duration_ms: i32,
+) needs { kitsu_ui.NativeUi } {
+    let clean = text.trim()
+    if clean.is_empty() {
+        b.hide()
+        return
+    }
+    b.visible = true
+    b.current_text = clean.clone()
+    b.current_cat = category
+    let g = compute_geometry(clean, wx, wy, ww, wh, sw, sh)
+    let bytes = kitsu_ui.str_bytes(clean)
+    kitsu_ui.NativeUi.gtk_bubble_show(bytes.view_of(), category, g.x, g.y, g.w, g.h, duration_ms)
+}
+
+pub fn DataBubble.reposition(
+    b: DataBubble,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    sw: i32,
+    sh: i32,
+) needs { kitsu_ui.NativeUi } {
+    if b.visible && !b.current_text.is_empty() {
+        let g = compute_geometry(b.current_text, wx, wy, ww, wh, sw, sh)
+        kitsu_ui.NativeUi.gtk_bubble_reposition(g.x, g.y)
+    }
+}
+
+pub fn DataBubble.hide(mut b: DataBubble) needs { kitsu_ui.NativeUi } {
+    b.visible = false
+    b.current_text = ""
+    kitsu_ui.NativeUi.gtk_bubble_hide()
+}
+
+pub fn DataBubble.next_category(mut b: DataBubble) -> kitsu_core.TelemetryCategory {
+    let cat = match b.cycle_index % 4u64 {
+        0u64 => kitsu_core.TelemetryCategory.Weather,
+        1u64 => kitsu_core.TelemetryCategory.Forex,
+        2u64 => kitsu_core.TelemetryCategory.Crypto,
+        _ => kitsu_core.TelemetryCategory.System,
+    }
+    b.cycle_index = b.cycle_index + 1u64
+    cat
+}
+
+test "bubbles category detection and side placement" {
+    assert category_from_text("11° afuera, deberias abrigarte!") == CAT_WEATHER
+    assert category_from_text("BTC sube 3.2%") == CAT_FINANCE
+    let g = compute_geometry("11° afuera, deberias abrigarte!", 1600, 760, 260, 280, 1920, 1080)
+    assert g.x < 1600
+    assert g.x >= 8
+}

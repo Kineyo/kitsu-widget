@@ -1,0 +1,972 @@
+namespace kitsu_ui.renderer2d
+
+// Pure Blood ARGB8888 premultiplied 2D compositor ported from src/render.c.
+//
+// CRITICAL HEIGHT NORMALIZATION:
+// Every state PNG in assets/states/ is a canonical 512x512 RGBA canvas where:
+//   - Standing poses (Walking, Happy, Surprised)        = 420px tall
+//   - Seated poses (Idle, Music, Coding, Error, etc.)   = 328px tall
+//   - Airborne poses (Dragged, Falling)                 = 405px tall
+//   - Floor anchor line                                 = y_floor (476)
+//
+// We scale the ENTIRE 512x512 canvas with ONE fixed scale factor:
+//     scale = target_standing_h / 512.0
+// so Kitsu's head, glasses, and torso stay 100% identical in size across
+// sitting, lifted (dragged), falling, and standing up to walk!
+
+pub const WIDGET_SPRITE_SIZE: i32 = 112
+pub const WIDGET_SURFACE_W: i32 = 460
+pub const WIDGET_SURFACE_H: i32 = 144
+
+pub const ASSISTANT_SURFACE_W: i32 = 580
+pub const ASSISTANT_SURFACE_H: i32 = 320
+pub const ASSISTANT_DEFAULT_CANVAS_H: f64 = 260.0
+
+/// Screen-height-relative sizing ratios (balanced medium companion on any monitor):
+///   - Seated  ~= 21.5% of monitor height (165px @ 768p, 220px @ 1024p, 232px @ 1080p)
+///   - Standing ~= 27.5% of monitor height (211px @ 768p, 282px @ 1024p, 297px @ 1080p)
+///   - Airborne ~= 26.5% of monitor height (204px @ 768p, 272px @ 1024p, 286px @ 1080p)
+pub const STANDING_SCREEN_RATIO: f64 = 0.275
+pub const SEATED_SCREEN_RATIO: f64 = 0.275 * 328.0 / 420.0
+pub const WIDGET_SCREEN_RATIO: f64 = 0.12
+
+/// Compute standing target sprite height in pixels relative to monitor height.
+pub fn compute_standing_target_h(screen_h: i32) -> f64 {
+    let sh = if screen_h >= 200 { screen_h.to_f64() } else { 1024.0 }
+    std.f64.clamp(sh * STANDING_SCREEN_RATIO, 140.0, 640.0)
+}
+
+/// Compute compact widget sprite height in pixels relative to monitor height.
+pub fn compute_widget_target_h(screen_h: i32) -> i32 {
+    let sh = if screen_h >= 200 { screen_h.to_f64() } else { 1024.0 }
+    std.num.clamp(std.f64.round(sh * WIDGET_SCREEN_RATIO).to_i32(), 80, 180)
+}
+
+/// Compute tight Wayland overlay surface dimensions scaled proportionally to the monitor.
+pub fn assistant_surface_dims(screen_w: i32, screen_h: i32) -> (i32, i32) {
+    let stand_h = compute_standing_target_h(screen_h)
+    let max_char_w = std.f64.ceil(stand_h * 0.82).to_i32()
+    let bubble_w = std.num.clamp(std.f64.round(screen_w.to_f64() * 0.24).to_i32(), 240, 400)
+    let raw_w = max_char_w + bubble_w + 32
+    let raw_h = std.f64.ceil(stand_h + 72.0).to_i32()
+    let max_sw = std.num.max(320, screen_w - 16)
+    let max_sh = std.num.max(220, screen_h - 32)
+    (std.num.clamp(raw_w, 360, max_sw), std.num.clamp(raw_h, 220, max_sh))
+}
+
+/// Compute compact Wayland widget surface dimensions scaled proportionally to the monitor.
+pub fn widget_surface_dims(screen_w: i32, screen_h: i32) -> (i32, i32) {
+    let sp = compute_widget_target_h(screen_h)
+    let bubble_w = std.num.clamp(std.f64.round(screen_w.to_f64() * 0.24).to_i32(), 240, 380)
+    let raw_w = sp + bubble_w + 24
+    let raw_h = sp + 44
+    let max_sw = std.num.max(260, screen_w - 16)
+    let max_sh = std.num.max(120, screen_h - 32)
+    (std.num.clamp(raw_w, 280, max_sw), std.num.clamp(raw_h, 120, max_sh))
+}
+
+/// Compute tight GTK3 character window dimensions (zero dead transparent margins!).
+pub fn gtk_char_dims(mode: kitsu_core.DisplayMode, screen_h: i32) -> (i32, i32) {
+    match mode {
+        .Widget => {
+            let sp = compute_widget_target_h(screen_h)
+            (sp + 12, sp + 16)
+        },
+        .Assistant => {
+            let stand_h = compute_standing_target_h(screen_h)
+            // Wide enough for widest pose (falling_0 aspect 318/405 = 0.785) + tiny sway margin
+            let w = std.f64.ceil(stand_h * 0.80).to_i32() + 16
+            let h = std.f64.ceil(stand_h + 56.0).to_i32()
+            (w, h)
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum BubbleKind {
+    Dialogue
+    Lyrics
+}
+
+@derive(Copy, Show)
+pub struct PoseTransform {
+    use_blink: bool = false
+    use_talking: bool = false
+    offset_x: f64 = 0.0
+    offset_y: f64 = 0.0
+    scale_x: f64 = 1.0
+    scale_y: f64 = 1.0
+}
+
+@derive(Copy, Show)
+pub struct NormalizedPlacement {
+    scale: f64
+    canvas_drawn_w: f64
+    canvas_drawn_h: f64
+    floor_screen_y: f64
+    canvas_bottom_y: f64
+    canvas_top_y: f64
+    sprite_drawn_h: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ComposeOutput {
+    sprite_rect: Rect = Rect {}
+    bubble_rect: Rect = Rect {}
+    bubble_visible: bool = false
+}
+
+pub struct FrameView {
+    w: i32 = 0
+    h: i32 = 0
+    pixels: Vec<u32> = []
+}
+
+/// ONE fixed scale factor for the entire 512x512 canonical canvas.
+pub fn canonical_scale(target_standing_h: f64) -> f64 {
+    let clamped = if target_standing_h < 64.0 { 64.0 } else { target_standing_h }
+    clamped / kitsu_core.CANVAS_SIZE.to_f64()
+}
+
+/// Compute exact screen placement of a tightly-trimmed sprite (zero dead borders).
+/// Uses ONE fixed anatomical scale `target_standing_h / 420.0` so head/glasses size is
+/// 100% identical across sitting (328px), airborne (405px), and standing/walking (420px).
+pub fn compute_trimmed_placement(
+    state: kitsu_core.State,
+    target_standing_h: f64,
+    floor_screen_y: f64,
+) -> NormalizedPlacement {
+    let clamped = if target_standing_h < 64.0 { 64.0 } else { target_standing_h }
+    let ref_stand = kitsu_core.STANDING_HEIGHT_PX.to_f64()
+    let s = clamped / ref_stand
+    let geom = state.geometry()
+    let drawn_h = geom.target_height_px.to_f64() * s
+    NormalizedPlacement {
+        scale: s,
+        canvas_drawn_w: drawn_h,
+        canvas_drawn_h: drawn_h,
+        floor_screen_y: floor_screen_y,
+        canvas_bottom_y: floor_screen_y,
+        canvas_top_y: floor_screen_y - drawn_h,
+        sprite_drawn_h: drawn_h,
+    }
+}
+
+/// Compute exact screen placement of a canonical 512x512 frame anchored at y_floor = 476.
+pub fn compute_normalized_placement(
+    state: kitsu_core.State,
+    target_standing_h: f64,
+    floor_screen_y: f64,
+) -> NormalizedPlacement {
+    let s = canonical_scale(target_standing_h)
+    let canvas_f = kitsu_core.CANVAS_SIZE.to_f64()
+    let y_floor_f = kitsu_core.Y_FLOOR.to_f64()
+    let below_floor = (canvas_f - y_floor_f) * s
+    let canvas_bottom = floor_screen_y + below_floor
+    let canvas_h = canvas_f * s
+    let geom = state.geometry()
+    let drawn_h = geom.target_height_px.to_f64() * s
+    NormalizedPlacement {
+        scale: s,
+        canvas_drawn_w: canvas_h,
+        canvas_drawn_h: canvas_h,
+        floor_screen_y: floor_screen_y,
+        canvas_bottom_y: canvas_bottom,
+        canvas_top_y: canvas_bottom - canvas_h,
+        sprite_drawn_h: drawn_h,
+    }
+}
+
+pub fn premul(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let au = a.to_u32()
+    let pr = (r.to_u32() * au + 127u32) / 255u32
+    let pg = (g.to_u32() * au + 127u32) / 255u32
+    let pb = (b.to_u32() * au + 127u32) / 255u32
+    (au << 24) | (pr << 16) | (pg << 8) | pb
+}
+
+pub fn blend_over(dst: u32, src: u32) -> u32 {
+    let sa = (src >> 24) & 0xFFu32
+    if sa == 0u32 {
+        return dst
+    }
+    if sa == 255u32 {
+        return src
+    }
+    let inv = 255u32 - sa
+    let da = (dst >> 24) & 0xFFu32
+    let dr = (dst >> 16) & 0xFFu32
+    let dg = (dst >> 8) & 0xFFu32
+    let db = dst & 0xFFu32
+
+    let sr = (src >> 16) & 0xFFu32
+    let sg = (src >> 8) & 0xFFu32
+    let sb = src & 0xFFu32
+
+    let na = sa + (da * inv + 127u32) / 255u32
+    let nr = sr + (dr * inv + 127u32) / 255u32
+    let ng = sg + (dg * inv + 127u32) / 255u32
+    let nb = sb + (db * inv + 127u32) / 255u32
+    let ca = if na > 255u32 { 255u32 } else { na }
+    let cr = if nr > 255u32 { 255u32 } else { nr }
+    let cg = if ng > 255u32 { 255u32 } else { ng }
+    let cb = if nb > 255u32 { 255u32 } else { nb }
+    (ca << 24) | (cr << 16) | (cg << 8) | cb
+}
+
+pub fn sd_rounded_box(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, rad: f64) -> f64 {
+    let dx = std.f64.abs(px - cx) - (hx - rad)
+    let dy = std.f64.abs(py - cy) - (hy - rad)
+    let ox = if dx > 0.0 { dx } else { 0.0 }
+    let oy = if dy > 0.0 { dy } else { 0.0 }
+    let inside_raw = if dx > dy { dx } else { dy }
+    let inside = if inside_raw > 0.0 { 0.0 } else { inside_raw }
+    std.f64.sqrt(ox * ox + oy * oy) + inside - rad
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoseFlags {
+    is_talking: bool = false
+    has_blink: bool = true
+}
+
+pub fn compute_pose(
+    state: kitsu_core.State,
+    anim_time_ms: u64,
+    flags: PoseFlags,
+    extra_lift_y: f64,
+) -> PoseTransform {
+    let is_talking = flags.is_talking
+    let has_blink = flags.has_blink
+    let pose = PoseTransform {}
+    let in_physics = match state {
+        .Dragged | .Falling | .Walking => true,
+        _ => false,
+    }
+    if !in_physics && !is_talking && has_blink {
+        let cycle = anim_time_ms % 3600u64
+        if cycle >= 3400u64 && cycle <= 3530u64 {
+            pose.use_blink = true
+        }
+    }
+    if is_talking && !in_physics {
+        pose.use_talking = (anim_time_ms % 220u64) < 110u64
+    }
+
+    let t = (anim_time_ms % 86400000u64).to_f64() * 0.001
+    match state {
+        .Dragged => {
+            pose.offset_x = std.f64.sin(t * 7.5) * 5.0
+            pose.offset_y = extra_lift_y
+            pose.scale_x = 0.94
+            pose.scale_y = 1.06
+        },
+        .Falling => {
+            pose.offset_x = std.f64.sin(t * 22.0) * 2.0
+            pose.offset_y = extra_lift_y
+            pose.scale_x = 0.92
+            pose.scale_y = 1.08
+        },
+        .Walking => {
+            let step = std.f64.sin(t * 11.0)
+            pose.offset_x = step * 3.0
+            pose.offset_y = -std.f64.abs(step) * 6.5
+            pose.scale_x = 1.0 + step * 0.02
+            pose.scale_y = 1.0 - std.f64.abs(step) * 0.03
+        },
+        .Music | .MusicCoding => {
+            let b = std.f64.abs(std.f64.sin(t * 6.283185307179586))
+            pose.offset_y = -8.0 * b
+            pose.scale_y = 1.0 + 0.038 * b - 0.018 * (1.0 - b)
+            pose.scale_x = 1.0 - 0.020 * b + 0.014 * (1.0 - b)
+            pose.offset_x = 3.0 * std.f64.sin(t * 3.141592653589793)
+        },
+        .Video | .CollabLaptop | .Browsing => {
+            let s = 0.5 - 0.5 * std.f64.cos(t * 1.5)
+            pose.scale_y = 1.0 + 0.012 * s
+            pose.scale_x = 1.0 - 0.006 * s
+            pose.offset_y = -1.5 * s
+        },
+        .Coding | .Terminal | .Writing => {
+            pose.offset_x = std.f64.sin(t * 14.0) * 1.1
+            pose.offset_y = -1.8
+            pose.scale_y = 1.010
+        },
+        .Gaming => {
+            pose.offset_x = std.f64.sin(t * 10.0) * 2.0
+            pose.offset_y = -std.f64.abs(std.f64.sin(t * 5.0)) * 3.0
+            pose.scale_y = 1.015
+        },
+        .CollabPhone => {
+            let s = 0.5 - 0.5 * std.f64.cos(t * 2.0)
+            pose.offset_y = -2.0 * s
+            pose.offset_x = 1.2 * std.f64.sin(t * 1.2)
+        },
+        .CollabBook | .Coffee => {
+            let s = 0.5 - 0.5 * std.f64.cos(t * 1.2)
+            pose.offset_y = -1.5 * s
+            pose.scale_y = 1.0 + 0.010 * s
+        },
+        .Sleepy => {
+            let s = 0.5 - 0.5 * std.f64.cos(t * 0.9)
+            pose.scale_y = 1.0 - 0.015 * s
+            pose.scale_x = 1.0 + 0.010 * s
+            pose.offset_y = 1.0 * s
+        },
+        .Happy => {
+            let b = std.f64.abs(std.f64.sin(t * 7.0))
+            pose.offset_y = -7.0 * b
+            pose.scale_y = 1.0 + 0.032 * b
+            pose.scale_x = 1.0 - 0.016 * b
+        },
+        .Surprised => {
+            pose.offset_y = -5.0
+            pose.scale_y = 1.04
+            pose.scale_x = 0.97
+        },
+        .Error => {
+            pose.offset_x = std.f64.sin(t * 26.0) * 2.2
+            pose.offset_y = -1.0
+        },
+        .Idle => {
+            let s = 0.5 - 0.5 * std.f64.cos(t * 1.9635)
+            pose.scale_y = 1.0 + 0.016 * s
+            pose.scale_x = 1.0 - 0.008 * s
+            pose.offset_y = -2.0 * s
+        },
+    }
+
+    if is_talking && !in_physics {
+        let talk_mod = 0.5 + 0.5 * std.f64.sin(t * 16.0)
+        pose.offset_y = pose.offset_y - 3.5 * talk_mod
+        pose.scale_y = pose.scale_y + 0.020 * talk_mod
+        pose.scale_x = pose.scale_x - 0.010 * talk_mod
+    }
+
+    pose
+}
+
+pub fn draw_ground_shadow(
+    mut dst: Vec<u32>,
+    sw: i32,
+    sh: i32,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    max_alpha: f64,
+) {
+    if sw <= 0 || sh <= 0 || rx <= 0.0 || ry <= 0.0 {
+        return
+    }
+    let x0 = std.num.max(0, std.f64.floor(cx - rx - 2.0).to_i32())
+    let x1 = std.num.min(sw - 1, std.f64.ceil(cx + rx + 2.0).to_i32())
+    let y0 = std.num.max(0, std.f64.floor(cy - ry - 2.0).to_i32())
+    let y1 = std.num.min(sh - 1, std.f64.ceil(cy + ry + 2.0).to_i32())
+    let sw_u = sw.to_u64()
+
+    let y = y0
+    while y <= y1 {
+        let dy = (y.to_f64() + 0.5 - cy) / ry
+        let dy2 = dy * dy
+        let row = y.to_u64() * sw_u
+        let x = x0
+        while x <= x1 {
+            let dx = (x.to_f64() + 0.5 - cx) / rx
+            let d2 = dx * dx + dy2
+            if d2 < 1.0 {
+                let f = 1.0 - d2
+                let af = max_alpha * f * f
+                if af >= 1.0 {
+                    let a = if af > 255.0 { 255u8 } else { af.to_u8() }
+                    let idx = row + x.to_u64()
+                    dst[idx] = blend_over(dst[idx], premul(8u8, 10u8, 18u8, a))
+                }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+priv fn sample_zero(src: [u32], fw: i32, fh: i32, x: i32, y: i32) -> u32 {
+    if x < 0 || x >= fw || y < 0 || y >= fh {
+        return 0u32
+    }
+    let idx = y.to_u64() * fw.to_u64() + x.to_u64()
+    if idx < src.len() { src[idx] } else { 0u32 }
+}
+
+/// Bilinear premultiplied ARGB8888 blit anchored at (base_cx, base_bottom).
+pub fn blit_scaled_premul(
+    mut dst: Vec<u32>,
+    sw: i32,
+    sh: i32,
+    src: [u32],
+    fw: i32,
+    fh: i32,
+    base_cx: f64,
+    base_bottom: f64,
+    scale_x: f64,
+    scale_y: f64,
+) {
+    if sw <= 0 || sh <= 0 || fw <= 0 || fh <= 0 || src.is_empty() || scale_x <= 0.001 || scale_y <= 0.001 {
+        return
+    }
+    let dst_w = fw.to_f64() * scale_x
+    let dst_h = fh.to_f64() * scale_y
+    let x0 = std.num.max(0, std.f64.floor(base_cx - dst_w * 0.5).to_i32() - 1)
+    let x1 = std.num.min(sw - 1, std.f64.ceil(base_cx + dst_w * 0.5).to_i32() + 1)
+    let y0 = std.num.max(0, std.f64.floor(base_bottom - dst_h).to_i32() - 1)
+    let y1 = std.num.min(sh - 1, std.f64.ceil(base_bottom).to_i32() + 1)
+    if x0 > x1 || y0 > y1 {
+        return
+    }
+
+    let half_w = fw.to_f64() * 0.5
+    let inv_sx = 1.0 / scale_x
+    let inv_sy = 1.0 / scale_y
+    let sw_u = sw.to_u64()
+
+    let dy = y0
+    while dy <= y1 {
+        let sy = (dy.to_f64() + 0.5 - base_bottom) * inv_sy + fh.to_f64() - 0.5
+        let iy0 = std.f64.floor(sy).to_i32()
+        let iy1 = iy0 + 1
+        if iy1 >= 0 && iy0 < fh {
+            let fy = sy - iy0.to_f64()
+            let wy = std.f64.round(fy * 256.0).to_u32()
+            let wy_c = if wy > 256u32 { 256u32 } else { wy }
+            let inv_wy = 256u32 - wy_c
+            let dst_row = dy.to_u64() * sw_u
+
+            let dx = x0
+            while dx <= x1 {
+                let sx = (dx.to_f64() + 0.5 - base_cx) * inv_sx + half_w - 0.5
+                let ix0 = std.f64.floor(sx).to_i32()
+                let ix1 = ix0 + 1
+                if ix1 >= 0 && ix0 < fw {
+                    let c00 = sample_zero(src, fw, fh, ix0, iy0)
+                    let c10 = sample_zero(src, fw, fh, ix1, iy0)
+                    let c01 = sample_zero(src, fw, fh, ix0, iy1)
+                    let c11 = sample_zero(src, fw, fh, ix1, iy1)
+                    if (c00 | c10 | c01 | c11) != 0u32 {
+                        let fx = sx - ix0.to_f64()
+                        let wx = std.f64.round(fx * 256.0).to_u32()
+                        let wx_c = if wx > 256u32 { 256u32 } else { wx }
+                        let inv_wx = 256u32 - wx_c
+
+                        let w00 = inv_wx * inv_wy
+                        let w10 = wx_c * inv_wy
+                        let w01 = inv_wx * wy_c
+                        let w11 = wx_c * wy_c
+
+                        let a = ((c00 >> 24) & 0xFFu32) * w00 + ((c10 >> 24) & 0xFFu32) * w10 +
+                                ((c01 >> 24) & 0xFFu32) * w01 + ((c11 >> 24) & 0xFFu32) * w11
+                        let ia_raw = (a + 32768u32) >> 16
+                        if ia_raw > 0u32 {
+                            let ia = if ia_raw > 255u32 { 255u32 } else { ia_raw }
+                            let r = ((c00 >> 16) & 0xFFu32) * w00 + ((c10 >> 16) & 0xFFu32) * w10 +
+                                    ((c01 >> 16) & 0xFFu32) * w01 + ((c11 >> 16) & 0xFFu32) * w11
+                            let g = ((c00 >> 8) & 0xFFu32) * w00 + ((c10 >> 8) & 0xFFu32) * w10 +
+                                    ((c01 >> 8) & 0xFFu32) * w01 + ((c11 >> 8) & 0xFFu32) * w11
+                            let b = (c00 & 0xFFu32) * w00 + (c10 & 0xFFu32) * w10 +
+                                    (c01 & 0xFFu32) * w01 + (c11 & 0xFFu32) * w11
+                            let ir_raw = (r + 32768u32) >> 16
+                            let ig_raw = (g + 32768u32) >> 16
+                            let ib_raw = (b + 32768u32) >> 16
+                            let ir = if ir_raw > ia { ia } else { ir_raw }
+                            let ig = if ig_raw > ia { ia } else { ig_raw }
+                            let ib = if ib_raw > ia { ia } else { ib_raw }
+                            let src_px = (ia << 24) | (ir << 16) | (ig << 8) | ib
+                            let idx = dst_row + dx.to_u64()
+                            dst[idx] = blend_over(dst[idx], src_px)
+                        }
+                    }
+                }
+                dx = dx + 1
+            }
+        }
+        dy = dy + 1
+    }
+}
+
+pub fn draw_rounded_bubble(
+    mut buf: Vec<u32>,
+    sw: i32,
+    sh: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rad: i32,
+    border: kitsu_core.Rgb,
+    fill_r: u8,
+    fill_g: u8,
+    fill_b: u8,
+    draw_tail: bool,
+) {
+    let cx = x.to_f64() + w.to_f64() * 0.5
+    let cy = y.to_f64() + h.to_f64() * 0.5
+    let hx = w.to_f64() * 0.5
+    let hy = h.to_f64() * 0.5
+    let rf = rad.to_f64()
+    let sw_u = sw.to_u64()
+
+    let x0 = std.num.max(0, x - 2)
+    let x1 = std.num.min(sw - 1, x + w + 12)
+    let y0 = std.num.max(0, y - 2)
+    let y1 = std.num.min(sh - 1, y + h + 4)
+
+    let fill_px = premul(fill_r, fill_g, fill_b, 240u8)
+
+    let py = y0
+    while py <= y1 {
+        let row = py.to_u64() * sw_u
+        let px = x0
+        while px <= x1 {
+            let d = sd_rounded_box(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx, hy, rf)
+            if d <= 0.5 {
+                if d >= -1.6 {
+                    let edge_a = if d <= -0.5 { 1.0 } else { 0.5 - d }
+                    let cl = if edge_a < 0.0 { 0.0 } else { edge_a }
+                    let a = (cl * 225.0).to_u8()
+                    let idx = row + px.to_u64()
+                    buf[idx] = blend_over(buf[idx], premul(border.r, border.g, border.b, a))
+                } else {
+                    let idx = row + px.to_u64()
+                    buf[idx] = blend_over(buf[idx], fill_px)
+                }
+            } else if d <= 2.8 {
+                let sa = (1.0 - (d - 0.5) / 2.3) * 70.0
+                if sa >= 1.0 {
+                    let idx = row + px.to_u64()
+                    buf[idx] = blend_over(buf[idx], premul(0u8, 0u8, 0u8, sa.to_u8()))
+                }
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+
+    if draw_tail {
+        let tail_y = y + h / 2
+        let tail_x = x + w - 1
+        let dy: i32 = -6
+        while dy <= 6 {
+            let ty = tail_y + dy
+            if ty >= 0 && ty < sh {
+                let ady = if dy < 0 { -dy } else { dy }
+                let len = 8 - (ady * 8) / 7
+                let row = ty.to_u64() * sw_u
+                let dx: i32 = 0
+                while dx < len {
+                    let tx = tail_x + dx
+                    if tx >= 0 && tx < sw {
+                        let is_border = (dx >= len - 2) || (ady >= 5)
+                        let idx = row + tx.to_u64()
+                        if is_border {
+                            buf[idx] = blend_over(buf[idx], premul(border.r, border.g, border.b, 225u8))
+                        } else {
+                            buf[idx] = blend_over(buf[idx], fill_px)
+                        }
+                    }
+                    dx = dx + 1
+                }
+            }
+            dy = dy + 1
+        }
+    }
+}
+
+pub fn draw_glyph(
+    mut buf: Vec<u32>,
+    sw: i32,
+    sh: i32,
+    gx: i32,
+    gy: i32,
+    cp: u32,
+    col: u32,
+) {
+    let rows = kitsu_ui.font_es.lookup(cp)
+    let sw_u = sw.to_u64()
+    let r: i32 = 0
+    while r < 16 {
+        let py = gy + r
+        if py >= 0 && py < sh {
+            let bits = rows[r.to_u64()]
+            if bits != 0u8 {
+                let row = py.to_u64() * sw_u
+                let c: i32 = 0
+                while c < 8 {
+                    let mask = (0x80u8 >> c.to_u8())
+                    if (bits & mask) != 0u8 {
+                        let px = gx + c
+                        if px >= 0 && px < sw {
+                            let idx = row + px.to_u64()
+                            buf[idx] = blend_over(buf[idx], col)
+                        }
+                    }
+                    c = c + 1
+                }
+            }
+        }
+        r = r + 1
+    }
+}
+
+pub fn render_speech_bubble(
+    mut dst: Vec<u32>,
+    sw: i32,
+    sh: i32,
+    state: kitsu_core.State,
+    kind: BubbleKind,
+    text: str,
+    max_lines: u64,
+    anchor_x: i32,
+    anchor_center_y: i32,
+) -> Rect {
+    if text.is_empty() {
+        return Rect {}
+    }
+    let display_text = match kind {
+        .Lyrics => "| $text |",
+        .Dialogue => text.clone(),
+    }
+    let pad_x: i32 = 14
+    let pad_y: i32 = 10
+    let avail_w_raw = anchor_x - 16
+    let avail_w = if avail_w_raw < 64 { 64 } else { avail_w_raw }
+    let max_chars_raw = (avail_w - pad_x * 2) / 8
+    let max_chars_i = std.num.clamp(max_chars_raw, 4, 46)
+    let max_fit_raw = (sh - 8 - pad_y * 2) / 18
+    let max_fit = if max_fit_raw < 1 { 1u64 } else { max_fit_raw.to_u64() }
+    let eff_max_lines = std.num.min(std.num.min(max_lines, 6u64), max_fit)
+
+    let lines = kitsu_ui.font_es.wrap_lines(display_text, max_chars_i.to_u64(), eff_max_lines)
+    if lines.is_empty() {
+        return Rect {}
+    }
+
+    let max_len: u64 = 0
+    for l in 0..lines.len() {
+        if lines[l].len() > max_len {
+            max_len = lines[l].len()
+        }
+    }
+    let text_w = (max_len * 8u64).to_i32()
+    let text_h = (lines.len() * 18u64).to_i32()
+    let bw_raw = std.num.max(110, text_w + pad_x * 2)
+    let bw = std.num.max(64, std.num.min(bw_raw, avail_w))
+    let bh = std.num.min(text_h + pad_y * 2, sh - 8)
+
+    let bx_raw = anchor_x - bw - 10
+    let bx = if bx_raw < 2 { 2 } else { bx_raw }
+    let by_raw = anchor_center_y - bh / 2
+    let by = std.num.clamp(by_raw, 4, std.num.max(4, sh - 4 - bh))
+
+    let border = match kind {
+        .Lyrics => kitsu_core.Rgb { r: 236u8, g: 93u8, b: 163u8 },
+        .Dialogue => state.accent_rgb(),
+    }
+    let fill_r: u8 = match kind { .Lyrics => 18u8, .Dialogue => 22u8 }
+    let fill_g: u8 = match kind { .Lyrics => 20u8, .Dialogue => 24u8 }
+    let fill_b: u8 = match kind { .Lyrics => 36u8, .Dialogue => 34u8 }
+    let has_tail = match kind { .Lyrics => false, .Dialogue => true }
+
+    draw_rounded_bubble(mut dst, sw, sh, bx, by, bw, bh, 12, border, fill_r, fill_g, fill_b, has_tail)
+
+    let fg = match kind {
+        .Lyrics => premul(252u8, 231u8, 243u8, 255u8),
+        .Dialogue => premul(248u8, 250u8, 252u8, 255u8),
+    }
+    let max_gx = bx + bw - pad_x
+    let max_gy = by + bh - pad_y
+    for l in 0..lines.len() {
+        let tx = bx + pad_x
+        let ty = by + pad_y + l.to_i32() * 18 + 1
+        if ty + 16 > max_gy + 2 {
+            break
+        }
+        let row = lines[l]
+        for c in 0..row.len() {
+            let gx = tx + c.to_i32() * 8
+            if gx + 8 > max_gx {
+                break
+            }
+            draw_glyph(mut dst, sw, sh, gx, ty, row[c], fg)
+        }
+    }
+
+    Rect { x: bx, y: by, w: if has_tail { bw + 10 } else { bw }, h: bh }
+}
+
+/// Compose a complete frame in ARGB8888 premultiplied format.
+/// Supports BOTH AI dialogue/telemetry remarks AND synced LRC lyrics lines (lyrics have priority
+/// when active, or stack neatly with distinct pink styling).
+pub fn compose_frame(
+    mut dst: Vec<u32>,
+    surf_w: i32,
+    surf_h: i32,
+    mode: kitsu_core.DisplayMode,
+    state: kitsu_core.State,
+    src_pixels: [u32],
+    src_w: i32,
+    src_h: i32,
+    anim_time_ms: u64,
+    is_talking: bool,
+    extra_lift_y: f64,
+    target_standing_h: f64,
+    dialogue_text: str,
+    lyrics_text: str,
+) -> ComposeOutput {
+    let total = (surf_w.to_u64() * surf_h.to_u64())
+    for i in 0..std.num.min(total, dst.len()) {
+        dst[i] = 0u32
+    }
+
+    match mode {
+        .Widget => {
+            let sp_sz = std.num.clamp(surf_h - 32, 72, 180)
+            let s = if src_w > 0 && src_h > 0 {
+                sp_sz.to_f64() / std.num.max(src_w, src_h).to_f64()
+            } else {
+                1.0
+            }
+            let drawn_w = if src_w > 0 { std.num.max(1, std.f64.round(src_w.to_f64() * s).to_i32()) } else { sp_sz }
+            let drawn_h = if src_h > 0 { std.num.max(1, std.f64.round(src_h.to_f64() * s).to_i32()) } else { sp_sz }
+            let right_pad = 6
+            let bottom_pad = 6
+            let sx = std.num.max(0, surf_w - drawn_w - right_pad)
+            let rest_sy = std.num.max(0, surf_h - drawn_h - bottom_pad)
+            let sy = std.num.clamp(rest_sy + std.f64.round(extra_lift_y).to_i32(), 0, rest_sy)
+            let sprite_rect = Rect { x: sx, y: sy, w: drawn_w, h: drawn_h }
+
+            if !src_pixels.is_empty() && src_w > 0 && src_h > 0 {
+                blit_scaled_premul(
+                    mut dst, surf_w, surf_h,
+                    src_pixels, src_w, src_h,
+                    sx.to_f64() + drawn_w.to_f64() * 0.5,
+                    (sy + drawn_h).to_f64(),
+                    s, s,
+                )
+            }
+
+            let anchor_x = std.num.max(80, sx - 2)
+            let bubble_rect = if !lyrics_text.is_empty() {
+                render_speech_bubble(mut dst, surf_w, surf_h, state, .Lyrics, lyrics_text, 2u64, anchor_x, sy + drawn_h / 2)
+            } else if !dialogue_text.is_empty() {
+                render_speech_bubble(mut dst, surf_w, surf_h, state, .Dialogue, dialogue_text, 4u64, anchor_x, sy + drawn_h / 2)
+            } else {
+                Rect {}
+            }
+            ComposeOutput {
+                sprite_rect: sprite_rect,
+                bubble_rect: bubble_rect,
+                bubble_visible: bubble_rect.w > 0 && bubble_rect.h > 0,
+            }
+        },
+        .Assistant => {
+            let pose = compute_pose(state, anim_time_ms, PoseFlags { is_talking: is_talking, has_blink: true }, extra_lift_y)
+            let eff_target = if target_standing_h >= 64.0 { target_standing_h } else { ASSISTANT_DEFAULT_CANVAS_H }
+            let floor_y = surf_h.to_f64() - 12.0
+            let is_canonical = src_w == kitsu_core.CANVAS_SIZE.to_i32() && src_h == kitsu_core.CANVAS_SIZE.to_i32()
+            let placement = if is_canonical {
+                compute_normalized_placement(state, eff_target, floor_y)
+            } else {
+                compute_trimmed_placement(state, eff_target, floor_y)
+            }
+
+            let base_scale = if is_canonical {
+                placement.scale
+            } else if src_h > 0 {
+                placement.sprite_drawn_h / src_h.to_f64()
+            } else {
+                placement.scale
+            }
+            let drawn_w = if is_canonical {
+                placement.canvas_drawn_w * 0.62
+            } else if src_w > 0 {
+                src_w.to_f64() * base_scale * pose.scale_x
+            } else {
+                placement.sprite_drawn_h * 0.62
+            }
+            let drawn_h = if is_canonical {
+                placement.sprite_drawn_h * pose.scale_y
+            } else {
+                placement.sprite_drawn_h * pose.scale_y
+            }
+
+            // Anchor visible character's right edge cleanly 8px from surface right edge (zero dead margin!)
+            let right_pad = 8.0
+            let base_cx = if is_canonical {
+                surf_w.to_f64() - placement.canvas_drawn_w * 0.5 - right_pad
+            } else {
+                let raw_cx = surf_w.to_f64() - right_pad - (src_w.to_f64() * base_scale) * 0.5
+                std.f64.clamp(raw_cx, drawn_w * 0.5 + 4.0, surf_w.to_f64() - right_pad - drawn_w * 0.5)
+            }
+            let draw_bottom = if is_canonical {
+                placement.canvas_bottom_y
+            } else {
+                placement.floor_screen_y
+            }
+
+            // Exact visible character bounding rect (used for click-through input region & bubble anchor!)
+            let cx_eff = base_cx + pose.offset_x
+            let bottom_eff = placement.floor_screen_y + pose.offset_y
+            let rx = std.num.clamp(std.f64.floor(cx_eff - drawn_w * 0.5).to_i32(), 0, std.num.max(0, surf_w - 1))
+            let ry = std.num.clamp(std.f64.floor(bottom_eff - drawn_h).to_i32(), 0, std.num.max(0, surf_h - 1))
+            let rw = std.num.clamp(std.f64.ceil(drawn_w).to_i32(), 1, surf_w - rx)
+            let rh = std.num.clamp(std.f64.ceil(drawn_h).to_i32(), 1, surf_h - ry)
+            let sprite_rect = Rect { x: rx, y: ry, w: rw, h: rh }
+
+            // Ground shadow anchored strictly to floor under visible character feet
+            let lift = std.f64.clamp(1.0 + pose.offset_y * 0.018, 0.25, 1.0)
+            let shadow_rx = std.f64.max(16.0, drawn_w * 0.42 * lift)
+            if state != .Falling {
+                draw_ground_shadow(
+                    mut dst, surf_w, surf_h,
+                    base_cx + pose.offset_x * 0.5,
+                    placement.floor_screen_y + 1.0,
+                    shadow_rx,
+                    6.0 * lift,
+                    82.0 * lift,
+                )
+            }
+
+            if !src_pixels.is_empty() && src_w > 0 && src_h > 0 {
+                blit_scaled_premul(
+                    mut dst, surf_w, surf_h,
+                    src_pixels, src_w, src_h,
+                    cx_eff,
+                    draw_bottom + pose.offset_y,
+                    base_scale * pose.scale_x,
+                    base_scale * pose.scale_y,
+                )
+            }
+
+            // Place bubbles/lyrics right beside Kitsu's visible silhouette (no dead gap, no overlap!)
+            let anchor_x = std.num.max(80, rx - 2)
+            let bub_cy = ry + (rh * 2) / 5
+            let bubble_rect = if !lyrics_text.is_empty() && !dialogue_text.is_empty() {
+                let lyr_cy = std.num.clamp(ry + 24, 24, std.num.max(24, surf_h - 90))
+                let dlg_cy = std.num.clamp(lyr_cy + 78, 70, std.num.max(70, surf_h - 46))
+                let r_lyr = render_speech_bubble(mut dst, surf_w, surf_h, state, .Lyrics, lyrics_text, 2u64, anchor_x, lyr_cy)
+                let r_dlg = render_speech_bubble(mut dst, surf_w, surf_h, state, .Dialogue, dialogue_text, 4u64, anchor_x, dlg_cy)
+                let min_x = std.num.min(r_lyr.x, r_dlg.x)
+                let min_y = std.num.min(r_lyr.y, r_dlg.y)
+                let max_x = std.num.max(r_lyr.x + r_lyr.w, r_dlg.x + r_dlg.w)
+                let max_y = std.num.max(r_lyr.y + r_lyr.h, r_dlg.y + r_dlg.h)
+                Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y }
+            } else if !lyrics_text.is_empty() {
+                render_speech_bubble(mut dst, surf_w, surf_h, state, .Lyrics, lyrics_text, 3u64, anchor_x, bub_cy)
+            } else if !dialogue_text.is_empty() {
+                render_speech_bubble(mut dst, surf_w, surf_h, state, .Dialogue, dialogue_text, 5u64, anchor_x, bub_cy)
+            } else {
+                Rect {}
+            }
+
+            ComposeOutput {
+                sprite_rect: sprite_rect,
+                bubble_rect: bubble_rect,
+                bubble_visible: bubble_rect.w > 0 && bubble_rect.h > 0,
+            }
+        },
+    }
+}
+
+test "renderer2d canonical height normalization preserves identical head scale" {
+    let target_h = 260.0
+    let floor_y = 300.0
+    let p_stand = compute_normalized_placement(.Walking, target_h, floor_y)
+    let p_seat = compute_normalized_placement(.Idle, target_h, floor_y)
+    let p_air = compute_normalized_placement(.Dragged, target_h, floor_y)
+
+    // ONE fixed scale factor for the entire 512x512 canvas across all poses!
+    assert std.f64.abs(p_stand.scale - p_seat.scale) < 0.000001
+    assert std.f64.abs(p_stand.scale - p_air.scale) < 0.000001
+    assert std.f64.abs(p_stand.scale - (260.0 / 512.0)) < 0.000001
+
+    // Exact anatomical seated/standing ratio (328 / 420 = 0.78095...)
+    let ratio = p_seat.sprite_drawn_h / p_stand.sprite_drawn_h
+    assert std.f64.abs(ratio - (328.0 / 420.0)) < 0.001
+
+    // Exact airborne/standing ratio (405 / 420 = 0.96428...)
+    let air_ratio = p_air.sprite_drawn_h / p_stand.sprite_drawn_h
+    assert std.f64.abs(air_ratio - (405.0 / 420.0)) < 0.001
+
+    // Floor alignment: canvas_bottom_y is identical for all poses
+    assert std.f64.abs(p_stand.canvas_bottom_y - p_seat.canvas_bottom_y) < 0.000001
+    assert p_stand.canvas_bottom_y <= 320.0
+    assert p_stand.canvas_top_y >= 0.0
+}
+
+test "renderer2d premul blend and speech bubbles produce non-zero pixels" {
+    let px = premul(200u8, 100u8, 50u8, 128u8)
+    assert ((px >> 24) & 0xFFu32) == 128u32
+    let over = blend_over(0u32, px)
+    assert over == px
+
+    let sw = 580
+    let sh = 320
+    let buf: Vec<u32> = Vec.filled((sw * sh).to_u64(), 0u32)
+    let sprite: Vec<u32> = Vec.filled(64u64 * 64u64, premul(255u8, 255u8, 255u8, 255u8))
+    let out = compose_frame(
+        mut buf, sw, sh, .Assistant, .Music,
+        sprite.view_of(), 64, 64,
+        1000u64, false, 0.0, 260.0,
+        "11° afuera, deberias abrigarte!",
+        "Verso sincronizado LRC",
+    )
+    assert out.sprite_rect.w > 0 && out.sprite_rect.h > 0
+    assert out.bubble_visible
+    assert out.bubble_rect.w > 0 && out.bubble_rect.h > 0
+    let non_zero: u64 = 0
+    for i in 0..buf.len() {
+        if buf[i] != 0u32 {
+            non_zero = non_zero + 1
+        }
+    }
+    assert non_zero > 500
+}
+
+test "renderer2d screen-relative sizing and tight trimmed bubble adjacency" {
+    // 1024p: seated ~= 210..230px, standing ~= 270..295px
+    let h1024 = compute_standing_target_h(1024)
+    let p_st_1024 = compute_trimmed_placement(.Walking, h1024, 340.0)
+    let p_se_1024 = compute_trimmed_placement(.Idle, h1024, 340.0)
+    assert p_st_1024.sprite_drawn_h >= 270.0 && p_st_1024.sprite_drawn_h <= 295.0
+    assert p_se_1024.sprite_drawn_h >= 210.0 && p_se_1024.sprite_drawn_h <= 230.0
+    assert std.f64.abs(p_st_1024.scale - p_se_1024.scale) < 0.000001
+
+    // 768p: seated ~20-22%, standing ~26-29%
+    let h768 = compute_standing_target_h(768)
+    let p_st_768 = compute_trimmed_placement(.Walking, h768, 270.0)
+    let p_se_768 = compute_trimmed_placement(.Idle, h768, 270.0)
+    assert p_st_768.sprite_drawn_h / 768.0 >= 0.26 && p_st_768.sprite_drawn_h / 768.0 <= 0.29
+    assert p_se_768.sprite_drawn_h / 768.0 >= 0.20 && p_se_768.sprite_drawn_h / 768.0 <= 0.22
+
+    // Trimmed 208x328 sprite on 1366x768 surface: bubble right edge sits right beside sprite without overlap or huge gap!
+    let (sw, sh) = assistant_surface_dims(1366, 768)
+    let buf: Vec<u32> = Vec.filled((sw * sh).to_u64(), 0u32)
+    let sprite: Vec<u32> = Vec.filled(208u64 * 328u64, premul(255u8, 255u8, 255u8, 255u8))
+    let out = compose_frame(
+        mut buf, sw, sh, .Assistant, .Idle,
+        sprite.view_of(), 208, 328,
+        0u64, false, 0.0, h768,
+        "11° afuera, deberias abrigarte!",
+        "",
+    )
+    assert out.bubble_visible
+    let gap = out.sprite_rect.x - (out.bubble_rect.x + out.bubble_rect.w)
+    // Gap should be tight (between 0 and 16 px) — no dead transparent gap, no overlap!
+    assert gap >= 0 && gap <= 16
+}

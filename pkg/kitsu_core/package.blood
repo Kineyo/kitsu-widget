@@ -1,0 +1,8 @@
+Package {
+    name: "kitsu_core"
+    version: "4.0.0"
+    caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+}

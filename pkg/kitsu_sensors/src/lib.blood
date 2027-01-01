@@ -1,0 +1,9 @@
+namespace kitsu_sensors
+
+pub fn default_premid_port() -> u16 {
+    9932
+}
+
+pub fn probe_sdbus_null() -> u64 needs { SdBus } {
+    SdBus.sd_bus_unref(0)
+}

@@ -1,0 +1,5 @@
+namespace kitsu_ai
+
+pub fn default_llama_port() -> u16 {
+    DEFAULT_LLAMA_PORT
+}

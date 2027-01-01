@@ -1,0 +1,346 @@
+namespace kitsu_assets
+
+/// Build a synthetic chroma-key `#00FF00` RGBA image with a character silhouette
+/// containing lavender hair, dark sweatshirt, white socks/laces, and white glasses reflections.
+priv fn make_synthetic_chroma_sprite(w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> image.Image {
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let b = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                let rel_y = (y - y0).to_f64() / (y1 - y0).to_f64()
+                if rel_y < 0.28 {
+                    // Lavender hair with bright white glasses specular reflection in center
+                    let cx = (x0 + x1) / 2
+                    let cy = y0 + (y1 - y0) / 5
+                    if (x >= cx - 4 && x <= cx + 4) && (y >= cy - 2 && y <= cy + 2) {
+                        pixels[b] = 255u8
+                        pixels[b + 1] = 255u8
+                        pixels[b + 2] = 255u8
+                        pixels[b + 3] = 255u8
+                    } else {
+                        pixels[b] = 176u8
+                        pixels[b + 1] = 152u8
+                        pixels[b + 2] = 232u8
+                        pixels[b + 3] = 255u8
+                    }
+                } else if rel_y < 0.80 {
+                    // Oversized dark charcoal sweatshirt
+                    pixels[b] = 44u8
+                    pixels[b + 1] = 46u8
+                    pixels[b + 2] = 54u8
+                    pixels[b + 3] = 255u8
+                } else {
+                    // White ribbed crew socks & white sneaker laces (must survive chroma removal!)
+                    pixels[b] = 248u8
+                    pixels[b + 1] = 248u8
+                    pixels[b + 2] = 250u8
+                    pixels[b + 3] = 255u8
+                }
+            } else {
+                // Flat #00FF00 chroma-key green background
+                pixels[b] = 0u8
+                pixels[b + 1] = 255u8
+                pixels[b + 2] = 0u8
+                pixels[b + 3] = 255u8
+            }
+        }
+    }
+    image.Image { w: w, h: h, pixels: pixels }
+}
+
+test "kitsu_assets coherent height constants and premultiplied ARGB8888 packing" {
+    assert sprite_canvas_size() == 512
+    assert y_floor() == 476
+    assert seated_height_px() == 328
+    assert standing_height_px() == 420
+    assert airborne_height_px() == 405
+    assert default_state() == .Idle
+
+    // Full alpha white
+    assert premul_argb8888(255u8, 255u8, 255u8, 255u8) == 0xFFFFFFFFu32
+    // Zero alpha clears RGB
+    assert premul_argb8888(200u8, 100u8, 50u8, 0u8) == 0u32
+    // 50% alpha premultiplies channels
+    let half = premul_argb8888(200u8, 100u8, 0u8, 128u8)
+    let a = (half >> 24) & 255u32
+    let r = (half >> 16) & 255u32
+    assert a == 128u32
+    assert r >= 99u32 && r <= 101u32
+}
+
+test "chroma-key #00FF00 removal protects white socks/glasses, adds 6px white outline, and normalizes seated vs standing heights" {
+    // 1. Seated sprite (synthetic 300x360 with #00FF00 background)
+    let raw_seated = make_synthetic_chroma_sprite(300, 360, 80, 70, 220, 290)
+    let norm_seated = match try normalize_flow_image(raw_seated, .Seated) {
+        .Ok(im) => im,
+        .Err(_) => {
+            assert false
+            image.Image { w: 0, h: 0, pixels: [] }
+        },
+    }
+    assert norm_seated.w < 512 && norm_seated.h >= 324 && norm_seated.h <= 332
+
+    // Tightly trimmed: alpha bounding box touches all 4 edges (zero dead transparent borders!)
+    if find_alpha_bbox(norm_seated, 1u8) is .Some(tight) {
+        assert tight.min_x == 0u32 && tight.min_y == 0u32
+        assert tight.max_x == norm_seated.w && tight.max_y == norm_seated.h
+    } else {
+        assert false
+    }
+
+    // Zero residual chroma green pixels anywhere
+    let chroma_left: u64 = 0
+    for i in 0..(norm_seated.w.to_u64() * norm_seated.h.to_u64()) {
+        let b = i * 4
+        if norm_seated.pixels[b + 3] >= 16u8 {
+            if is_chroma_green_pixel(norm_seated.pixels[b], norm_seated.pixels[b + 1], norm_seated.pixels[b + 2]) {
+                chroma_left = chroma_left + 1
+            }
+        }
+    }
+    assert chroma_left == 0
+
+    // Seated bounding box must be ~328px tall with 6px white outline and intact white socks
+    let sb = find_alpha_bbox(norm_seated, 16u8)
+    assert sb.is_some()
+    let seated_h: u32 = if sb is .Some(b) {
+        assert b.height() >= 324 && b.height() <= 332
+        // Check 6px white sticker outline just outside top edge of character (y = b.min_y + 2, x = w/2)
+        let cx = (norm_seated.w / 2).to_u64()
+        let oy = (b.min_y + 2).to_u64()
+        let ob = (oy * norm_seated.w.to_u64() + cx) * 4
+        assert norm_seated.pixels[ob] == 255u8
+        assert norm_seated.pixels[ob + 1] == 255u8
+        assert norm_seated.pixels[ob + 2] == 255u8
+        assert norm_seated.pixels[ob + 3] == 255u8
+        // Check white socks near bottom inside character survived (opaque white)
+        let sock_y = (b.max_y - 20).to_u64()
+        let sock_b = (sock_y * norm_seated.w.to_u64() + cx) * 4
+        assert norm_seated.pixels[sock_b + 3] == 255u8
+        assert norm_seated.pixels[sock_b] >= 240u8
+        assert norm_seated.pixels[sock_b + 1] >= 240u8
+        assert norm_seated.pixels[sock_b + 2] >= 240u8
+        b.height()
+    } else {
+        0u32
+    }
+
+    // 2. Standing sprite (synthetic 300x400 with #00FF00 background)
+    let raw_standing = make_synthetic_chroma_sprite(300, 400, 90, 40, 210, 360)
+    let norm_standing = match try normalize_flow_image(raw_standing, .Standing) {
+        .Ok(im) => im,
+        .Err(_) => {
+            assert false
+            image.Image { w: 0, h: 0, pixels: [] }
+        },
+    }
+    let stb = find_alpha_bbox(norm_standing, 16u8)
+    let standing_h: u32 = if stb is .Some(b) {
+        assert b.height() >= 416 && b.height() <= 424
+        b.height()
+    } else {
+        0u32
+    }
+
+    // Verify exact coherent seated/standing height ratio (~0.78)
+    let ratio = seated_h.to_f64() / standing_h.to_f64()
+    assert ratio >= 0.76 && ratio <= 0.80
+
+    // 3. Airborne sprite (~405px centered vertically)
+    let raw_air = make_synthetic_chroma_sprite(300, 380, 80, 50, 220, 330)
+    let norm_air = match try normalize_flow_image(raw_air, .Airborne) {
+        .Ok(im) => im,
+        .Err(_) => {
+            assert false
+            image.Image { w: 0, h: 0, pixels: [] }
+        },
+    }
+    if find_alpha_bbox(norm_air, 16u8) is .Some(b) {
+        assert b.height() >= 401 && b.height() <= 409
+    } else {
+        assert false
+    }
+}
+
+test "process_flow_pack, verify_states_dir, loader, and avatar end-to-end" {
+    provide { std.sys.Host } {
+        match try std.r#test.TempDir.with_prefix("kitsu-assets-pack-") {
+            .Ok(td) => {
+                let root = td.path().clone()
+                let in_dir = std.path.join(root, "flow_raw")
+                let out_states = std.path.join(root, "states")
+                let out_sprites = std.path.join(root, "sprites")
+                let icon_path = std.path.join(root, "icon.png")
+                let manifest_path = std.path.join(in_dir, "prompts.json")
+
+                // Write synthetic raw chroma-key PNGs for seated, standing, airborne + blink/talking + walking frames
+                let seated_raw = make_synthetic_chroma_sprite(240, 280, 60, 50, 180, 230)
+                let standing_raw = make_synthetic_chroma_sprite(240, 320, 70, 30, 170, 290)
+                let air_raw = make_synthetic_chroma_sprite(240, 300, 60, 40, 180, 260)
+
+                assert (try write_png_file(seated_raw, std.path.join(in_dir, "idle_0.png"))).is_ok()
+                assert (try write_png_file(seated_raw, std.path.join(in_dir, "idle_blink.png"))).is_ok()
+                assert (try write_png_file(seated_raw, std.path.join(in_dir, "idle_talking.png"))).is_ok()
+                assert (try write_png_file(seated_raw, std.path.join(in_dir, "music_0.png"))).is_ok()
+                assert (try write_png_file(standing_raw, std.path.join(in_dir, "walking_0.png"))).is_ok()
+                assert (try write_png_file(standing_raw, std.path.join(in_dir, "walking_1.png"))).is_ok()
+                assert (try write_png_file(standing_raw, std.path.join(in_dir, "happy_0.png"))).is_ok()
+                assert (try write_png_file(air_raw, std.path.join(in_dir, "dragged_0.png"))).is_ok()
+
+                let manifest_json = "{\"base_scenes\":[{\"file\":\"idle_0.png\",\"state\":\"idle\",\"pose_kind\":\"seated\"},{\"file\":\"music_0.png\",\"state\":\"music\",\"pose_kind\":\"seated\"},{\"file\":\"walking_0.png\",\"state\":\"walking\",\"pose_kind\":\"standing\"},{\"file\":\"happy_0.png\",\"state\":\"happy\",\"pose_kind\":\"standing\"},{\"file\":\"dragged_0.png\",\"state\":\"dragged\",\"pose_kind\":\"airborne\"}],\"variant_scenes\":[{\"file\":\"idle_blink.png\",\"state\":\"idle\",\"pose_kind\":\"seated\"},{\"file\":\"idle_talking.png\",\"state\":\"idle\",\"pose_kind\":\"seated\"},{\"file\":\"walking_1.png\",\"state\":\"walking\",\"pose_kind\":\"standing\"}]}"
+                let mbytes = std.bytes.of_str(manifest_json)
+                assert (try std.sys.Fs.write_atomic(manifest_path, mbytes.view_of())).is_ok()
+
+                // Run full flow pack processor
+                let pack_paths = FlowPackPaths {
+                    in_dir: in_dir,
+                    manifest_path: manifest_path,
+                    out_states_dir: out_states.clone(),
+                    out_sprites_dir: out_sprites.clone(),
+                    icon_path: icon_path,
+                }
+                let proc = match try process_flow_pack(pack_paths) {
+                    .Ok(r) => r,
+                    .Err(_) => {
+                        assert false
+                        ProcessReport {}
+                    },
+                }
+                assert proc.processed_states == 8
+                assert proc.generated_sprites == 7
+                assert proc.icon_written
+                assert proc.anim_json_written
+
+                // Verify generated states dir passes every invariant
+                let vrep = verify_states_dir(out_states)
+                assert vrep.ok
+                assert vrep.checked_files == 8
+                assert vrep.seated_count == 4
+                assert vrep.standing_count == 3
+                assert vrep.airborne_count == 1
+                assert vrep.avg_standing_h > vrep.avg_seated_h + 70.0
+
+                // Verify loader decodes anim.json v2, multi-frame sequences, blink/talking overlays, and 112/160 sprites
+                let assets = load_assets_from_dirs(out_states, out_sprites)
+                assert assets.manifest.version == 2
+                assert assets.manifest.fps == 24
+                assert assets.manifest.y_floor == 476
+                assert assets.loaded_state_count() == 5
+                assert assets.frame_for(.Idle, 0, .Normal).is_some()
+                assert assets.frame_for(.Idle, 0, .Blink).is_some()
+                assert assets.frame_for(.Idle, 0, .Talking).is_some()
+                assert assets.frame_for(.Walking, 0, .Normal).is_some()
+                assert assets.frame_for(.Walking, 200, .Normal).is_some()
+                // Unloaded state falls back cleanly to Idle frame
+                assert assets.frame_for(.Coffee, 0, .Normal).is_some()
+
+                // Compact widget sprites preserve aspect ratio inside 112px and 160px bounds
+                let w112 = assets.widget_sprite_112(.Music, false)
+                assert w112.w > 0 && w112.h > 0 && w112.w <= 112 && w112.h <= 112
+                let w160 = assets.widget_sprite_160(.Happy, false)
+                assert w160.w > 0 && w160.h > 0 && w160.w <= 160 && w160.h <= 160
+
+                // Test apply_avatar 1:1 center square crop & reset_avatar
+                let rect_src = std.path.join(root, "wide.png")
+                let avatar_dst = std.path.join(root, "custom_avatar.png")
+                let wide_img = make_synthetic_chroma_sprite(320, 160, 100, 20, 220, 140)
+                assert (try write_png_file(wide_img, rect_src)).is_ok()
+                assert (try apply_avatar(rect_src, avatar_dst, 128)).is_ok()
+                if (try decode_image_file(avatar_dst)) is .Ok(av) {
+                    assert av.w == 128 && av.h == 128
+                } else {
+                    assert false
+                }
+                let removed = match try reset_avatar(avatar_dst) {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+                assert removed
+                let removed_again = match try reset_avatar(avatar_dst) {
+                    .Ok(v) => v,
+                    .Err(_) => true,
+                }
+                assert !removed_again
+
+                let _ = try std.r#test.TempDir.close(move td)
+            },
+            .Err(_) => {
+                assert false
+            },
+        }
+    }
+}
+
+test "verify_states_dir rejects opaque, wrong-size, and green-leaked sprites" {
+    provide { std.sys.Host } {
+        match try std.r#test.TempDir.with_prefix("kitsu-assets-bad-") {
+            .Ok(td) => {
+                let dir = td.path().clone()
+                // Raw unstripped #00FF00 image resized to 512x512 (no transparency + chroma green pixels)
+                let bad_img = make_synthetic_chroma_sprite(512, 512, 160, 140, 352, 470)
+                assert (try write_png_file(bad_img, std.path.join(dir, "idle_0.png"))).is_ok()
+                // Wrong dimensions (128x128)
+                let small_img = make_synthetic_chroma_sprite(128, 128, 20, 20, 100, 100)
+                assert (try write_png_file(small_img, std.path.join(dir, "music_0.png"))).is_ok()
+
+                let vrep = verify_states_dir(dir)
+                assert !vrep.ok
+                assert vrep.checked_files == 2
+                assert vrep.issues.len() >= 3
+
+                let _ = try std.r#test.TempDir.close(move td)
+            },
+            .Err(_) => {
+                assert false
+            },
+        }
+    }
+}
+
+test "loader parses v1 anim.json and v3 legacy fallback filenames" {
+    provide { std.sys.Host } {
+        match try std.r#test.TempDir.with_prefix("kitsu-assets-v3-") {
+            .Ok(td) => {
+                let root = td.path().clone()
+                let st_dir = std.path.join(root, "states")
+                let sp_dir = std.path.join(root, "sprites")
+                let _ = try std.sys.Fs.make_dir_all(st_dir)
+                let _ = try std.sys.Fs.make_dir_all(sp_dir)
+
+                let raw = make_synthetic_chroma_sprite(160, 200, 40, 30, 120, 170)
+                let norm = match try normalize_flow_image(raw, .Seated) {
+                    .Ok(im) => im,
+                    .Err(_) => {
+                        assert false
+                        image.Image { w: 0, h: 0, pixels: [] }
+                    },
+                }
+                assert (try write_png_file(norm, std.path.join(st_dir, "4_static.png"))).is_ok()
+                assert (try write_png_file(norm, std.path.join(st_dir, "1_music.png"))).is_ok()
+                assert (try write_png_file(norm, std.path.join(st_dir, "1_1_music_blink.png"))).is_ok()
+                assert (try write_png_file(norm, std.path.join(st_dir, "1_2_music_talking.png"))).is_ok()
+
+                let v1_anim = "{\"fps\":20,\"idle_static_ms\":410,\"music_ms\":190}"
+                let ab = std.bytes.of_str(v1_anim)
+                assert (try std.sys.Fs.write_atomic(std.path.join(st_dir, "anim.json"), ab.view_of())).is_ok()
+
+                let assets = load_assets_from_dirs(st_dir, sp_dir)
+                assert assets.manifest.fps == 20
+                assert assets.manifest.meta_for(.Idle).duration_ms == 410
+                assert assets.manifest.meta_for(.Music).duration_ms == 190
+                assert assets.loaded_state_count() == 2
+                assert assets.frame_for(.Idle, 0, .Normal).is_some()
+                assert assets.frame_for(.Music, 0, .Normal).is_some()
+                assert assets.frame_for(.Music, 0, .Blink).is_some()
+                assert assets.frame_for(.Music, 0, .Talking).is_some()
+
+                let _ = try std.r#test.TempDir.close(move td)
+            },
+            .Err(_) => {
+                assert false
+            },
+        }
+    }
+}
+

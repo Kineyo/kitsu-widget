@@ -1,0 +1,48 @@
+name: Feature Request
+description: Propose a new feature or enhancement for Kitsu v4
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe your proposal clearly. Note that all features must respect Kitsu's core invariants: max 3 CPU cores + `nice -n 15` for local inference, zero emojis in UI/docs, zero `"Pensando..."` indicators, and non-blocking event loops.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - "Blood Engine / Core (pkg/kitsu_*)"
+        - "Wayland / GTK3 UI"
+        - "Flow States & Sprites"
+        - "Telemetry & Synced LRC"
+        - "AI / RAG / Skills"
+        - "Packaging / Documentation"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What problem does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should it work from a user and technical perspective?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Architectural Invariants Check
+      options:
+        - label: Compatible with max 3 CPU cores and `nice -n 15` for `llama-server`
+        - label: No emojis in UI, logs, or documentation
+        - label: No `"Pensando..."` or blocking UI states

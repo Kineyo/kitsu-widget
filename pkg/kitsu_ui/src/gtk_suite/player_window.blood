@@ -1,0 +1,102 @@
+namespace kitsu_ui.gtk_suite.player_window
+
+// Integrated MPRIS2 Mini-Player (YouTube Music & Spotify)
+// Album art, play/pause/next/prev, Auto / YT Music / Spotify pills, LRC offset.
+
+pub const PLAYER_W: i32 = 372
+pub const PLAYER_H: i32 = 192
+
+pub struct PlayerWindow {
+    visible: bool = false
+    brand: str = "MPRIS2"
+    title: str = "Sin reproduccion activa"
+    artist: str = "Reproductor"
+    is_playing: bool = false
+    lyrics_on: bool = true
+    lrc_offset_ms: i32 = 0
+    art_path: str = ""
+}
+
+pub fn PlayerWindow.new() -> PlayerWindow {
+    PlayerWindow {}
+}
+
+pub fn compute_position(wx: i32, wy: i32, ww: i32, sw: i32, sh: i32) -> (i32, i32) {
+    let on_right = (wx + ww / 2) >= (sw / 2)
+    let raw_x = if on_right { wx - PLAYER_W - 10 } else { wx + ww + 10 }
+    let x = std.num.clamp(raw_x, 8, std.num.max(8, sw - PLAYER_W - 8))
+    let y = std.num.clamp(wy, 8, std.num.max(8, sh - PLAYER_H - 8))
+    (x, y)
+}
+
+pub fn PlayerWindow.toggle(mut p: PlayerWindow, wx: i32, wy: i32, ww: i32, sw: i32, sh: i32) needs { kitsu_ui.NativeUi } {
+    if p.visible {
+        p.hide()
+    } else {
+        p.show(wx, wy, ww, sw, sh)
+    }
+}
+
+pub fn PlayerWindow.show(mut p: PlayerWindow, wx: i32, wy: i32, ww: i32, sw: i32, sh: i32) needs { kitsu_ui.NativeUi } {
+    let (x, y) = compute_position(wx, wy, ww, sw, sh)
+    p.visible = true
+    p.sync_ui()
+    kitsu_ui.NativeUi.gtk_player_show(x, y)
+}
+
+pub fn PlayerWindow.hide(mut p: PlayerWindow) needs { kitsu_ui.NativeUi } {
+    p.visible = false
+    kitsu_ui.NativeUi.gtk_player_hide()
+}
+
+pub fn PlayerWindow.reposition(p: PlayerWindow, wx: i32, wy: i32, ww: i32, sw: i32, sh: i32) needs { kitsu_ui.NativeUi } {
+    if p.visible {
+        let (x, y) = compute_position(wx, wy, ww, sw, sh)
+        kitsu_ui.NativeUi.gtk_player_show(x, y)
+    }
+}
+
+pub fn PlayerWindow.update_track(
+    mut p: PlayerWindow,
+    player_name: str,
+    title: str,
+    artist: str,
+    is_playing: bool,
+    art_path: str,
+) needs { kitsu_ui.NativeUi } {
+    let low = kitsu_core.ascii_lower(player_name)
+    p.brand = if low.contains("spotify") {
+        "SPOTIFY"
+    } else if low.contains("youtube") || low.contains("chromium") || low.contains("chrome") || low.contains("firefox") || low.contains("brave") {
+        "YOUTUBE MUSIC"
+    } else if player_name.is_empty() {
+        "MPRIS2"
+    } else {
+        player_name.clone()
+    }
+    p.title = if title.is_empty() { "Sin reproduccion activa" } else { title.clone() }
+    p.artist = if artist.is_empty() { "Reproductor" } else { artist.clone() }
+    p.is_playing = is_playing
+    if !art_path.is_empty() {
+        p.art_path = art_path.clone()
+    }
+    p.sync_ui()
+}
+
+pub fn PlayerWindow.sync_ui(p: PlayerWindow) needs { kitsu_ui.NativeUi } {
+    let b_brand = kitsu_ui.str_bytes(p.brand)
+    let b_title = kitsu_ui.str_bytes(p.title)
+    let b_artist = kitsu_ui.str_bytes(p.artist)
+    let off_str = if p.lrc_offset_ms >= 0 { "+${p.lrc_offset_ms}ms" } else { "${p.lrc_offset_ms}ms" }
+    let b_off = kitsu_ui.str_bytes(off_str)
+    let b_art = kitsu_ui.str_bytes(p.art_path)
+    kitsu_ui.NativeUi.gtk_player_update(
+        b_brand.view_of(),
+        b_title.view_of(),
+        b_artist.view_of(),
+        if p.is_playing { 1 } else { 0 },
+        if p.lyrics_on { 1 } else { 0 },
+        b_off.view_of(),
+        b_art.view_of(),
+    )
+}

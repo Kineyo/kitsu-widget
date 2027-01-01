@@ -1,0 +1,412 @@
+namespace kitsu_ai
+
+pub struct TelemetryFetcher {
+    pub snapshot: kitsu_core.TelemetrySnapshot
+    pub forex_currency: str
+    pub next_cat_idx: u64
+}
+
+pub fn TelemetryFetcher.new(forex_currency: str = "MXN") -> TelemetryFetcher {
+    let ccy = if forex_currency.len() >= 3 {
+        std.text.ascii_upper_str(forex_currency.trim())
+    } else {
+        "MXN"
+    }
+    let snap = kitsu_core.TelemetrySnapshot.default()
+    snap.forex_ccy = ccy.clone()
+    TelemetryFetcher {
+        snapshot: snap,
+        forex_currency: ccy,
+        next_cat_idx: 0,
+    }
+}
+
+pub fn format_grouped_int(n: f64) -> str {
+    let rounded = if n < 0.0 { 0 } else { (n + 0.5).to_u64() }
+    let s = "${rounded}"
+    if s.len() <= 3 {
+        return s
+    }
+    let out = ""
+    let first = s.len() % 3
+    if first == 0 { first = 3 }
+    out.push(s[0..first])
+    let i = first
+    while i < s.len() {
+        out.push(",")
+        out.push(s[i..(i + 3)])
+        i = i + 3
+    }
+    out
+}
+
+pub fn format_fixed_2(v: f64) -> str {
+    let scaled = ((v * 100.0) + 0.5).to_i64()
+    let neg = scaled < 0
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 100
+    let frac = abs_s % 100
+    let frac_s = if frac < 10 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${frac_s}" } else { "${whole}.${frac_s}" }
+}
+
+pub fn format_fixed_1(v: f64) -> str {
+    let scaled = ((v * 10.0) + 0.5).to_i64()
+    let neg = scaled < 0
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 10
+    let frac = abs_s % 10
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+pub fn TelemetryFetcher.update_clock(mut t: TelemetryFetcher, dt: std.time.DateTime) {
+    let h: u8 = dt.time.hour + 0u8
+    let m: u8 = dt.time.minute + 0u8
+    let ampm = if h >= 12 { "pm" } else { "am" }
+    let h12 = h % 12
+    if h12 == 0 { h12 = 12 }
+    let m_s = if m < 10 { "0${m}" } else { "${m}" }
+
+    t.snapshot.local_hour = h
+    t.snapshot.clock = "[Hora] ${h12}:${m_s} ${ampm}"
+    t.snapshot.greeting = if h < 6 {
+        "[Hora] ${h12}:${m_s} ${ampm} - Madrugada"
+    } else if h < 12 {
+        "[Buenos dias] ${h12}:${m_s} ${ampm}"
+    } else if h < 19 {
+        "[Buenas tardes] ${h12}:${m_s} ${ampm}"
+    } else {
+        "[Buenas noches] ${h12}:${m_s} ${ampm}"
+    }
+}
+
+pub fn TelemetryFetcher.update_clock_live(mut t: TelemetryFetcher) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let dt = match try std.time.local(wall) {
+        .Ok(d) => d,
+        .Err(_) => std.time.utc(wall),
+    }
+    t.update_clock(dt)
+}
+
+pub fn TelemetryFetcher.parse_weather_j1(mut t: TelemetryFetcher, body: str) -> bool {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let arr = match try cur.opt_field("current_condition") {
+        .Ok(.Some(a)) => a,
+        _ => return false,
+    }
+    let cc = match try arr.index(0) {
+        .Ok(c) => c,
+        _ => return false,
+    }
+    let temp_s = match try cc.opt_str("temp_C") {
+        .Ok(.Some(s)) => s,
+        _ => return false,
+    }
+    let temp = parse_f64_signed(temp_s) ?? return false
+    let feels = match try cc.opt_str("FeelsLikeC") {
+        .Ok(.Some(s)) => parse_f64_signed(s) ?? temp,
+        _ => temp,
+    }
+    let hum: u8 = match try cc.opt_str("humidity") {
+        .Ok(.Some(s)) => {
+            let h = parse_u32_or(s, 0)
+            if h > 100 { 100u8 } else { h.to_u8() }
+        },
+        _ => 0u8,
+    }
+    let cond = ""
+    if (try cc.opt_field("weatherDesc")) is .Ok(.Some(warr)) {
+        if (try warr.index(0)) is .Ok(w0) {
+            if (try w0.opt_str("value")) is .Ok(.Some(v)) {
+                cond = v.trim().clone()
+            }
+        }
+    }
+    t.snapshot.temp_c = temp
+    t.snapshot.feels_like = feels
+    t.snapshot.condition = cond
+    t.snapshot.humidity = hum
+    t.snapshot.has_weather = true
+    true
+}
+
+pub fn TelemetryFetcher.update_weather(mut t: TelemetryFetcher) -> bool needs { http.Client } {
+    if http_get_text("https://wttr.in/?format=j1") is .Some(body) {
+        if t.parse_weather_j1(body) {
+            return true
+        }
+    }
+    if http_get_text("https://wttr.in/?format=%C+%t") is .Some(short_txt) {
+        let clean = kitsu_core.normalize_spaces(short_txt)
+        if !clean.is_empty() {
+            t.snapshot.condition = clean
+            t.snapshot.has_weather = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn TelemetryFetcher.parse_forex_er_api(mut t: TelemetryFetcher, body: str) -> bool {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let rates = match try cur.opt_field("rates") {
+        .Ok(.Some(r)) => r,
+        _ => return false,
+    }
+    let usd_ccy = match try rates.opt_f64(t.forex_currency) {
+        .Ok(.Some(v)) => v,
+        _ => return false,
+    }
+    t.snapshot.usd_rate = usd_ccy
+    t.snapshot.forex_ccy = t.forex_currency.clone()
+    if t.forex_currency != "EUR" {
+        if (try rates.opt_f64("EUR")) is .Ok(.Some(eur_per_usd)) {
+            if eur_per_usd > 0.0 {
+                t.snapshot.eur_rate = usd_ccy / eur_per_usd
+            }
+        }
+    } else {
+        t.snapshot.eur_rate = 1.0
+    }
+    t.snapshot.has_forex = true
+    true
+}
+
+pub fn TelemetryFetcher.parse_forex_frankfurter(mut t: TelemetryFetcher, body: str) -> bool {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let rates = match try cur.opt_field("rates") {
+        .Ok(.Some(r)) => r,
+        _ => return false,
+    }
+    let usd_ccy = match try rates.opt_f64(t.forex_currency) {
+        .Ok(.Some(v)) => v,
+        _ => return false,
+    }
+    t.snapshot.usd_rate = usd_ccy
+    t.snapshot.forex_ccy = t.forex_currency.clone()
+    if t.forex_currency != "EUR" {
+        if (try rates.opt_f64("EUR")) is .Ok(.Some(eur_per_usd)) {
+            if eur_per_usd > 0.0 {
+                t.snapshot.eur_rate = usd_ccy / eur_per_usd
+            }
+        }
+    } else {
+        t.snapshot.eur_rate = 1.0
+    }
+    t.snapshot.has_forex = true
+    true
+}
+
+pub fn TelemetryFetcher.update_forex(mut t: TelemetryFetcher) -> bool needs { http.Client } {
+    if http_get_text("https://open.er-api.com/v6/latest/USD") is .Some(body) {
+        if t.parse_forex_er_api(body) {
+            return true
+        }
+    }
+    let to_param = if t.forex_currency != "EUR" {
+        "${t.forex_currency},EUR"
+    } else {
+        t.forex_currency.clone()
+    }
+    let fb_url = "https://api.frankfurter.app/latest?from=USD&to=${to_param}"
+    if http_get_text(fb_url) is .Some(fb) {
+        return t.parse_forex_frankfurter(fb)
+    }
+    false
+}
+
+pub fn TelemetryFetcher.parse_crypto_coingecko(mut t: TelemetryFetcher, body: str) -> bool {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let ok = false
+    if (try cur.opt_field("bitcoin")) is .Ok(.Some(btc)) {
+        t.snapshot.btc_usd = (match try btc.f64_or("usd", 0.0) { .Ok(v) => v, .Err(_) => 0.0 })
+        t.snapshot.btc_chg = (match try btc.f64_or("usd_24h_change", 0.0) { .Ok(v) => v, .Err(_) => 0.0 })
+        ok = true
+    }
+    if (try cur.opt_field("ethereum")) is .Ok(.Some(eth)) {
+        t.snapshot.eth_usd = (match try eth.f64_or("usd", 0.0) { .Ok(v) => v, .Err(_) => 0.0 })
+        t.snapshot.eth_chg = (match try eth.f64_or("usd_24h_change", 0.0) { .Ok(v) => v, .Err(_) => 0.0 })
+        ok = true
+    }
+    if (try cur.opt_field("solana")) is .Ok(.Some(sol)) {
+        t.snapshot.sol_usd = (match try sol.f64_or("usd", 0.0) { .Ok(v) => v, .Err(_) => 0.0 })
+        t.snapshot.sol_chg = (match try sol.f64_or("usd_24h_change", 0.0) { .Ok(v) => v, .Err(_) => 0.0 })
+        ok = true
+    }
+    if ok {
+        t.snapshot.has_crypto = true
+    }
+    ok
+}
+
+pub fn TelemetryFetcher.parse_crypto_binance(mut t: TelemetryFetcher, body: str) -> bool {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let p_str = match try cur.opt_str("lastPrice") {
+        .Ok(.Some(s)) => s,
+        _ => return false,
+    }
+    let chg_str: Option<str> = match try cur.opt_str("priceChangePercent") {
+        .Ok(o) => o,
+        .Err(_) => .None,
+    }
+    t.snapshot.btc_usd = parse_f64_signed(p_str) ?? return false
+    t.snapshot.btc_chg = match chg_str {
+        .Some(cs) => parse_f64_signed(cs) ?? 0.0,
+        .None => 0.0,
+    }
+    t.snapshot.has_crypto = true
+    true
+}
+
+pub fn TelemetryFetcher.update_crypto(mut t: TelemetryFetcher) -> bool needs { http.Client } {
+    let cg_url = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana&vs_currencies=usd,mxn&include_24hr_change=true"
+    if http_get_text(cg_url) is .Some(body) {
+        if t.parse_crypto_coingecko(body) {
+            return true
+        }
+    }
+    let bn_url = "https://api.binance.com/api/v3/ticker/24hr?symbol=BTCUSDT"
+    if http_get_text(bn_url) is .Some(body) {
+        return t.parse_crypto_binance(body)
+    }
+    false
+}
+
+fn extract_proc_kb(text: str, key: str) -> Option<u64> {
+    for line in text.lines() {
+        if line.starts_with(key) {
+            let rest = line[key.len()..line.len()].trim()
+            let digits = ""
+            for i in 0..rest.len() {
+                let b = rest.byte(i)
+                if b >= 48u8 && b <= 57u8 {
+                    digits.push_byte(b)
+                } else if !digits.is_empty() {
+                    break
+                }
+            }
+            if !digits.is_empty() {
+                return .Some(parse_u32_or(digits, 0).to_u64())
+            }
+        }
+    }
+    .None
+}
+
+pub fn TelemetryFetcher.parse_proc_meminfo(mut t: TelemetryFetcher, meminfo: str) {
+    let total_kb = extract_proc_kb(meminfo, "MemTotal:") ?? 0
+    let avail_kb = extract_proc_kb(meminfo, "MemAvailable:") ?? 0
+    if total_kb > 0 {
+        t.snapshot.ram_free_gb = avail_kb.to_f64() / 1048576.0
+        t.snapshot.ram_used_pct = ((total_kb - avail_kb).to_f64() / total_kb.to_f64()) * 100.0
+        t.snapshot.has_system = true
+    }
+}
+
+pub fn TelemetryFetcher.parse_proc_loadavg(mut t: TelemetryFetcher, loadavg: str) {
+    let trimmed = loadavg.trim()
+    let end = trimmed.len()
+    if (try trimmed.find(" ")) is .Ok(sp) {
+        end = sp
+    }
+    if parse_f64_signed(trimmed[0..end]) is .Some(v) {
+        t.snapshot.cpu_load = v
+        t.snapshot.has_system = true
+    }
+}
+
+pub fn TelemetryFetcher.parse_proc_status_rss(mut t: TelemetryFetcher, status_txt: str) {
+    if extract_proc_kb(status_txt, "VmRSS:") is .Some(kb) {
+        t.snapshot.rss_mb = kb.to_f64() / 1024.0
+        t.snapshot.has_system = true
+    }
+}
+
+pub fn TelemetryFetcher.update_system(mut t: TelemetryFetcher) needs { std.sys.Fs } {
+    let mem_opt: Option<str> = try std.sys.Fs.read_text_os(std.path.OsPath.from_str("/proc/meminfo"))
+    if mem_opt is .Some(m) {
+        t.parse_proc_meminfo(m)
+    }
+    let load_opt: Option<str> = try std.sys.Fs.read_text_os(std.path.OsPath.from_str("/proc/loadavg"))
+    if load_opt is .Some(l) {
+        t.parse_proc_loadavg(l)
+    }
+    let st_opt: Option<str> = try std.sys.Fs.read_text_os(std.path.OsPath.from_str("/proc/self/status"))
+    if st_opt is .Some(s) {
+        t.parse_proc_status_rss(s)
+    }
+}
+
+pub fn TelemetryFetcher.update_all(mut t: TelemetryFetcher) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    t.update_clock_live()
+    t.update_system()
+    let _ = t.update_weather()
+    let _ = t.update_forex()
+    let _ = t.update_crypto()
+}
+
+pub fn TelemetryFetcher.format_category_text(t: TelemetryFetcher, cat: kitsu_core.TelemetryCategory) -> str {
+    let s = t.snapshot
+    match cat {
+        .Clock => if !s.greeting.is_empty() { s.greeting.clone() } else { s.clock.clone() },
+        .Weather => {
+            if !s.has_weather { return "" }
+            let temp_s = format_fixed_1(s.temp_c)
+            let hum_s = if s.humidity > 0 { ", Humedad ${s.humidity}%" } else { "" }
+            "[Clima] ${temp_s} C - ${s.condition}${hum_s}"
+        },
+        .Forex => {
+            if !s.has_forex { return "" }
+            let d = "$"
+            let usd_s = format_fixed_2(s.usd_rate)
+            if s.eur_rate > 0.0 {
+                let eur_s = format_fixed_2(s.eur_rate)
+                "[Divisas] USD: ${d}${usd_s} ${s.forex_ccy} | EUR: ${d}${eur_s} ${s.forex_ccy}"
+            } else {
+                "[Divisas] USD: ${d}${usd_s} ${s.forex_ccy}"
+            }
+        },
+        .Crypto => {
+            if !s.has_crypto { return "" }
+            let d = "$"
+            let sign = if s.btc_chg >= 0.0 { "+" } else { "-" }
+            let abs_chg = if s.btc_chg < 0.0 { -s.btc_chg } else { s.btc_chg }
+            "[BTC] ${d}${format_grouped_int(s.btc_usd)} USD (${sign}${format_fixed_1(abs_chg)}%)"
+        },
+        .System => {
+            if !s.has_system { return "" }
+            "[RAM Sistema] ${format_fixed_1(s.ram_free_gb)} GB libres (${format_fixed_1(s.ram_used_pct)}% en uso) | CPU ${format_fixed_2(s.cpu_load)}"
+        },
+    }
+}
+
+pub fn TelemetryFetcher.next_event(mut t: TelemetryFetcher) -> kitsu_core.TelemetryUpdateEvent {
+    let cats: Vec<kitsu_core.TelemetryCategory> = [.Weather, .Forex, .Crypto, .System, .Clock]
+    let cat = cats[t.next_cat_idx % cats.len()]
+    t.next_cat_idx = (t.next_cat_idx + 1) % cats.len()
+    kitsu_core.TelemetryUpdateEvent {
+        category: cat,
+        snapshot: t.snapshot.clone(),
+    }
+}
+
+fn parse_f64_signed(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    if t.starts_with("-") {
+        match parse_f64_simple(t[1..t.len()]) {
+            .Some(v) => .Some(-v),
+            .None => .None,
+        }
+    } else if t.starts_with("+") {
+        parse_f64_simple(t[1..t.len()])
+    } else {
+        parse_f64_simple(t)
+    }
+}

@@ -1,0 +1,1000 @@
+namespace kitsu
+
+// Unified Kitsu v4.0.0 Desktop AI Companion (Blood v0.0.29)
+// Wires:
+//   std.sys.Host, std.tasks.PoolTasks, tls.awslc, http.Client.Live,
+//   kitsu_sensors.SdBus, kitsu_ui.NativeUi,
+//   kitsu_core, kitsu_assets, kitsu_ai, kitsu_skills.
+
+@derive(Eq, Show)
+pub struct CliError {
+    msg: str
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn resolve_base_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("KITSU_DIR") is .Some(d) {
+        return d
+    }
+    if std.sys.Env.var_non_empty("KITSU_ROOT") is .Some(d) {
+        return d
+    }
+    if match try std.sys.Fs.exists("assets/states") { .Ok(b) => b, .Err(_) => false } {
+        return "."
+    }
+    if match try std.sys.Fs.exists("/opt/kitsu/assets/states") { .Ok(b) => b, .Err(_) => false } {
+        return "/opt/kitsu"
+    }
+    "."
+}
+
+priv fn save_config_quiet(cfg: kitsu_core.Config) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match try kitsu_core.save_config(cfg) {
+        .Ok(_) => {},
+        .Err(e) => { std.sys.Stdio.eprintln("[kitsu] WARN: no se pudo guardar config: $e") },
+    }
+}
+
+priv fn make_dir_quiet(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    match try std.sys.Fs.make_dir_all(path) {
+        .Ok(_) => {},
+        .Err(e) => { std.sys.Stdio.eprintln("[kitsu] WARN: mkdir $path: $e") },
+    }
+}
+
+priv fn resolve_custom_avatar_path() -> str needs { std.sys.Env } {
+    let root = kitsu_core.resolve_config_root()
+    "$root/kitsu/avatar.png"
+}
+
+priv fn select_frame_pixels(
+    assets: kitsu_assets.Assets,
+    mode: kitsu_core.DisplayMode,
+    state: kitsu_core.State,
+    anim_time_ms: u64,
+    is_talking: bool,
+) -> (Vec<u32>, i32, i32) {
+    match mode {
+        .Widget => {
+            let fr = assets.widget_sprite_112(state, is_talking)
+            (fr.pixels.clone(), fr.w.to_i32(), fr.h.to_i32())
+        },
+        .Assistant => {
+            let pose = kitsu_ui.renderer2d.compute_pose(
+                state,
+                anim_time_ms,
+                kitsu_ui.renderer2d.PoseFlags { is_talking: is_talking, has_blink: true },
+                0.0,
+            )
+            let overlay = if pose.use_talking {
+                kitsu_assets.FrameOverlay.Talking
+            } else if pose.use_blink {
+                kitsu_assets.FrameOverlay.Blink
+            } else {
+                kitsu_assets.FrameOverlay.Normal
+            }
+            match assets.frame_for(state, anim_time_ms, overlay) {
+                .Some(fr) => (fr.pixels.clone(), fr.w.to_i32(), fr.h.to_i32()),
+                .None => {
+                    let fb = assets.widget_sprite_160(state, is_talking)
+                    (fb.pixels.clone(), fb.w.to_i32(), fb.h.to_i32())
+                },
+            }
+        },
+    }
+}
+
+priv fn run_ai_job(
+    mut ai_client: kitsu_ai.AiClient,
+    mut rag: kitsu_ai.RagEngine,
+    cfg: kitsu_core.Config,
+    secrets: kitsu_core.Secrets,
+    job: kitsu_core.AiJob,
+) -> kitsu_core.AiResultEvent needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let (rag_ctx, rag_used) = rag.fetch_context(job)
+    let prompt = kitsu_ai.expand_rag_prompt(job.user_prompt, rag_ctx)
+    let res = ai_client.complete(
+        cfg,
+        secrets,
+        job.job_id,
+        job.system_prompt,
+        prompt,
+        "bubble",
+        job.max_tokens,
+    )
+    res.rag_used = rag_used
+    res
+}
+
+priv fn run_sprites_process(
+    paths: kitsu_assets.FlowPackPaths,
+) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    match try kitsu_assets.process_flow_pack(paths) {
+        .Ok(rep) => {
+            std.sys.Stdio.eprintln(
+                "[kitsu] sprites-process OK: states=${rep.processed_states} sprites=${rep.generated_sprites} icon=${rep.icon_written} anim_json=${rep.anim_json_written}"
+            )
+            for i in 0..rep.warnings.len() {
+                std.sys.Stdio.eprintln("[kitsu] WARN: ${rep.warnings[i]}")
+            }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[kitsu] ERROR sprites-process: $e")
+            fail CliError { msg: "sprites-process failed" }
+        },
+    }
+}
+
+priv fn run_sprites_verify(states_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let rep = kitsu_assets.verify_states_dir(states_dir)
+    std.sys.Stdio.eprintln(
+        "[kitsu] sprites-verify: ok=${rep.ok} files=${rep.checked_files} seated=${rep.seated_count} (avg=${rep.avg_seated_h}) standing=${rep.standing_count} (avg=${rep.avg_standing_h}) airborne=${rep.airborne_count}"
+    )
+    for i in 0..rep.issues.len() {
+        std.sys.Stdio.eprintln("[kitsu] ISSUE: ${rep.issues[i]}")
+    }
+    if !rep.ok {
+        fail CliError { msg: "sprites-verify failed" }
+    }
+}
+
+priv fn run_avatar_cmd(apply_path: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let dst = resolve_custom_avatar_path()
+    let cfg = kitsu_core.load_config()
+    match apply_path {
+        .None => {
+            match try kitsu_assets.reset_avatar(dst) {
+                .Ok(removed) => {
+                    cfg.custom_avatar = ""
+                    save_config_quiet(cfg)
+                    std.sys.Stdio.eprintln("[kitsu] Avatar restablecido (removed=$removed).")
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[kitsu] ERROR reset_avatar: $e")
+                    fail CliError { msg: "avatar reset failed" }
+                },
+            }
+        },
+        .Some(src) => {
+            let root = kitsu_core.resolve_config_root()
+            make_dir_quiet("$root/kitsu")
+            match try kitsu_assets.apply_avatar(src, dst, kitsu_assets.AVATAR_SIZE) {
+                .Ok(_) => {
+                    cfg.custom_avatar = dst.clone()
+                    save_config_quiet(cfg)
+                    std.sys.Stdio.eprintln("[kitsu] Avatar aplicado correctamente en $dst.")
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[kitsu] ERROR apply_avatar: $e")
+                    fail CliError { msg: "avatar apply failed" }
+                },
+            }
+        },
+    }
+}
+
+/// Native Wayland ARGB8888 overlay host (`--wayland-beta` or invoked as `kitsu-widget`).
+/// Features constant 512x512 scale, synced LRC lyrics, and live telemetry AI commentary.
+priv fn run_wayland_overlay(
+    base_dir: str,
+    mut cfg: kitsu_core.Config,
+    secrets: kitsu_core.Secrets,
+) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    http.Client, kitsu_ai.ProcShim, kitsu_sensors.SdBus, kitsu_ui.NativeUi
+} fails { CliError } {
+    let init_w = match cfg.display_mode {
+        .Widget => kitsu_ui.renderer2d.WIDGET_SURFACE_W,
+        .Assistant => kitsu_ui.renderer2d.ASSISTANT_SURFACE_W,
+    }
+    let init_h = match cfg.display_mode {
+        .Widget => kitsu_ui.renderer2d.WIDGET_SURFACE_H,
+        .Assistant => kitsu_ui.renderer2d.ASSISTANT_SURFACE_H,
+    }
+    let fps = std.num.clamp(cfg.assistant_fps, 5u32, 60u32)
+    let timer_ms = (1000u32 / fps).to_i32()
+
+    let host_opt = kitsu_ui.wayland_host.WaylandHost.connect(init_w, init_h, timer_ms)
+    let .Some(host) = host_opt else {
+        std.sys.Stdio.eprintln("[kitsu] ERROR: Wayland layer-shell no disponible. Usa './bin/kitsu' para la suite GTK3.")
+        fail CliError { msg: "wayland unavailable" }
+    }
+
+    // Scale overlay surface & character height dynamically relative to actual monitor resolution
+    let (scr_w, scr_h) = host.screen_size()
+    let target_standing_h = kitsu_ui.renderer2d.compute_standing_target_h(scr_h)
+    let (rel_w, rel_h) = match cfg.display_mode {
+        .Widget => kitsu_ui.renderer2d.widget_surface_dims(scr_w, scr_h),
+        .Assistant => kitsu_ui.renderer2d.assistant_surface_dims(scr_w, scr_h),
+    }
+    if rel_w != host.width || rel_h != host.height {
+        let _ = host.resize(rel_w, rel_h)
+    }
+
+    let assets = kitsu_assets.load_assets(base_dir, cfg)
+    let rules = kitsu_core.load_brain_rules()
+    let brain = kitsu_core.Brain.new(cfg.display_mode, rules)
+    let physics = kitsu_core.PhysicsState.new()
+    let llama_cfg = kitsu_ai.resolve_llama_config(base_dir)
+    let llama = kitsu_ai.LlamaSupervisor.new(move llama_cfg)
+    // Auto-start local llama-server (nice 15, <=3 cores, --reasoning off) unless KITSU_NO_AUTO_LLAMA=1
+    let _ = llama.ensure_running()
+    let ai_client = kitsu_ai.AiClient.new()
+    let rag = kitsu_ai.RagEngine.new()
+    let lyrics = kitsu_ai.LyricsManager.new()
+    let lyrics_cache_dir = kitsu_ai.default_lyrics_cache_dir()
+    let telemetry = kitsu_ai.TelemetryFetcher.new(cfg.forex_currency)
+    let mpris = kitsu_sensors.MprisWatcher.open(kitsu_sensors.MprisSourceFilter.parse(cfg.music_source))
+
+    let start_ms = now_ms()
+    let dialogue_text = ""
+    let dialogue_expire_ms: u64 = 0
+    let lyrics_text = ""
+    let last_track_key = ""
+    let last_mpris_ms: u64 = 0
+    let last_telem_ms: u64 = 0
+    let dirty = true
+    let pixels: Vec<u32> = Vec.filled((host.width * host.height).to_u64(), 0u32)
+
+    let init_actions = brain.on_init(start_ms)
+    for i in 0..init_actions.len() {
+        match init_actions[i] {
+            .Say { text, duration_ms } => {
+                dialogue_text = text.clone()
+                dialogue_expire_ms = start_ms + duration_ms
+                dirty = true
+            },
+            _ => {},
+        }
+    }
+
+    std.sys.Stdio.eprintln(
+        "[kitsu-wl] Activo: mode=${cfg.display_mode.name()} states=${assets.loaded_state_count()} fps=$fps screen=${scr_w}x${scr_h} surface=${host.width}x${host.height} stand_h=${target_standing_h}"
+    )
+
+    let running = true
+    while running && !host.is_closed() {
+        let ev = host.poll(100)
+        let t_now = now_ms()
+        let actions: Vec<kitsu_core.BrainAction> = Vec.new()
+
+        match ev {
+            .None => {},
+            .Closed => { running = false },
+            .Signal(sig) => {
+                if sig == kitsu_ui.wayland_host.SIGINT || sig == kitsu_ui.wayland_host.SIGTERM {
+                    running = false
+                } else if sig == kitsu_ui.wayland_host.SIGHUP {
+                    assets = kitsu_assets.load_assets(base_dir, cfg)
+                    brain.set_rules(kitsu_core.load_brain_rules())
+                    dirty = true
+                    std.sys.Stdio.eprintln("[kitsu-wl] SIGHUP: assets y reglas recargadas.")
+                } else if sig == kitsu_ui.wayland_host.SIGUSR1 {
+                    cfg.display_mode = cfg.display_mode.toggle()
+                    save_config_quiet(cfg)
+                    let (sw2, sh2) = host.screen_size()
+                    scr_w = sw2
+                    scr_h = sh2
+                    target_standing_h = kitsu_ui.renderer2d.compute_standing_target_h(scr_h)
+                    let (nw, nh) = match cfg.display_mode {
+                        .Widget => kitsu_ui.renderer2d.widget_surface_dims(scr_w, scr_h),
+                        .Assistant => kitsu_ui.renderer2d.assistant_surface_dims(scr_w, scr_h),
+                    }
+                    let _ = host.resize(nw, nh)
+                    pixels = Vec.filled((host.width * host.height).to_u64(), 0u32)
+                    actions = brain.on_mode_change(cfg.display_mode, t_now)
+                    dirty = true
+                }
+            },
+            .Window { title, app_id } => {
+                actions = brain.on_window(kitsu_core.WindowEvent { title: title, app_id: app_id }, t_now)
+                dirty = true
+            },
+            .Click { button, pressed, on_bubble, was_drag, margin_right, margin_bottom } => {
+                if button == 1u32 && !on_bubble {
+                    if pressed {
+                        physics.on_press(t_now)
+                    } else {
+                        physics.on_drag_margins(margin_right, margin_bottom)
+                        physics.on_release(t_now)
+                    }
+                    dirty = true
+                } else if button == 1u32 && on_bubble && pressed {
+                    dialogue_text = ""
+                    dialogue_expire_ms = 0u64
+                    dirty = true
+                } else if button == 2u32 && pressed {
+                    cfg.display_mode = cfg.display_mode.toggle()
+                    save_config_quiet(cfg)
+                    let (sw2, sh2) = host.screen_size()
+                    scr_w = sw2
+                    scr_h = sh2
+                    target_standing_h = kitsu_ui.renderer2d.compute_standing_target_h(scr_h)
+                    let (nw, nh) = match cfg.display_mode {
+                        .Widget => kitsu_ui.renderer2d.widget_surface_dims(scr_w, scr_h),
+                        .Assistant => kitsu_ui.renderer2d.assistant_surface_dims(scr_w, scr_h),
+                    }
+                    let _ = host.resize(nw, nh)
+                    pixels = Vec.filled((host.width * host.height).to_u64(), 0u32)
+                    actions = brain.on_mode_change(cfg.display_mode, t_now)
+                    dirty = true
+                } else if button == 3u32 && pressed {
+                    telemetry.update_clock_live()
+                    telemetry.update_system()
+                    let tev = telemetry.next_event()
+                    actions = brain.on_telemetry(tev, t_now)
+                    dirty = true
+                }
+                let ce = kitsu_core.ClickEvent {
+                    button: button,
+                    on_bubble: on_bubble,
+                    pressed: pressed,
+                    was_drag: was_drag,
+                }
+                let click_acts = brain.on_click(ce, t_now)
+                for k in 0..click_acts.len() {
+                    actions.push(click_acts[k].clone())
+                }
+            },
+            .Timer => {
+                let step = physics.tick(t_now)
+                if step.margins_changed {
+                    host.set_margins(step.margin_right, step.margin_bottom)
+                }
+                if !dialogue_text.is_empty() && dialogue_expire_ms > 0u64 && t_now >= dialogue_expire_ms {
+                    dialogue_text = ""
+                    dialogue_expire_ms = 0u64
+                }
+
+                // Poll MPRIS + synced LRC lyrics every 500ms
+                if t_now >= last_mpris_ms + 500u64 {
+                    last_mpris_ms = t_now
+                    if mpris.poll(false) is .Some(mev) {
+                        let m_acts = brain.on_mpris(mev, t_now)
+                        for k in 0..m_acts.len() {
+                            actions.push(m_acts[k].clone())
+                        }
+                        if cfg.skills.lyrics && mev.status == "Playing" && !mev.title.is_empty() {
+                            let tkey = "${mev.artist}::${mev.title}"
+                            if tkey != last_track_key {
+                                last_track_key = tkey
+                                let _ = lyrics.load_track(mev.title, mev.artist, mev.duration_ms / 1000u64, lyrics_cache_dir)
+                            }
+                            if lyrics.tick_position(mev.position_ms, cfg.lyrics_offset_ms, mev.player) is .Some(lev) {
+                                lyrics_text = lev.text
+                            }
+                        } else if mev.status != "Playing" {
+                            lyrics_text = ""
+                            lyrics.clear_active()
+                        }
+                    }
+                }
+
+                // Periodic reactive telemetry commentary every 180s
+                if t_now >= last_telem_ms + 180_000u64 {
+                    last_telem_ms = t_now
+                    telemetry.update_all()
+                    brain.set_local_hour(telemetry.snapshot.local_hour)
+                    let tev = telemetry.next_event()
+                    let t_acts = brain.on_telemetry(tev, t_now)
+                    for k in 0..t_acts.len() {
+                        actions.push(t_acts[k].clone())
+                    }
+                }
+
+                let tick_acts = brain.on_tick(t_now)
+                for k in 0..tick_acts.len() {
+                    actions.push(tick_acts[k].clone())
+                }
+                dirty = true
+            },
+        }
+
+        // Dispatch Brain actions (including live AI commentary with offline Spanish fallback)
+        for i in 0..actions.len() {
+            match actions[i] {
+                .Say { text, duration_ms } => {
+                    dialogue_text = text.clone()
+                    dialogue_expire_ms = t_now + duration_ms
+                    dirty = true
+                },
+                .HideBubble => {
+                    dialogue_text = ""
+                    dialogue_expire_ms = 0u64
+                    dirty = true
+                },
+                .RequestAi(job) => {
+                    let ai_res = run_ai_job(mut ai_client, mut rag, cfg, secrets, job)
+                    if ai_res.ok && !ai_res.text.is_empty() {
+                        let res_acts = brain.on_ai_result(ai_res, now_ms())
+                        for j in 0..res_acts.len() {
+                            if res_acts[j] is .Say { text, duration_ms } {
+                                dialogue_text = text.clone()
+                                dialogue_expire_ms = now_ms() + duration_ms
+                            }
+                        }
+                    } else {
+                        let fb = kitsu_core.fallback_telemetry_remark(telemetry.snapshot, .Weather)
+                        if !fb.is_empty() {
+                            dialogue_text = fb
+                            dialogue_expire_ms = now_ms() + 8000u64
+                        }
+                        let _ = brain.on_ai_result(ai_res, now_ms())
+                    }
+                    dirty = true
+                },
+                .ReloadRules => {
+                    assets = kitsu_assets.load_assets(base_dir, cfg)
+                    brain.set_rules(kitsu_core.load_brain_rules())
+                    dirty = true
+                },
+                _ => {},
+            }
+        }
+
+        if dirty && host.is_configured() {
+            let anim_ms = if t_now >= start_ms { t_now - start_ms } else { 0u64 }
+            let eff_state = match physics.state_override() {
+                .Some(st) => st,
+                .None => brain.state(),
+            }
+            let talking = !dialogue_text.is_empty() && !physics.is_active()
+            let (src_px, src_w, src_h) = select_frame_pixels(assets, cfg.display_mode, eff_state, anim_ms, talking)
+            let needed = (host.width * host.height).to_u64()
+            if pixels.len() != needed {
+                pixels = Vec.filled(needed, 0u32)
+            }
+            let out = kitsu_ui.renderer2d.compose_frame(
+                mut pixels,
+                host.width,
+                host.height,
+                cfg.display_mode,
+                eff_state,
+                src_px.view_of(),
+                src_w,
+                src_h,
+                anim_ms,
+                talking,
+                physics.lift_y,
+                target_standing_h,
+                dialogue_text,
+                lyrics_text,
+            )
+            if host.present(pixels.view_of(), host.width, host.height, out) {
+                dirty = false
+            }
+        }
+    }
+
+    mpris.close()
+    llama.stop()
+    host.close()
+    std.sys.Stdio.eprintln("[kitsu-wl] Salida limpia.")
+}
+
+/// Full GTK3 + Wayland layer-shell Desktop Suite (`./bin/kitsu`).
+priv fn run_gtk_suite(
+    base_dir: str,
+    mut cfg: kitsu_core.Config,
+    mut secrets: kitsu_core.Secrets,
+) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+    http.Client, kitsu_ai.ProcShim, kitsu_sensors.SdBus, kitsu_ui.NativeUi
+} fails { CliError } {
+    let suite_opt = kitsu_ui.gtk_suite.widget_window.GtkSuite.start(base_dir, cfg)
+    let .Some(suite) = suite_opt else {
+        std.sys.Stdio.eprintln("[kitsu] ERROR: GTK3 no disponible en este entorno grafico.")
+        fail CliError { msg: "gtk unavailable" }
+    }
+
+    let assets = kitsu_assets.load_assets(base_dir, cfg)
+    let rules = kitsu_core.load_brain_rules()
+    let brain = kitsu_core.Brain.new(cfg.display_mode, rules)
+    let physics = kitsu_core.PhysicsState.new()
+    let llama_cfg = kitsu_ai.resolve_llama_config(base_dir)
+    let llama = kitsu_ai.LlamaSupervisor.new(move llama_cfg)
+    // Auto-start local llama-server (nice 15, <=3 cores, --reasoning off) unless KITSU_NO_AUTO_LLAMA=1
+    let _ = llama.ensure_running()
+    let ai_client = kitsu_ai.AiClient.new()
+    let rag = kitsu_ai.RagEngine.new()
+    let lyrics = kitsu_ai.LyricsManager.new()
+    let lyrics_cache_dir = kitsu_ai.default_lyrics_cache_dir()
+    let telemetry = kitsu_ai.TelemetryFetcher.new(cfg.forex_currency)
+    let mpris = kitsu_sensors.MprisWatcher.open(kitsu_sensors.MprisSourceFilter.parse(cfg.music_source))
+
+    let start_ms = now_ms()
+    let pending: Vec<kitsu_core.BrainAction> = brain.on_init(start_ms)
+    let last_mpris_ms: u64 = 0
+    let last_telem_ms: u64 = 0
+    let last_track_key = ""
+    let next_job_id: u64 = 1
+
+    std.sys.Stdio.eprintln(
+        "[kitsu] Suite GTK3 activa: mode=${cfg.display_mode.name()} theme=${cfg.theme} layer_shell=${suite.layer_shell} states=${assets.loaded_state_count()}"
+    )
+
+    let running = true
+    while running && suite.pump_once() {
+        let t_now = now_ms()
+
+        // Drain all queued GTK3 UI events
+        loop {
+            let act = suite.poll_action(mut physics, t_now)
+            match act {
+                .None => break,
+                .Quit => { running = false },
+                .Signal(sig) => {
+                    if sig == kitsu_ui.wayland_host.SIGINT || sig == kitsu_ui.wayland_host.SIGTERM {
+                        running = false
+                    } else if sig == kitsu_ui.wayland_host.SIGHUP {
+                        assets = kitsu_assets.load_assets(base_dir, cfg)
+                        brain.set_rules(kitsu_core.load_brain_rules())
+                        let _ = kitsu_ui.gtk_suite.theme_manager.apply_theme(
+                            mut suite.theme,
+                            base_dir,
+                            cfg.theme,
+                            kitsu_ui.gtk_suite.theme_manager.ThemeAppearance {
+                                dark_mode: cfg.theme_mode != "light",
+                                rounded_corners: cfg.rounded_corners,
+                            },
+                        )
+                    } else if sig == kitsu_ui.wayland_host.SIGUSR1 {
+                        cfg.display_mode = cfg.display_mode.toggle()
+                        save_config_quiet(cfg)
+                        suite.apply_mode(cfg.display_mode)
+                        let _ = brain.on_mode_change(cfg.display_mode, t_now)
+                    }
+                },
+                .ModeToggle => {
+                    cfg.display_mode = cfg.display_mode.toggle()
+                    save_config_quiet(cfg)
+                    suite.apply_mode(cfg.display_mode)
+                    let _ = brain.on_mode_change(cfg.display_mode, t_now)
+                },
+                .ChatClear => {
+                    ai_client.clear_history()
+                    suite.chat.clear(suite.theme.dark_mode)
+                },
+                .ChatSend(msg) => {
+                    suite.chat.append_markdown("[Tu] $msg\n", suite.theme.dark_mode)
+                    let slash = kitsu_skills.handle_slash_command(msg, cfg)
+                    match slash {
+                        .ClearChat => {
+                            ai_client.clear_history()
+                            suite.chat.clear(suite.theme.dark_mode)
+                        },
+                        .BubbleFact => {
+                            telemetry.update_clock_live()
+                            telemetry.update_system()
+                            let cat = suite.bubble.next_category()
+                            let remark = kitsu_core.fallback_telemetry_remark(telemetry.snapshot, cat)
+                            let text = if remark.is_empty() { telemetry.format_category_text(cat) } else { remark }
+                            let (cx, cy, cw, ch) = suite.char_screen_rect()
+                            suite.bubble.show(
+                                text, kitsu_ui.gtk_suite.bubbles.category_from_telemetry(cat),
+                                cx, cy, cw, ch, suite.screen_w, suite.screen_h, 12000,
+                            )
+                            suite.chat.append_markdown("[Sistema] $text\n\n", suite.theme.dark_mode)
+                        },
+                        .ModelChanged { model, reply } => {
+                            cfg.chat_model = model
+                            save_config_quiet(cfg)
+                            suite.chat.append_markdown("[Sistema] $reply\n\n", suite.theme.dark_mode)
+                        },
+                        .Reply(reply) => {
+                            suite.chat.append_markdown("[OpenClaw] $reply\n\n", suite.theme.dark_mode)
+                        },
+                        .NotSlash => {
+                            let sys_p = if !suite.theme.system_prompt.is_empty() {
+                                suite.theme.system_prompt.clone()
+                            } else {
+                                kitsu_skills.get_system_prompt(cfg.skills)
+                            }
+                            let jid = next_job_id
+                            next_job_id = next_job_id + 1u64
+                            let res = ai_client.complete(cfg, secrets, jid, sys_p, msg, "chat", 256u32)
+                            if res.ok {
+                                if kitsu_skills.detect_tool_call(res.text) is .Some(tc) {
+                                    let (_, tool_out) = kitsu_skills.execute_tool_call(tc, cfg, secrets)
+                                    suite.chat.append_markdown("[OpenClaw] $tool_out\n\n", suite.theme.dark_mode)
+                                } else {
+                                    suite.chat.append_markdown("[Kitsu] ${res.text}\n\n", suite.theme.dark_mode)
+                                }
+                            } else {
+                                suite.chat.append_markdown("[Sistema] Sin respuesta del motor IA (${res.error}).\n\n", suite.theme.dark_mode)
+                            }
+                        },
+                    }
+                },
+                .ProviderToggle => {
+                    cfg.inference_provider = if cfg.inference_provider == "cloud" { "local" } else { "cloud" }
+                    save_config_quiet(cfg)
+                    suite.chat.provider_label = if cfg.inference_provider == "cloud" { "Cloud API" } else { "Local (llama.cpp)" }
+                    suite.chat.sync_header()
+                },
+                .ApiKeySave(payload) => {
+                    let (ok, msg) = kitsu_ui.gtk_suite.chat_panel.apply_api_key_payload(payload)
+                    if ok {
+                        secrets = kitsu_core.load_secrets()
+                    }
+                    suite.chat.status = msg.clone()
+                    suite.chat.sync_header()
+                    suite.chat.append_markdown("[Sistema] $msg\n", suite.theme.dark_mode)
+                },
+                .ThreadsChange(n) => {
+                    cfg.threads = kitsu_core.clamp_threads(n)
+                    save_config_quiet(cfg)
+                },
+                .ThemeSelect(tid) => {
+                    cfg.theme = tid.clone()
+                    save_config_quiet(cfg)
+                    let _ = kitsu_ui.gtk_suite.theme_manager.apply_theme(
+                        mut suite.theme,
+                        base_dir,
+                        cfg.theme,
+                        kitsu_ui.gtk_suite.theme_manager.ThemeAppearance {
+                            dark_mode: cfg.theme_mode != "light",
+                            rounded_corners: cfg.rounded_corners,
+                        },
+                    )
+                    suite.chat.header = suite.theme.chat_header.clone()
+                    suite.chat.sync_header()
+                },
+                .DarkToggle => {
+                    cfg.theme_mode = if cfg.theme_mode == "light" { "dark" } else { "light" }
+                    save_config_quiet(cfg)
+                    let _ = kitsu_ui.gtk_suite.theme_manager.apply_theme(
+                        mut suite.theme,
+                        base_dir,
+                        cfg.theme,
+                        kitsu_ui.gtk_suite.theme_manager.ThemeAppearance {
+                            dark_mode: cfg.theme_mode != "light",
+                            rounded_corners: cfg.rounded_corners,
+                        },
+                    )
+                },
+                .CornersToggle => {
+                    cfg.rounded_corners = !cfg.rounded_corners
+                    save_config_quiet(cfg)
+                    let _ = kitsu_ui.gtk_suite.theme_manager.apply_theme(
+                        mut suite.theme,
+                        base_dir,
+                        cfg.theme,
+                        kitsu_ui.gtk_suite.theme_manager.ThemeAppearance {
+                            dark_mode: cfg.theme_mode != "light",
+                            rounded_corners: cfg.rounded_corners,
+                        },
+                    )
+                },
+                .AvatarPick(path) => {
+                    let dst = resolve_custom_avatar_path()
+                    let root = kitsu_core.resolve_config_root()
+                    make_dir_quiet("$root/kitsu")
+                    if (try kitsu_assets.apply_avatar(path, dst, kitsu_assets.AVATAR_SIZE)) is .Ok(_) {
+                        cfg.custom_avatar = dst
+                        save_config_quiet(cfg)
+                        assets = kitsu_assets.load_assets(base_dir, cfg)
+                    }
+                },
+                .AvatarReset => {
+                    let dst = resolve_custom_avatar_path()
+                    match try kitsu_assets.reset_avatar(dst) {
+                        .Ok(_) => {},
+                        .Err(e) => { std.sys.Stdio.eprintln("[kitsu] WARN: reset_avatar: $e") },
+                    }
+                    cfg.custom_avatar = ""
+                    save_config_quiet(cfg)
+                    assets = kitsu_assets.load_assets(base_dir, cfg)
+                },
+                .ThemeDownload(url) => {
+                    match try http.Client.get(url) {
+                        .Ok(resp) => {
+                            if resp.status == 200u16 {
+                                let body_str = match try resp.body.to_str() { .Ok(s) => s, .Err(_) => "" }
+                                if !body_str.is_empty() && kitsu_ui.gtk_suite.theme_manager.install_theme_files("custom_dl", body_str, "") {
+                                    suite.chat.append_markdown("[Sistema] Tema instalado en ~/.config/kitsu/themes/custom_dl.\n", suite.theme.dark_mode)
+                                }
+                            }
+                        },
+                        .Err(_) => {
+                            suite.chat.append_markdown("[Sistema] No se pudo descargar el tema.\n", suite.theme.dark_mode)
+                        },
+                    }
+                },
+                .SkillToggle { name, enabled } => {
+                    match name {
+                        "global_text_menu" => {
+                            cfg.skills.global_text_menu = enabled
+                            suite.popup.set_enabled(enabled)
+                        },
+                        "lyrics" => {
+                            cfg.skills.lyrics = enabled
+                            suite.player.lyrics_on = enabled
+                            if !enabled { suite.lyrics.hide() }
+                            suite.player.sync_ui()
+                        },
+                        "data_bubbles" => { cfg.skills.data_bubbles = enabled },
+                        "player" => { cfg.skills.player = enabled },
+                        "system_info" => { cfg.skills.system_info = enabled },
+                        "media_control" => { cfg.skills.media_control = enabled },
+                        "web_search" => { cfg.skills.web_search = enabled },
+                        "screenshot" => { cfg.skills.screenshot = enabled },
+                        "bash" => { cfg.skills.bash = enabled },
+                        _ => {},
+                    }
+                    save_config_quiet(cfg)
+                },
+                .MusicSource(src) => {
+                    cfg.music_source = src.clone()
+                    save_config_quiet(cfg)
+                    mpris.close()
+                    mpris = kitsu_sensors.MprisWatcher.open(kitsu_sensors.MprisSourceFilter.parse(cfg.music_source))
+                },
+                .LrcOffsetDelta(delta) => {
+                    cfg.lyrics_offset_ms = if delta == 0 { 0 } else { cfg.lyrics_offset_ms + delta }
+                    save_config_quiet(cfg)
+                    suite.player.lrc_offset_ms = cfg.lyrics_offset_ms
+                    suite.player.sync_ui()
+                    suite.chat.set_lrc_offset(cfg.lyrics_offset_ms)
+                },
+                .PlayerAction(act_name) => {
+                    match act_name {
+                        "play_pause" => { let _ = mpris.send_command(.PlayPause) },
+                        "next" => { let _ = mpris.send_command(.Next) },
+                        "prev" => { let _ = mpris.send_command(.Previous) },
+                        "toggle_lyrics" => {
+                            cfg.skills.lyrics = !cfg.skills.lyrics
+                            save_config_quiet(cfg)
+                            suite.player.lyrics_on = cfg.skills.lyrics
+                            if !cfg.skills.lyrics { suite.lyrics.hide() }
+                            suite.player.sync_ui()
+                        },
+                        _ => {},
+                    }
+                },
+                .RequestTelemetryBubble => {
+                    telemetry.update_clock_live()
+                    telemetry.update_system()
+                    let cat = suite.bubble.next_category()
+                    let remark = kitsu_core.fallback_telemetry_remark(telemetry.snapshot, cat)
+                    let text = if remark.is_empty() { telemetry.format_category_text(cat) } else { remark }
+                    let (cx, cy, cw, ch) = suite.char_screen_rect()
+                    suite.bubble.show(
+                        text, kitsu_ui.gtk_suite.bubbles.category_from_telemetry(cat),
+                        cx, cy, cw, ch, suite.screen_w, suite.screen_h, 12000,
+                    )
+                },
+                .TextAction { action, text } => {
+                    let (_, out_txt) = kitsu_skills.transform_writing(action, text, cfg, secrets)
+                    suite.popup.show_result(action, out_txt)
+                },
+                .LauncherAction(id) => {
+                    match id {
+                        "chat" => { suite.chat.toggle(suite.wx, suite.wy, suite.ww, suite.screen_w, suite.screen_h, suite.theme.dark_mode) },
+                        "music" => { suite.player.toggle(suite.wx, suite.wy, suite.ww, suite.screen_w, suite.screen_h) },
+                        "sys" => {
+                            let (_, info) = kitsu_skills.run_system_info()
+                            let (cx, cy, cw, ch) = suite.char_screen_rect()
+                            suite.bubble.show(info, kitsu_ui.gtk_suite.bubbles.CAT_SYSTEM, cx, cy, cw, ch, suite.screen_w, suite.screen_h, 12000)
+                        },
+                        "bubble" => {
+                            let cat = suite.bubble.next_category()
+                            let txt = kitsu_core.fallback_telemetry_remark(telemetry.snapshot, cat)
+                            let (cx, cy, cw, ch) = suite.char_screen_rect()
+                            suite.bubble.show(txt, kitsu_ui.gtk_suite.bubbles.category_from_telemetry(cat), cx, cy, cw, ch, suite.screen_w, suite.screen_h, 12000)
+                        },
+                        "shot" => {
+                            let (_, msg) = kitsu_skills.run_screenshot("/tmp/kitsu_screenshot.png")
+                            let (cx, cy, cw, ch) = suite.char_screen_rect()
+                            suite.bubble.show(msg, kitsu_ui.gtk_suite.bubbles.CAT_NOTIF, cx, cy, cw, ch, suite.screen_w, suite.screen_h, 8000)
+                        },
+                        "quit" => { running = false },
+                        _ => {},
+                    }
+                },
+            }
+        }
+
+        // Advance physics (lift/fall/walk-back)
+        let step = physics.tick(t_now)
+        if step.margins_changed {
+            let nx = std.num.max(0, suite.screen_w - suite.ww - step.margin_right)
+            let ny = std.num.max(0, suite.screen_h - suite.wh - step.margin_bottom)
+            suite.move_to(nx, ny)
+        }
+
+        // Poll MPRIS2 + synced LRC lyrics every 500ms
+        if t_now >= last_mpris_ms + 500u64 {
+            last_mpris_ms = t_now
+            if mpris.poll(false) is .Some(mev) {
+                let m_acts = brain.on_mpris(mev, t_now)
+                for k in 0..m_acts.len() {
+                    pending.push(m_acts[k].clone())
+                }
+                let playing = mev.status == "Playing"
+
+                suite.player.update_track(mev.player, mev.title, mev.artist, playing, "")
+                if cfg.skills.lyrics && playing && !mev.title.is_empty() {
+                    let tkey = "${mev.artist}::${mev.title}"
+                    if tkey != last_track_key {
+                        last_track_key = tkey
+                        let _ = lyrics.load_track(mev.title, mev.artist, mev.duration_ms / 1000u64, lyrics_cache_dir)
+                    }
+                    if lyrics.tick_position(mev.position_ms, cfg.lyrics_offset_ms, mev.player) is .Some(lev) {
+                        let (cx, cy, cw, ch) = suite.char_screen_rect()
+                        suite.lyrics.show_line(lev.text, cx, cy, cw, ch, suite.screen_w, suite.screen_h)
+                    }
+                } else if !playing {
+                    suite.lyrics.hide()
+                    lyrics.clear_active()
+                }
+            }
+        }
+
+        // Periodic telemetry & reactive AI bubble every 180s
+        if cfg.skills.data_bubbles && t_now >= last_telem_ms + 180_000u64 {
+            last_telem_ms = t_now
+            telemetry.update_all()
+            brain.set_local_hour(telemetry.snapshot.local_hour)
+            let tev = telemetry.next_event()
+            let t_acts = brain.on_telemetry(tev, t_now)
+            for i in 0..t_acts.len() {
+                if t_acts[i] is .RequestAi(job) {
+                    let ai_res = run_ai_job(mut ai_client, mut rag, cfg, secrets, job)
+                    let msg = if ai_res.ok && !ai_res.text.is_empty() {
+                        ai_res.text
+                    } else {
+                        kitsu_core.fallback_telemetry_remark(telemetry.snapshot, tev.category)
+                    }
+                    if !msg.is_empty() {
+                        let (cx, cy, cw, ch) = suite.char_screen_rect()
+                        suite.bubble.show(
+                            msg, kitsu_ui.gtk_suite.bubbles.category_from_telemetry(tev.category),
+                            cx, cy, cw, ch, suite.screen_w, suite.screen_h, 11000,
+                        )
+                    }
+                }
+            }
+        }
+
+        let tick_acts = brain.on_tick(t_now)
+        for k in 0..tick_acts.len() {
+            pending.push(tick_acts[k].clone())
+        }
+
+        // Dispatch brain actions (greeting, contextual comments, AI replies) to the GTK bubble
+        for i in 0..pending.len() {
+            match pending[i] {
+                .Say { text, duration_ms } => {
+                    let (cx, cy, cw, ch) = suite.char_screen_rect()
+                    suite.bubble.show(
+                        text.clone(), kitsu_ui.gtk_suite.bubbles.CAT_NOTIF,
+                        cx, cy, cw, ch, suite.screen_w, suite.screen_h, duration_ms.to_i32(),
+                    )
+                },
+                .RequestAi(job) => {
+                    let ai_res = run_ai_job(mut ai_client, mut rag, cfg, secrets, job)
+                    let res_acts = brain.on_ai_result(ai_res, now_ms())
+                    for j in 0..res_acts.len() {
+                        if res_acts[j] is .Say { text, duration_ms } {
+                            let (cx, cy, cw, ch) = suite.char_screen_rect()
+                            suite.bubble.show(
+                                text.clone(), kitsu_ui.gtk_suite.bubbles.CAT_NOTIF,
+                                cx, cy, cw, ch, suite.screen_w, suite.screen_h, duration_ms.to_i32(),
+                            )
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        pending = Vec.new()
+
+        // Render transparent character window at constant 512x512 scale
+        let anim_ms = if t_now >= start_ms { t_now - start_ms } else { 0u64 }
+        let eff_state = match physics.state_override() {
+            .Some(st) => st,
+            .None => brain.state(),
+        }
+        let talking = suite.bubble.visible && !physics.is_active()
+        let (src_px, src_w, src_h) = select_frame_pixels(assets, cfg.display_mode, eff_state, anim_ms, talking)
+        suite.present_character(eff_state, src_px.view_of(), src_w, src_h, anim_ms, talking, physics.lift_y)
+
+        sleep_ms(33u64)
+    }
+
+    mpris.close()
+    llama.stop()
+    kitsu_ui.NativeUi.gtk_quit()
+    std.sys.Stdio.eprintln("[kitsu] Salida limpia.")
+}
+
+pub fn main() fails { CliError } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.Client.Live,
+        kitsu_ai.ProcShim,
+        kitsu_sensors.SdBus,
+        kitsu_ui.NativeUi,
+    } {
+        // Env.arg(0) is the first CLI argument, so detect the `kitsu-widget` alias via the process name.
+        let comm_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/comm")
+        let comm = if comm_opt is .Some(c) { c.trim() } else { "" }
+        let argv0 = if comm == "kitsu-widget" { "kitsu-widget" } else { std.sys.Env.arg(0u64) ?? "kitsu" }
+        let raw_args = std.os.args()
+        let opts = kitsu.cli.parse_args(argv0, raw_args)
+
+        match opts.command {
+            .Help => {
+                std.sys.Stdio.eprintln(kitsu.cli.usage_text())
+            },
+            .Version => {
+                let ver = kitsu_core.version()
+                let yf = kitsu_assets.y_floor()
+                let th = kitsu_ai.clamp_cpu_threads(3u32)
+                std.sys.Stdio.eprintln("kitsu v$ver (Blood v0.0.29, y_floor=$yf, threads=$th, states=${kitsu_core.STATE_COUNT})")
+            },
+            .Error(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                fail CliError { msg: msg }
+            },
+            .SpritesProcess { in_dir, manifest_json, out_states, out_sprites, out_icon } => {
+                run_sprites_process(kitsu_assets.FlowPackPaths {
+                    in_dir: in_dir,
+                    manifest_path: manifest_json,
+                    out_states_dir: out_states,
+                    out_sprites_dir: out_sprites,
+                    icon_path: out_icon,
+                })?
+            },
+            .SpritesVerify { states_dir } => {
+                run_sprites_verify(states_dir)?
+            },
+            .AvatarApply { img_path } => {
+                run_avatar_cmd(.Some(img_path))?
+            },
+            .AvatarReset => {
+                run_avatar_cmd(.None)?
+            },
+            .RunWaylandOverlay => {
+                let base_dir = resolve_base_dir()
+                let cfg = kitsu_core.load_config()
+                if opts.mode is .Some(m) { cfg.display_mode = m }
+                if opts.theme is .Some(t) { cfg.theme = t }
+                if opts.assistant_dir is .Some(d) { cfg.assistant_dir = d }
+                if opts.fps is .Some(f) { cfg.assistant_fps = f }
+                cfg.sanitize()
+                let secrets = kitsu_core.load_secrets()
+                run_wayland_overlay(base_dir, mut cfg, secrets)?
+            },
+            .RunGtkSuite => {
+                let base_dir = resolve_base_dir()
+                let cfg = kitsu_core.load_config()
+                if opts.mode is .Some(m) { cfg.display_mode = m }
+                if opts.theme is .Some(t) { cfg.theme = t }
+                if opts.assistant_dir is .Some(d) { cfg.assistant_dir = d }
+                if opts.fps is .Some(f) { cfg.assistant_fps = f }
+                cfg.sanitize()
+                let secrets = kitsu_core.load_secrets()
+                run_gtk_suite(base_dir, mut cfg, mut secrets)?
+            },
+        }
+    }
+}
+
+test "app kitsu smoke" {
+    assert kitsu_core.version() == "4.0.0"
+    assert kitsu_assets.y_floor() == 476
+    assert kitsu_ai.clamp_cpu_threads(8) == 3
+}

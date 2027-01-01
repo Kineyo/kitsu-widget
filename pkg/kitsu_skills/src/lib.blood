@@ -1,0 +1,9 @@
+namespace kitsu_skills
+
+pub fn skill_count() -> u64 {
+    9
+}
+
+pub fn skill_count_stub() -> u64 {
+    skill_count()
+}

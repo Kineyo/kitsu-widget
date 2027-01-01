@@ -1,0 +1,493 @@
+namespace kitsu_core
+
+pub const DEFAULT_CHAT_MODEL: str = "LFM3-1.7B-Q4_K_M.gguf"
+pub const DEFAULT_LLAMA_URL: str = "http://127.0.0.1:9931/v1/chat/completions"
+pub const DEFAULT_OPENCLAW_URL: str = "http://127.0.0.1:18789"
+pub const DEFAULT_OPENAI_ENDPOINT: str = "https://api.openai.com/v1/chat/completions"
+pub const DEFAULT_PREMID_PORT: u16 = 9932
+pub const SECRETS_FILE_MODE: u32 = 384 // 0600 octal
+
+/// Full skill and UI feature toggle matrix (parity with lib/config.lua).
+@derive(Copy, Eq, Show, std.Json)
+pub struct SkillFlags {
+    // Global text selection popup menu
+    global_text_menu: bool = true
+
+    // 7 writing skills (LFM3-1.7B / Cloud)
+    skill_formalize: bool = true
+    skill_spelling: bool = true
+    skill_expand: bool = true
+    skill_summarize: bool = true
+    skill_humanize: bool = true
+    skill_simplify: bool = true
+    skill_grammar: bool = true
+
+    // 8 OpenClaw operational agent skills
+    system_info: bool = true
+    bash: bool = false
+    media_control: bool = true
+    web_search: bool = true
+    app_launch: bool = true
+    screenshot: bool = true
+    notify: bool = true
+    openclaw_gateway: bool = true
+
+    // Widget UI components
+    data_bubbles: bool = true
+    lyrics: bool = true
+    player: bool = true
+}
+
+pub fn SkillFlags.default() -> SkillFlags {
+    SkillFlags {}
+}
+
+pub fn SkillFlags.enabled_count(s: SkillFlags) -> u32 {
+    let n: u32 = 0
+    if s.global_text_menu { n = n + 1 }
+    if s.skill_formalize { n = n + 1 }
+    if s.skill_spelling { n = n + 1 }
+    if s.skill_expand { n = n + 1 }
+    if s.skill_summarize { n = n + 1 }
+    if s.skill_humanize { n = n + 1 }
+    if s.skill_simplify { n = n + 1 }
+    if s.skill_grammar { n = n + 1 }
+    if s.system_info { n = n + 1 }
+    if s.bash { n = n + 1 }
+    if s.media_control { n = n + 1 }
+    if s.web_search { n = n + 1 }
+    if s.app_launch { n = n + 1 }
+    if s.screenshot { n = n + 1 }
+    if s.notify { n = n + 1 }
+    if s.openclaw_gateway { n = n + 1 }
+    if s.data_bubbles { n = n + 1 }
+    if s.lyrics { n = n + 1 }
+    if s.player { n = n + 1 }
+    n
+}
+
+/// Complete persistent configuration (parity with lib/config.lua & src/config.c).
+@derive(Eq, Show, std.Json)
+pub struct Config {
+    // Paths & Appearance
+    theme: str = "navi_lain"
+    theme_mode: str = "dark"
+    display_mode: DisplayMode = .Assistant
+    assistant_dir: str = ""
+    assistant_size: u32 = 76
+    assistant_fps: u32 = 24
+    assistant_max_h: u32 = 220
+    custom_avatar: str = ""
+    rounded_corners: bool = true
+    system_prompt: str = ""
+    chat_header: str = ""
+
+    // Local llama.cpp inference (hard thread cap 1..3)
+    inference_provider: str = "local"
+    backend_mode: str = "llama"
+    chat_model: str = DEFAULT_CHAT_MODEL
+    grammar_model: str = DEFAULT_CHAT_MODEL
+    llama_model: str = DEFAULT_CHAT_MODEL
+    llama_url: str = DEFAULT_LLAMA_URL
+    threads: u32 = 3
+    ctx_size: u32 = 2048
+    kv_quant: str = "q4_0"
+    ram_limit: str = "1600MB"
+
+    // Cloud API settings (keys live exclusively in secrets.json with 0600 perms)
+    cloud_provider: str = "openai"
+    cloud_model: str = "gpt-4o-mini"
+    cloud_endpoint: str = DEFAULT_OPENAI_ENDPOINT
+
+    // Music, Lyrics & Telemetry
+    music_source: str = "auto"
+    lyrics_offset_ms: i32 = 0
+    forex_currency: str = "MXN"
+    premid_port: u16 = DEFAULT_PREMID_PORT
+
+    // OpenClaw Agent
+    openclaw_agent_mode: bool = true
+    openclaw_gateway_url: str = DEFAULT_OPENCLAW_URL
+    openclaw_timeout_sec: u32 = 6
+    openclaw_retries: u32 = 2
+
+    // Skill & UI component toggles
+    skills: SkillFlags = SkillFlags {}
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+/// Normalize and enforce hard safety invariants (threads 1..=3, ctx_size, fps, max_h, etc.).
+pub fn Config.sanitize(mut cfg: Config) {
+    cfg.threads = clamp_threads(cfg.threads)
+    if cfg.ctx_size < 512 {
+        cfg.ctx_size = 512
+    } else if cfg.ctx_size > 16384 {
+        cfg.ctx_size = 16384
+    }
+    if cfg.assistant_fps < 5 {
+        cfg.assistant_fps = 5
+    } else if cfg.assistant_fps > 60 {
+        cfg.assistant_fps = 60
+    }
+    if cfg.assistant_size < 64 {
+        cfg.assistant_size = 64
+    } else if cfg.assistant_size > 140 {
+        cfg.assistant_size = 140
+    }
+    if cfg.assistant_max_h < 96 {
+        cfg.assistant_max_h = 96
+    } else if cfg.assistant_max_h > 260 {
+        cfg.assistant_max_h = 260
+    }
+    if cfg.backend_mode == "ollama" || cfg.backend_mode.is_empty() {
+        cfg.backend_mode = "llama"
+    }
+    if cfg.theme.is_empty() {
+        cfg.theme = "navi_lain"
+    }
+    if cfg.music_source != "auto" && cfg.music_source != "ytmusic" && cfg.music_source != "spotify" {
+        cfg.music_source = "auto"
+    }
+    if cfg.forex_currency.is_empty() {
+        cfg.forex_currency = "MXN"
+    }
+    if cfg.premid_port == 0 {
+        cfg.premid_port = DEFAULT_PREMID_PORT
+    }
+}
+
+/// Cloud provider API keys persisted in `~/.config/kitsu/secrets.json` with strict `0600` perms.
+@derive(Eq, Show, std.Json)
+pub struct Secrets {
+    openai_api_key: str = ""
+    gemini_api_key: str = ""
+    anthropic_api_key: str = ""
+    openrouter_api_key: str = ""
+    custom_api_key: str = ""
+}
+
+pub fn Secrets.default() -> Secrets {
+    Secrets {}
+}
+
+pub fn Secrets.key_for_provider(s: Secrets, provider: str) -> str {
+    match ascii_lower(provider.trim()) {
+        "openai" => s.openai_api_key.clone(),
+        "gemini" | "google" => s.gemini_api_key.clone(),
+        "anthropic" | "claude" => s.anthropic_api_key.clone(),
+        "openrouter" => s.openrouter_api_key.clone(),
+        "custom" => s.custom_api_key.clone(),
+        _ => "",
+    }
+}
+
+pub fn Secrets.set_key_for_provider(mut s: Secrets, provider: str, key: str) {
+    match ascii_lower(provider.trim()) {
+        "openai" => { s.openai_api_key = key.clone() },
+        "gemini" | "google" => { s.gemini_api_key = key.clone() },
+        "anthropic" | "claude" => { s.anthropic_api_key = key.clone() },
+        "openrouter" => { s.openrouter_api_key = key.clone() },
+        "custom" => { s.custom_api_key = key.clone() },
+        _ => {},
+    }
+}
+
+/// Resolve base XDG config root (`$XDG_CONFIG_HOME` or `$HOME/.config`).
+pub fn resolve_config_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        xdg
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        std.path.join(home, ".config")
+    } else {
+        ".config"
+    }
+}
+
+pub fn primary_config_dir() -> str needs { std.sys.Env } {
+    std.path.join(resolve_config_root(), "kitsu")
+}
+
+pub fn compat_widget_config_dir() -> str needs { std.sys.Env } {
+    std.path.join(resolve_config_root(), "kitsu-widget")
+}
+
+pub fn legacy_qwen_config_dir() -> str needs { std.sys.Env } {
+    std.path.join(resolve_config_root(), "qwen-widget")
+}
+
+pub fn config_file_path() -> str needs { std.sys.Env } {
+    std.path.join(primary_config_dir(), "config.json")
+}
+
+pub fn secrets_file_path() -> str needs { std.sys.Env } {
+    std.path.join(primary_config_dir(), "secrets.json")
+}
+
+pub fn brain_rules_file_path() -> str needs { std.sys.Env } {
+    std.path.join(primary_config_dir(), "brain_rules.json")
+}
+
+/// Parse a Config JSON string supporting both v4 schema and legacy Lua/C fields.
+pub fn parse_config_json(text: str) -> Config {
+    let cfg = Config.default()
+    let raw_bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+
+    if (try cur.opt_str("theme")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.theme = v } }
+    if (try cur.opt_str("theme_mode")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.theme_mode = v } }
+    if (try cur.opt_str("display_mode")) is .Ok(.Some(v)) {
+        cfg.display_mode = DisplayMode.parse(v)
+    } else if (try cur.opt_str("mode")) is .Ok(.Some(v)) {
+        cfg.display_mode = DisplayMode.parse(v)
+    }
+    if (try cur.opt_str("assistant_dir")) is .Ok(.Some(v)) { cfg.assistant_dir = v }
+    if (try cur.opt_u64("assistant_size")) is .Ok(.Some(v)) { cfg.assistant_size = v.to_u32() }
+    if (try cur.opt_u64("assistant_fps")) is .Ok(.Some(v)) { cfg.assistant_fps = v.to_u32() }
+    if (try cur.opt_u64("assistant_max_h")) is .Ok(.Some(v)) { cfg.assistant_max_h = v.to_u32() }
+    if (try cur.opt_str("custom_avatar")) is .Ok(.Some(v)) { cfg.custom_avatar = v }
+    if (try cur.opt_bool("rounded_corners")) is .Ok(.Some(v)) { cfg.rounded_corners = v }
+    if (try cur.opt_str("system_prompt")) is .Ok(.Some(v)) { cfg.system_prompt = v }
+    if (try cur.opt_str("chat_header")) is .Ok(.Some(v)) { cfg.chat_header = v }
+
+    if (try cur.opt_str("inference_provider")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.inference_provider = v } }
+    if (try cur.opt_str("backend_mode")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.backend_mode = v } }
+    if (try cur.opt_str("chat_model")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.chat_model = v } }
+    if (try cur.opt_str("grammar_model")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.grammar_model = v } }
+    if (try cur.opt_str("llama_model")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.llama_model = v } }
+    if (try cur.opt_str("llama_url")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.llama_url = v } }
+    if (try cur.opt_u64("threads")) is .Ok(.Some(v)) { cfg.threads = v.to_u32() }
+    if (try cur.opt_u64("ctx_size")) is .Ok(.Some(v)) { cfg.ctx_size = v.to_u32() }
+    if (try cur.opt_str("kv_quant")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.kv_quant = v } }
+    if (try cur.opt_str("ram_limit")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.ram_limit = v } }
+
+    if (try cur.opt_str("cloud_provider")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.cloud_provider = v } }
+    if (try cur.opt_str("cloud_model")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.cloud_model = v } }
+    if (try cur.opt_str("cloud_endpoint")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.cloud_endpoint = v } }
+
+    if (try cur.opt_str("music_source")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.music_source = v } }
+    if (try cur.opt_i64("lyrics_offset_ms")) is .Ok(.Some(v)) { cfg.lyrics_offset_ms = v.to_i32() }
+    if (try cur.opt_str("forex_currency")) is .Ok(.Some(v)) { if !v.is_empty() { cfg.forex_currency = v } }
+    if (try cur.opt_u64("premid_port")) is .Ok(.Some(v)) {
+        if v >= 1 && v <= 65535 { cfg.premid_port = v.to_u16() }
+    }
+
+    if (try cur.opt_bool("openclaw_agent_mode")) is .Ok(.Some(v)) { cfg.openclaw_agent_mode = v }
+    if (try cur.opt_str("openclaw_gateway_url")) is .Ok(.Some(v)) {
+        if !v.is_empty() { cfg.openclaw_gateway_url = v }
+    } else if (try cur.opt_str("OPENCLAW_GATEWAY_URL")) is .Ok(.Some(v)) {
+        if !v.is_empty() { cfg.openclaw_gateway_url = v }
+    }
+    if (try cur.opt_u64("openclaw_timeout_sec")) is .Ok(.Some(v)) { cfg.openclaw_timeout_sec = v.to_u32() }
+    if (try cur.opt_u64("openclaw_retries")) is .Ok(.Some(v)) { cfg.openclaw_retries = v.to_u32() }
+
+    if (try cur.opt_field("skills")) is .Ok(.Some(sc)) {
+        if (try sc.opt_bool("global_text_menu")) is .Ok(.Some(v)) { cfg.skills.global_text_menu = v }
+        if (try sc.opt_bool("skill_formalize")) is .Ok(.Some(v)) { cfg.skills.skill_formalize = v }
+        if (try sc.opt_bool("skill_spelling")) is .Ok(.Some(v)) { cfg.skills.skill_spelling = v }
+        if (try sc.opt_bool("skill_expand")) is .Ok(.Some(v)) { cfg.skills.skill_expand = v }
+        if (try sc.opt_bool("skill_summarize")) is .Ok(.Some(v)) { cfg.skills.skill_summarize = v }
+        if (try sc.opt_bool("skill_humanize")) is .Ok(.Some(v)) { cfg.skills.skill_humanize = v }
+        if (try sc.opt_bool("skill_simplify")) is .Ok(.Some(v)) { cfg.skills.skill_simplify = v }
+        if (try sc.opt_bool("skill_grammar")) is .Ok(.Some(v)) { cfg.skills.skill_grammar = v }
+        if (try sc.opt_bool("system_info")) is .Ok(.Some(v)) { cfg.skills.system_info = v }
+        if (try sc.opt_bool("bash")) is .Ok(.Some(v)) { cfg.skills.bash = v }
+        if (try sc.opt_bool("media_control")) is .Ok(.Some(v)) { cfg.skills.media_control = v }
+        if (try sc.opt_bool("web_search")) is .Ok(.Some(v)) { cfg.skills.web_search = v }
+        if (try sc.opt_bool("app_launch")) is .Ok(.Some(v)) { cfg.skills.app_launch = v }
+        if (try sc.opt_bool("screenshot")) is .Ok(.Some(v)) { cfg.skills.screenshot = v }
+        if (try sc.opt_bool("notify")) is .Ok(.Some(v)) { cfg.skills.notify = v }
+        if (try sc.opt_bool("openclaw_gateway")) is .Ok(.Some(v)) { cfg.skills.openclaw_gateway = v }
+        if (try sc.opt_bool("data_bubbles")) is .Ok(.Some(v)) { cfg.skills.data_bubbles = v }
+        if (try sc.opt_bool("lyrics")) is .Ok(.Some(v)) { cfg.skills.lyrics = v }
+        if (try sc.opt_bool("player")) is .Ok(.Some(v)) { cfg.skills.player = v }
+    }
+
+    cfg.sanitize()
+    cfg
+}
+
+/// Encode Config to formatted JSON.
+pub fn encode_config_json(cfg: Config) -> str {
+    let raw = std.json.encode(cfg)
+    match try std.json.format_pretty(raw) {
+        .Ok(p) => p,
+        .Err(_) => raw,
+    }
+}
+
+/// Write a file with strict `0600` POSIX permissions atomically via temp file + rename.
+pub fn write_private_file_0600(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let tmp = "$path.tmp"
+    let fd = std.sys.Fs.open(tmp, .ReadWriteCreateTrunc)?
+    let mode_res = try std.sys.set_file_mode(fd, SECRETS_FILE_MODE)
+    if mode_res is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        match try std.sys.Fs.remove(tmp) { .Ok(_) => {}, .Err(_) => {} }
+        fail e
+    }
+    let write_res = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close_quiet(move fd)
+    if write_res is .Err(e) {
+        match try std.sys.Fs.remove(tmp) { .Ok(_) => {}, .Err(_) => {} }
+        fail e
+    }
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn fs_exists_bool(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+/// Migrate legacy `~/.config/qwen-widget/` files into `~/.config/kitsu/` if primary config is absent.
+pub fn migrate_legacy_config_from_dirs(primary_dir: str, legacy_dir: str) -> bool needs { std.sys.Fs } {
+    let dst_cfg = std.path.join(primary_dir, "config.json")
+    let src_cfg = std.path.join(legacy_dir, "config.json")
+    let dst_exists = fs_exists_bool(dst_cfg)
+    let src_exists = fs_exists_bool(src_cfg)
+    if dst_exists || !src_exists {
+        return false
+    }
+    match try std.sys.Fs.make_dir_all(primary_dir) {
+        .Ok(_) => {},
+        .Err(_) => { return false },
+    }
+    if (try std.sys.Fs.read(src_cfg)) is .Ok(bytes) {
+        match try std.sys.Fs.write_atomic(dst_cfg, bytes.view_of()) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    let src_sec = std.path.join(legacy_dir, "secrets.json")
+    let dst_sec = std.path.join(primary_dir, "secrets.json")
+    if (try std.sys.Fs.read(src_sec)) is .Ok(sec_bytes) {
+        match try write_private_file_0600(dst_sec, sec_bytes.view_of()) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    let src_av = std.path.join(legacy_dir, "custom_avatar.png")
+    let dst_av = std.path.join(primary_dir, "custom_avatar.png")
+    if (try std.sys.Fs.read(src_av)) is .Ok(av_bytes) {
+        match try std.sys.Fs.write_atomic(dst_av, av_bytes.view_of()) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    true
+}
+
+/// Load Config from explicit file path (returns defaults if missing/unreadable).
+pub fn load_config_at(path: str) -> Config needs { std.sys.Fs } {
+    let text_res: Option<str> = try std.sys.Fs.read_text(path)
+    if text_res is .Some(text) {
+        parse_config_json(text)
+    } else {
+        Config.default()
+    }
+}
+
+/// Save Config atomically to an explicit path.
+pub fn save_config_at(cfg: Config, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sanitized = cfg.clone()
+    sanitized.sanitize()
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let encoded = encode_config_json(sanitized)
+    let bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+/// Load Config using full resolution order:
+/// 1) migrate `~/.config/qwen-widget/` if needed
+/// 2) `~/.config/kitsu/config.json`
+/// 3) `~/.config/kitsu-widget/config.json` (C-engine fallback)
+/// 4) defaults
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let p_dir = primary_config_dir()
+    let l_dir = legacy_qwen_config_dir()
+    let _ = migrate_legacy_config_from_dirs(p_dir, l_dir)
+
+    let primary = std.path.join(p_dir, "config.json")
+    if fs_exists_bool(primary) {
+        return load_config_at(primary)
+    }
+    let compat = std.path.join(compat_widget_config_dir(), "config.json")
+    if fs_exists_bool(compat) {
+        return load_config_at(compat)
+    }
+    Config.default()
+}
+
+/// Save Config to `~/.config/kitsu/config.json`.
+pub fn save_config(cfg: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    save_config_at(cfg, config_file_path())?
+}
+
+/// Parse secrets JSON string supporting both v4 keys and flat provider names.
+pub fn parse_secrets_json(text: str) -> Secrets {
+    let s = Secrets.default()
+    let raw_bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    if (try cur.opt_str("openai_api_key")) is .Ok(.Some(v)) {
+        s.openai_api_key = v
+    } else if (try cur.opt_str("openai")) is .Ok(.Some(v)) {
+        s.openai_api_key = v
+    }
+    if (try cur.opt_str("gemini_api_key")) is .Ok(.Some(v)) {
+        s.gemini_api_key = v
+    } else if (try cur.opt_str("gemini")) is .Ok(.Some(v)) {
+        s.gemini_api_key = v
+    }
+    if (try cur.opt_str("anthropic_api_key")) is .Ok(.Some(v)) {
+        s.anthropic_api_key = v
+    } else if (try cur.opt_str("anthropic")) is .Ok(.Some(v)) {
+        s.anthropic_api_key = v
+    }
+    if (try cur.opt_str("openrouter_api_key")) is .Ok(.Some(v)) {
+        s.openrouter_api_key = v
+    } else if (try cur.opt_str("openrouter")) is .Ok(.Some(v)) {
+        s.openrouter_api_key = v
+    }
+    if (try cur.opt_str("custom_api_key")) is .Ok(.Some(v)) {
+        s.custom_api_key = v
+    } else if (try cur.opt_str("custom")) is .Ok(.Some(v)) {
+        s.custom_api_key = v
+    }
+    s
+}
+
+/// Load Secrets from explicit path.
+pub fn load_secrets_at(path: str) -> Secrets needs { std.sys.Fs } {
+    let text_res: Option<str> = try std.sys.Fs.read_text(path)
+    if text_res is .Some(text) {
+        parse_secrets_json(text)
+    } else {
+        Secrets.default()
+    }
+}
+
+/// Save Secrets to explicit path with strict `0600` permissions.
+pub fn save_secrets_at(secrets: Secrets, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.json.encode(secrets)
+    let pretty = match try std.json.format_pretty(raw) {
+        .Ok(p) => p,
+        .Err(_) => raw,
+    }
+    let bytes = std.bytes.of_str(pretty)
+    write_private_file_0600(path, bytes.view_of())?
+}
+
+/// Load Secrets from `~/.config/kitsu/secrets.json`.
+pub fn load_secrets() -> Secrets needs { std.sys.Env, std.sys.Fs } {
+    load_secrets_at(secrets_file_path())
+}
+
+/// Save Secrets to `~/.config/kitsu/secrets.json` with strict `0600` permissions.
+pub fn save_secrets(secrets: Secrets) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    save_secrets_at(secrets, secrets_file_path())?
+}

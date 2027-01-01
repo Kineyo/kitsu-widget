@@ -1,0 +1,478 @@
+namespace kitsu_core
+
+/// Canonical 512x512 sprite coordinate system constants.
+pub const CANVAS_SIZE: u32 = 512
+pub const Y_FLOOR: u32 = 476
+pub const STANDING_HEIGHT_PX: u32 = 420
+pub const SEATED_HEIGHT_PX: u32 = 328
+pub const AIRBORNE_HEIGHT_PX: u32 = 405
+pub const STATE_COUNT: u64 = 20
+
+/// Canonical 20-state Flow state machine (zero `thinking` state).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum State {
+    Idle
+    Music
+    Video
+    Coding
+    MusicCoding
+    CollabLaptop
+    CollabPhone
+    CollabBook
+    Dragged
+    Falling
+    Walking
+    Gaming
+    Browsing
+    Writing
+    Terminal
+    Sleepy
+    Happy
+    Surprised
+    Error
+    Coffee
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DisplayMode {
+    Widget
+    Assistant
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PoseKind {
+    Seated
+    Standing
+    Airborne
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PoseGeometry {
+    canvas_size: u32 = CANVAS_SIZE
+    y_floor: u32 = Y_FLOOR
+    pose_kind: PoseKind = .Seated
+    target_height_px: u32 = SEATED_HEIGHT_PX
+    height_ratio: f64 = 0.78
+    anchor_bottom: bool = true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rgb {
+    r: u8
+    g: u8
+    b: u8
+}
+
+pub fn Rgb.to_argb_u32(c: Rgb, alpha: u8 = 255u8) -> u32 {
+    (alpha.to_u32() << 24) | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+}
+
+pub fn DisplayMode.name(m: DisplayMode) -> str {
+    match m {
+        .Widget => "widget",
+        .Assistant => "assistant",
+    }
+}
+
+pub fn DisplayMode.parse(s: str) -> DisplayMode {
+    let low = ascii_lower(s.trim())
+    if low == "widget" || low == "compact" || low == "bubble" {
+        .Widget
+    } else {
+        .Assistant
+    }
+}
+
+pub fn DisplayMode.toggle(m: DisplayMode) -> DisplayMode {
+    match m {
+        .Widget => .Assistant,
+        .Assistant => .Widget,
+    }
+}
+
+pub fn PoseKind.name(k: PoseKind) -> str {
+    match k {
+        .Seated => "seated",
+        .Standing => "standing",
+        .Airborne => "airborne",
+    }
+}
+
+pub fn PoseKind.parse(s: str) -> PoseKind {
+    let low = ascii_lower(s.trim())
+    if low == "standing" {
+        .Standing
+    } else if low == "airborne" {
+        .Airborne
+    } else {
+        .Seated
+    }
+}
+
+pub fn PoseKind.geometry(k: PoseKind) -> PoseGeometry {
+    match k {
+        .Standing => PoseGeometry {
+            canvas_size: CANVAS_SIZE,
+            y_floor: Y_FLOOR,
+            pose_kind: .Standing,
+            target_height_px: STANDING_HEIGHT_PX,
+            height_ratio: 1.00,
+            anchor_bottom: true,
+        },
+        .Seated => PoseGeometry {
+            canvas_size: CANVAS_SIZE,
+            y_floor: Y_FLOOR,
+            pose_kind: .Seated,
+            target_height_px: SEATED_HEIGHT_PX,
+            height_ratio: 0.78,
+            anchor_bottom: true,
+        },
+        .Airborne => PoseGeometry {
+            canvas_size: CANVAS_SIZE,
+            y_floor: Y_FLOOR,
+            pose_kind: .Airborne,
+            target_height_px: AIRBORNE_HEIGHT_PX,
+            height_ratio: 0.96,
+            anchor_bottom: false,
+        },
+    }
+}
+
+pub fn State.all() -> Vec<State> {
+    [
+        .Idle,
+        .Music,
+        .Video,
+        .Coding,
+        .MusicCoding,
+        .CollabLaptop,
+        .CollabPhone,
+        .CollabBook,
+        .Dragged,
+        .Falling,
+        .Walking,
+        .Gaming,
+        .Browsing,
+        .Writing,
+        .Terminal,
+        .Sleepy,
+        .Happy,
+        .Surprised,
+        .Error,
+        .Coffee,
+    ]
+}
+
+pub fn State.index(s: State) -> u64 {
+    match s {
+        .Idle => 0,
+        .Music => 1,
+        .Video => 2,
+        .Coding => 3,
+        .MusicCoding => 4,
+        .CollabLaptop => 5,
+        .CollabPhone => 6,
+        .CollabBook => 7,
+        .Dragged => 8,
+        .Falling => 9,
+        .Walking => 10,
+        .Gaming => 11,
+        .Browsing => 12,
+        .Writing => 13,
+        .Terminal => 14,
+        .Sleepy => 15,
+        .Happy => 16,
+        .Surprised => 17,
+        .Error => 18,
+        .Coffee => 19,
+    }
+}
+
+pub fn State.from_index(idx: u64) -> Option<State> {
+    match idx {
+        0 => .Some(.Idle),
+        1 => .Some(.Music),
+        2 => .Some(.Video),
+        3 => .Some(.Coding),
+        4 => .Some(.MusicCoding),
+        5 => .Some(.CollabLaptop),
+        6 => .Some(.CollabPhone),
+        7 => .Some(.CollabBook),
+        8 => .Some(.Dragged),
+        9 => .Some(.Falling),
+        10 => .Some(.Walking),
+        11 => .Some(.Gaming),
+        12 => .Some(.Browsing),
+        13 => .Some(.Writing),
+        14 => .Some(.Terminal),
+        15 => .Some(.Sleepy),
+        16 => .Some(.Happy),
+        17 => .Some(.Surprised),
+        18 => .Some(.Error),
+        19 => .Some(.Coffee),
+        _ => .None,
+    }
+}
+
+pub fn State.name(s: State) -> str {
+    match s {
+        .Idle => "idle",
+        .Music => "music",
+        .Video => "video",
+        .Coding => "coding",
+        .MusicCoding => "music_coding",
+        .CollabLaptop => "collab_laptop",
+        .CollabPhone => "collab_phone",
+        .CollabBook => "collab_book",
+        .Dragged => "dragged",
+        .Falling => "falling",
+        .Walking => "walking",
+        .Gaming => "gaming",
+        .Browsing => "browsing",
+        .Writing => "writing",
+        .Terminal => "terminal",
+        .Sleepy => "sleepy",
+        .Happy => "happy",
+        .Surprised => "surprised",
+        .Error => "error",
+        .Coffee => "coffee",
+    }
+}
+
+pub fn State.try_parse(raw: str) -> Option<State> {
+    let k = ascii_lower(raw.trim())
+    match k {
+        "idle" | "static" | "idle_static" | "4_static" => .Some(.Idle),
+        "music" | "1_music" => .Some(.Music),
+        "video" | "2_video" | "series" | "anime" => .Some(.Video),
+        "coding" | "code" | "7_coding" => .Some(.Coding),
+        "music_coding" | "musiccoding" | "6_music_coding" => .Some(.MusicCoding),
+        "collab_laptop" | "collablaptop" | "colab" | "5_1_collab_laptop" => .Some(.CollabLaptop),
+        "collab_phone" | "collabphone" | "phone" | "5_2_collab_phone" => .Some(.CollabPhone),
+        "collab_book" | "collabbook" | "book" | "5_3_collab_book" => .Some(.CollabBook),
+        "dragged" | "lifted" | "drag" => .Some(.Dragged),
+        "falling" | "fall" => .Some(.Falling),
+        "walking" | "walk" => .Some(.Walking),
+        "gaming" | "game" => .Some(.Gaming),
+        "browsing" | "browser" | "web" => .Some(.Browsing),
+        "writing" | "write" | "notes" => .Some(.Writing),
+        "terminal" | "term" | "shell" => .Some(.Terminal),
+        "sleepy" | "sleep" | "tired" => .Some(.Sleepy),
+        "happy" | "joy" | "cheer" => .Some(.Happy),
+        "surprised" | "surprise" | "shock" => .Some(.Surprised),
+        "error" | "err" | "alert" => .Some(.Error),
+        "coffee" | "cafe" | "break" => .Some(.Coffee),
+        _ => .None,
+    }
+}
+
+pub fn State.parse(raw: str) -> State {
+    State.try_parse(raw) ?? .Idle
+}
+
+/// Canonical pose category so seated (328px) and standing (420px) share identical head size.
+/// Matches `build/flow_raw/prompts.json`: `Walking`, `Happy`, `Surprised` stand; `Dragged`, `Falling` are airborne; all others sit.
+pub fn State.pose_kind(s: State) -> PoseKind {
+    match s {
+        .Walking | .Happy | .Surprised => .Standing,
+        .Dragged | .Falling => .Airborne,
+        _ => .Seated,
+    }
+}
+
+pub fn State.geometry(s: State) -> PoseGeometry {
+    s.pose_kind().geometry()
+}
+
+pub fn State.default_frame_ms(s: State) -> u32 {
+    match s {
+        .Idle => 400,
+        .Music => 200,
+        .Video => 320,
+        .Coding => 220,
+        .MusicCoding => 200,
+        .CollabLaptop => 350,
+        .CollabPhone => 350,
+        .CollabBook => 450,
+        .Dragged => 150,
+        .Falling => 120,
+        .Walking => 140,
+        .Gaming => 180,
+        .Browsing => 340,
+        .Writing => 280,
+        .Terminal => 220,
+        .Sleepy => 520,
+        .Happy => 180,
+        .Surprised => 160,
+        .Error => 240,
+        .Coffee => 380,
+    }
+}
+
+/// Distinct, high-contrast RGB accent color per state for rings, HUD and telemetry pills.
+pub fn State.accent_rgb(s: State) -> Rgb {
+    match s {
+        .Idle => Rgb { r: 139, g: 92, b: 246 },
+        .Music => Rgb { r: 236, g: 72, b: 153 },
+        .Video => Rgb { r: 99, g: 102, b: 241 },
+        .Coding => Rgb { r: 16, g: 185, b: 129 },
+        .MusicCoding => Rgb { r: 217, g: 70, b: 239 },
+        .CollabLaptop => Rgb { r: 245, g: 158, b: 11 },
+        .CollabPhone => Rgb { r: 56, g: 189, b: 248 },
+        .CollabBook => Rgb { r: 168, g: 85, b: 247 },
+        .Dragged => Rgb { r: 251, g: 146, b: 60 },
+        .Falling => Rgb { r: 248, g: 113, b: 113 },
+        .Walking => Rgb { r: 52, g: 211, b: 153 },
+        .Gaming => Rgb { r: 132, g: 204, b: 22 },
+        .Browsing => Rgb { r: 59, g: 130, b: 246 },
+        .Writing => Rgb { r: 20, g: 184, b: 166 },
+        .Terminal => Rgb { r: 34, g: 197, b: 94 },
+        .Sleepy => Rgb { r: 129, g: 140, b: 248 },
+        .Happy => Rgb { r: 250, g: 204, b: 21 },
+        .Surprised => Rgb { r: 251, g: 191, b: 36 },
+        .Error => Rgb { r: 239, g: 68, b: 68 },
+        .Coffee => Rgb { r: 180, g: 120, b: 72 },
+    }
+}
+
+/// Telemetry category that triggered a TelemetryUpdate event.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TelemetryCategory {
+    Weather
+    Forex
+    Crypto
+    System
+    Clock
+}
+
+/// Snapshot of live desktop telemetry (clock, weather, forex, crypto, system).
+@derive(Eq, Show, std.Json)
+pub struct TelemetrySnapshot {
+    clock: str = ""
+    greeting: str = ""
+    local_hour: u8 = 12
+    temp_c: f64 = 0.0
+    feels_like: f64 = 0.0
+    condition: str = ""
+    humidity: u8 = 0
+    has_weather: bool = false
+    usd_rate: f64 = 0.0
+    eur_rate: f64 = 0.0
+    forex_ccy: str = "MXN"
+    has_forex: bool = false
+    btc_usd: f64 = 0.0
+    btc_chg: f64 = 0.0
+    eth_usd: f64 = 0.0
+    eth_chg: f64 = 0.0
+    sol_usd: f64 = 0.0
+    sol_chg: f64 = 0.0
+    has_crypto: bool = false
+    ram_free_gb: f64 = 0.0
+    ram_used_pct: f64 = 0.0
+    cpu_load: f64 = 0.0
+    rss_mb: f64 = 0.0
+    has_system: bool = false
+}
+
+pub fn TelemetrySnapshot.default() -> TelemetrySnapshot {
+    TelemetrySnapshot {}
+}
+
+/// Payload for an asynchronous AI inference job submitted to `kitsu_ai`.
+@derive(Eq, Show, std.Json)
+pub struct AiJob {
+    job_id: u64 = 0
+    kind: str = ""
+    title: str = ""
+    subtitle: str = ""
+    url: str = ""
+    system_prompt: str = ""
+    user_prompt: str = ""
+    max_tokens: u32 = 96
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MprisEvent {
+    status: str = ""
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    player: str = ""
+    bus_name: str = ""
+    position_ms: u64 = 0
+    duration_ms: u64 = 0
+    art_url: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WindowEvent {
+    title: str = ""
+    app_id: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PreMidEvent {
+    activity: str = ""
+    title: str = ""
+    subtitle: str = ""
+    url: str = ""
+    app: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiResultEvent {
+    job_id: u64 = 0
+    ok: bool = false
+    rag_used: bool = false
+    latency_ms: u64 = 0
+    text: str = ""
+    error: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClickEvent {
+    button: u32 = 1
+    on_bubble: bool = false
+    pressed: bool = false
+    was_drag: bool = false
+    double_click: bool = false
+    x: i32 = 0
+    y: i32 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LyricsLineEvent {
+    text: str = ""
+    next_text: str = ""
+    timestamp_ms: u64 = 0
+    source: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TelemetryUpdateEvent {
+    category: TelemetryCategory = .Weather
+    snapshot: TelemetrySnapshot = TelemetrySnapshot {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TextSelectedEvent {
+    text: str = ""
+    source_app: str = ""
+    x: i32 = 0
+    y: i32 = 0
+}
+
+/// Unified event bus enum routed between sensors, UI, AI, and Brain.
+@derive(Eq, Show, std.Json)
+pub enum Event {
+    Mpris(MprisEvent)
+    Window(WindowEvent)
+    PreMid(PreMidEvent)
+    AiResult(AiResultEvent)
+    Click(ClickEvent)
+    LyricsLine(LyricsLineEvent)
+    TelemetryUpdate(TelemetryUpdateEvent)
+    TextSelected(TextSelectedEvent)
+    ModeToggle(Option<DisplayMode>)
+    HotReload
+}

@@ -1,0 +1,61 @@
+namespace kitsu_sensors
+
+pub const MAX_SELECTION_BYTES: u64 = 4096
+
+pub struct SelectionWatcher {
+    pub last_text: str
+}
+
+pub fn SelectionWatcher.new() -> SelectionWatcher {
+    SelectionWatcher { last_text: "" }
+}
+
+fn read_cmd_stdout(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    std.sys.timeout(mut cmd, 300_000_000) // 300ms non-blocking cap
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(out) => {
+            if out.status == std.sys.wait_exit(0) && !out.stdout.is_empty() {
+                .Some(out.stdout)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Filter and normalize a raw selection string; returns `.Some(ev)` only if new and valid.
+pub fn SelectionWatcher.accept_text(mut w: SelectionWatcher, raw: str, source_app: str = "") -> Option<kitsu_core.TextSelectedEvent> {
+    let clean = raw.trim()
+    if clean.is_empty() || clean.len() > MAX_SELECTION_BYTES {
+        return .None
+    }
+    if clean == w.last_text {
+        return .None
+    }
+    w.last_text = clean.clone()
+    .Some(kitsu_core.TextSelectedEvent {
+        text: w.last_text.clone(),
+        source_app: source_app.clone(),
+        x: 0,
+        y: 0,
+    })
+}
+
+/// Poll Wayland (`wl-paste`) or X11 (`xclip` / `xsel`) primary/clipboard selection without blocking.
+pub fn SelectionWatcher.poll(mut w: SelectionWatcher) -> Option<kitsu_core.TextSelectedEvent> needs { std.sys.Process } {
+    let candidates: Vec<Vec<str>> = [
+        ["wl-paste", "--primary", "--no-newline"],
+        ["wl-paste", "--no-newline"],
+        ["xclip", "-o", "-selection", "primary"],
+        ["xsel", "-ob"],
+    ]
+    for argv in candidates {
+        if read_cmd_stdout(argv) is .Some(raw) {
+            return w.accept_text(raw, "selection")
+        }
+    }
+    .None
+}

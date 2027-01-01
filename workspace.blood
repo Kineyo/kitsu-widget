@@ -1,0 +1,16 @@
+Workspace {
+    toolchain: "0.0.29"
+    members: [
+        "pkg/kitsu_core"
+        "pkg/kitsu_assets"
+        "pkg/kitsu_ai"
+        "pkg/kitsu_sensors"
+        "pkg/kitsu_skills"
+        "pkg/kitsu_ui"
+        "app/kitsu"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

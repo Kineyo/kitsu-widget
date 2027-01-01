@@ -1,0 +1,79 @@
+namespace kitsu_sensors
+
+test "premid origin allowlist matches C implementation" {
+    assert is_allowed_origin("https://music.youtube.com") == true
+    assert is_allowed_origin("https://colab.research.google.com") == true
+    assert is_allowed_origin("https://open.spotify.com") == true
+    assert is_allowed_origin("http://127.0.0.1:8080") == true
+    assert is_allowed_origin("http://localhost:3000") == true
+    assert is_allowed_origin("https://www3.animeflv.net") == true
+    assert is_allowed_origin("https://evil.example.com") == false
+    assert is_allowed_origin("") == false
+}
+
+test "premid http handler handles OPTIONS CORS, health, POST /event, and auth" {
+    let opt = handle_premid_http("OPTIONS", "/event", "https://music.youtube.com", "", "", "")
+    assert opt.status == 204
+    assert opt.cors_origin == "https://music.youtube.com"
+
+    let health = handle_premid_http("GET", "/health", "", "", "", "")
+    assert health.status == 200
+    assert health.body.contains("kitsu-premid")
+
+    let ok_post = handle_premid_http(
+        "POST",
+        "/event",
+        "https://music.youtube.com",
+        "secret123",
+        "{\"activity\":\"music\",\"title\":\"Duvet\",\"subtitle\":\"boa\",\"app\":\"ytmusic\"}",
+        "secret123",
+    )
+    assert ok_post.status == 200
+    assert ok_post.event is .Some(_)
+
+    let bad_tok = handle_premid_http(
+        "POST",
+        "/event",
+        "https://music.youtube.com",
+        "wrong",
+        "{\"title\":\"Duvet\"}",
+        "secret123",
+    )
+    assert bad_tok.status == 403
+
+    let missing_title = handle_premid_http("POST", "/event", "", "", "{\"activity\":\"web\"}", "")
+    assert missing_title.status == 400
+
+    let clear_idle = handle_premid_http("POST", "/event", "", "", "{\"activity\":\"idle\"}", "")
+    assert clear_idle.status == 200
+    assert clear_idle.event is .Some(_)
+
+    let bad_origin = handle_premid_http("POST", "/event", "https://evil.com", "", "{\"title\":\"x\"}", "")
+    assert bad_origin.status == 403
+}
+
+test "mpris source filter and sdbus null probe" {
+    assert default_premid_port() == 9932
+    assert MprisSourceFilter.parse("ytmusic") == .YtMusic
+    assert MprisSourceFilter.parse("spotify") == .Spotify
+    assert MprisSourceFilter.parse("auto") == .Auto
+
+    assert matches_source_filter("Spotify", "org.mpris.MediaPlayer2.spotify", .Spotify) == true
+    assert matches_source_filter("Chromium", "org.mpris.MediaPlayer2.chromium", .Spotify) == false
+    assert matches_source_filter("Chromium", "org.mpris.MediaPlayer2.chromium", .YtMusic) == true
+
+    provide { SdBus } {
+        assert probe_sdbus_null() == 0
+    }
+}
+
+test "selection watcher deduplicates and bounds text" {
+    let w = SelectionWatcher.new()
+    assert w.accept_text("   ") is .None
+    let e1 = w.accept_text("  hola mundo  ", "term")
+    assert e1 is .Some(_)
+    let dup = w.accept_text("hola mundo", "term")
+    assert dup is .None
+    let e2 = w.accept_text("otro texto", "browser")
+    assert e2 is .Some(_)
+}
