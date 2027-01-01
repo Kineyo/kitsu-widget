@@ -104,15 +104,28 @@ ensure_blood() {
     fi
     info "Descargando Blood ${BLOOD_VERSION} en ~/.blood/bin..."
     mkdir -p "$HOME/.blood/bin"
+    local TMP_EXT
+    TMP_EXT="$(mktemp -d)"
     local ARCH_TAG="linux-x86_64"
     if [ "$(uname -m)" = "aarch64" ]; then
         ARCH_TAG="linux-arm64"
     fi
     local URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VER_NUM}-${ARCH_TAG}.tar.gz"
-    curl -fsSL "$URL" -o /tmp/blood.tar.gz
-    tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood" --strip-components=1 || tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/bin"
-    chmod +x "$HOME/.blood/bin/blood" 2>/dev/null || true
-    rm -f /tmp/blood.tar.gz
+    curl -fsSL "$URL" -o "$TMP_EXT/blood.tar.gz"
+    tar -xzf "$TMP_EXT/blood.tar.gz" -C "$TMP_EXT"
+    local FOUND_BLOOD
+    FOUND_BLOOD="$(find "$TMP_EXT" -type f -name blood | head -n 1 || true)"
+    if [ -n "$FOUND_BLOOD" ]; then
+        local BLOOD_DIR
+        BLOOD_DIR="$(dirname "$FOUND_BLOOD")"
+        if [ "$(basename "$BLOOD_DIR")" = "bin" ]; then
+            cp -a "$(dirname "$BLOOD_DIR")/." "$HOME/.blood/"
+        else
+            cp -a "$BLOOD_DIR/." "$HOME/.blood/bin/"
+        fi
+        chmod +x "$HOME/.blood/bin/blood"
+    fi
+    rm -rf "$TMP_EXT"
     command -v blood &>/dev/null || fail "No se pudo instalar Blood ${BLOOD_VERSION}"
     ok "Blood instalado: $(blood --version)"
 }

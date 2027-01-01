@@ -258,16 +258,30 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.blood
-          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+          key: blood-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
 
       - name: Install Blood v0.0.29
         if: steps.cache-blood.outputs.cache-hit != 'true'
         run: |
-          mkdir -p ~/.blood/bin
+          mkdir -p ~/.blood/bin /tmp/blood_ext
           BLOOD_URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VER_NUM}-linux-x86_64.tar.gz"
           curl -fsSL "$BLOOD_URL" -o /tmp/blood.tar.gz
-          tar -xzf /tmp/blood.tar.gz -C ~/.blood --strip-components=1 || tar -xzf /tmp/blood.tar.gz -C ~/.blood/bin
-          chmod +x ~/.blood/bin/blood 2>/dev/null || true
+          tar -xzf /tmp/blood.tar.gz -C /tmp/blood_ext
+          FOUND_BLOOD=$(find /tmp/blood_ext -type f -name blood | head -n 1)
+          if [ -z "$FOUND_BLOOD" ]; then
+            echo "ERROR: blood binary not found in archive"
+            find /tmp/blood_ext -maxdepth 3
+            exit 1
+          fi
+          BLOOD_DIR=$(dirname "$FOUND_BLOOD")
+          if [ "$(basename "$BLOOD_DIR")" = "bin" ]; then
+            cp -a "$(dirname "$BLOOD_DIR")/." ~/.blood/
+          else
+            cp -a "$BLOOD_DIR/." ~/.blood/bin/
+          fi
+          chmod +x ~/.blood/bin/blood
+          rm -rf /tmp/blood_ext /tmp/blood.tar.gz
+          ls -la ~/.blood/bin/
 
       - name: Add Blood to PATH and verify version
         run: |
