@@ -88,10 +88,13 @@ pub fn WaylandHost.present(
     let sp = compose.sprite_rect
     let bub = compose.bubble_rect
     let bv: i32 = if compose.bubble_visible { 1 } else { 0 }
+    let lyr = compose.lyrics_rect
+    let lv: i32 = if compose.lyrics_visible { 1 } else { 0 }
     kitsu_ui.NativeUi.wl_present(
         host.handle, pixels, w, h,
         sp.x, sp.y, sp.w, sp.h,
         bv, bub.x, bub.y, bub.w, bub.h,
+        lv, lyr.x, lyr.y, lyr.w, lyr.h,
     ) != 0
 }
 

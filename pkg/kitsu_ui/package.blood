@@ -16,6 +16,7 @@ Package {
         linux: Link {
             c_sources: [
                 "ffi/proto/xdg-shell-protocol.c"
+                "ffi/proto/xdg-output-unstable-v1-protocol.c"
                 "ffi/proto/wlr-layer-shell-unstable-v1-protocol.c"
                 "ffi/proto/ext-foreign-toplevel-list-v1-protocol.c"
                 "ffi/proto/cosmic-toplevel-info-unstable-v1-protocol.c"
@@ -43,6 +44,7 @@ Package {
                 "-I/usr/include/harfbuzz"
                 "-I/usr/include/freetype2"
                 "-I/usr/include/glib-2.0"
+                "-I/usr/lib/glib-2.0/include"
                 "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include"
                 "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include"
                 "-I/usr/include/gio-unix-2.0"

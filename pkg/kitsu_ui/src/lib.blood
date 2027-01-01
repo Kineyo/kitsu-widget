@@ -53,6 +53,11 @@ pub extern service NativeUi {
         bub_y: i32,
         bub_w: i32,
         bub_h: i32,
+        lyr_visible: i32,
+        lyr_x: i32,
+        lyr_y: i32,
+        lyr_w: i32,
+        lyr_h: i32,
     ) -> i32 = "kitsu_wl_present"
     fn wl_poll(handle: u64, timeout_ms: i32, mut out: WlEvent) -> i32 = "kitsu_wl_poll"
     fn wl_get_window_title(handle: u64, mut buf: [u8]) -> std.ffi.CSize = "kitsu_wl_get_window_title"

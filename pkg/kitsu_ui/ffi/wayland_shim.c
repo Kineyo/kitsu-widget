@@ -5,6 +5,7 @@
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "xdg-output-unstable-v1-client-protocol.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -70,8 +71,12 @@ typedef struct output_node {
     uint32_t name;
     uint32_t version;
     struct wl_output *wl_out;
+    struct zxdg_output_v1 *xdg_out;
     int mode_w;
     int mode_h;
+    int logical_w;
+    int logical_h;
+    bool has_logical;
     int scale;
     int32_t transform;
     struct output_node *next;
@@ -133,11 +138,15 @@ struct kitsu_wl_ctx {
     kitsu_wl_rect_t last_sprite_rect;
     kitsu_wl_rect_t last_bubble_rect;
     bool last_bubble_visible;
+    kitsu_wl_rect_t last_lyrics_rect;
+    bool last_lyrics_visible;
     bool input_region_initialized;
     bool debug_input;
 
     output_node_t *outputs;
     struct wl_output *active_output;
+    struct zxdg_output_manager_v1 *xdg_output_mgr;
+    uint32_t xdg_output_mgr_ver;
     reg_global_info_t ext_list_reg;
     reg_global_info_t cosmic_info_reg;
     reg_global_info_t wlr_mgr_reg;
@@ -467,6 +476,7 @@ static void cancel_active_drag(kitsu_wl_ctx_t *ui) {
 static void get_active_output_logical_size(const kitsu_wl_ctx_t *ui, int *out_w, int *out_h) {
     int w = 1920, h = 1080, scale = 1;
     int32_t transform = WL_OUTPUT_TRANSFORM_NORMAL;
+    bool used_logical = false;
     const output_node_t *chosen = NULL;
     if (ui) {
         if (ui->active_output) {
@@ -475,18 +485,24 @@ static void get_active_output_logical_size(const kitsu_wl_ctx_t *ui, int *out_w,
             }
         }
         if (!chosen) chosen = ui->outputs;
-        if (chosen && chosen->mode_w > 100 && chosen->mode_h > 100) {
+        if (chosen && chosen->has_logical && chosen->logical_w > 100 && chosen->logical_h > 100) {
+            w = chosen->logical_w;
+            h = chosen->logical_h;
+            used_logical = true;
+        } else if (chosen && chosen->mode_w > 100 && chosen->mode_h > 100) {
             w = chosen->mode_w;
             h = chosen->mode_h;
             scale = (chosen->scale > 0) ? chosen->scale : 1;
             transform = chosen->transform;
         }
     }
-    if (transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_270 ||
-        transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 || transform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
-        int tmp = w; w = h; h = tmp;
+    if (!used_logical) {
+        if (transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_270 ||
+            transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 || transform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+            int tmp = w; w = h; h = tmp;
+        }
+        if (scale >= 2 && w >= 2560 && h >= 1440) { w /= scale; h /= scale; }
     }
-    if (scale >= 2 && w >= 2560 && h >= 1440) { w /= scale; h /= scale; }
     if (ui) {
         if (w < ui->width) w = ui->width;
         if (h < ui->height) h = ui->height;
@@ -507,10 +523,11 @@ static void ptr_enter(void *data, struct wl_pointer *p, uint32_t serial, struct 
     ui->pointer_x = wl_fixed_to_int(sx);
     ui->pointer_y = wl_fixed_to_int(sy);
     if (ui->debug_input) {
-        fprintf(stderr, "[kitsu-wl-input] enter (%d,%d) on_sprite=%d on_bubble=%d\n",
+        fprintf(stderr, "[kitsu-wl-input] enter (%d,%d) on_sprite=%d on_bubble=%d on_lyrics=%d\n",
                 ui->pointer_x, ui->pointer_y,
                 point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_sprite_rect) ? 1 : 0,
-                (ui->last_bubble_visible && point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_bubble_rect)) ? 1 : 0);
+                (ui->last_bubble_visible && point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_bubble_rect)) ? 1 : 0,
+                (ui->last_lyrics_visible && point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_lyrics_rect)) ? 1 : 0);
     }
 }
 static void ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *surface) {
@@ -531,10 +548,10 @@ static void ptr_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed
         if (ui->drag_moved && (dx != 0 || dy != 0)) {
             uint64_t now = wl_now_ms();
             if (ui->drag_frame_pending && (now - ui->drag_frame_since_ms) < 33ULL) return;
-            if (dx > 40) dx = 40;
-            if (dx < -40) dx = -40;
-            if (dy > 40) dy = 40;
-            if (dy < -40) dy = -40;
+            if (dx > 120) dx = 120;
+            if (dx < -120) dx = -120;
+            if (dy > 120) dy = 120;
+            if (dy < -120) dy = -120;
             int lw = 0, lh = 0;
             get_active_output_logical_size(ui, &lw, &lh);
             int max_r = (lw > ui->width) ? (lw - ui->width) : 0;
@@ -571,8 +588,9 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32
 
     if (btn == 1u) {
         if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-            bool on_bubble = ui->last_bubble_visible && ui->pointer_inside &&
-                             point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_bubble_rect);
+            bool on_bubble = ui->pointer_inside &&
+                             ((ui->last_bubble_visible && point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_bubble_rect)) ||
+                              (ui->last_lyrics_visible && point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_lyrics_rect)));
             if (ui->debug_input) {
                 fprintf(stderr, "[kitsu-wl-input] btn1 down (%d,%d) on_sprite=%d on_bubble=%d\n",
                         ui->pointer_x, ui->pointer_y,
@@ -602,8 +620,9 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32
     }
 
     if (state != WL_POINTER_BUTTON_STATE_PRESSED || ui->btn1_down) return;
-    bool on_bubble = ui->last_bubble_visible && ui->pointer_inside &&
-                     point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_bubble_rect);
+    bool on_bubble = ui->pointer_inside &&
+                     ((ui->last_bubble_visible && point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_bubble_rect)) ||
+                      (ui->last_lyrics_visible && point_in_rect(ui->pointer_x, ui->pointer_y, ui->last_lyrics_rect)));
     kitsu_wl_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = KITSU_WL_EVT_CLICK;
@@ -724,8 +743,41 @@ static const struct wl_output_listener output_listener = {
     .geometry = output_geometry, .mode = output_mode, .done = output_done, .scale = output_scale,
 };
 
+static void xdg_output_logical_position(void *d, struct zxdg_output_v1 *xo, int32_t x, int32_t y) { (void)d; (void)xo; (void)x; (void)y; }
+static void xdg_output_logical_size(void *data, struct zxdg_output_v1 *xo, int32_t w, int32_t h) {
+    (void)xo;
+    output_node_t *node = data;
+    if (w > 100 && h > 100) {
+        node->logical_w = w;
+        node->logical_h = h;
+        node->has_logical = true;
+    }
+}
+static void xdg_output_done(void *d, struct zxdg_output_v1 *xo) { (void)d; (void)xo; }
+static void xdg_output_name(void *d, struct zxdg_output_v1 *xo, const char *n) { (void)d; (void)xo; (void)n; }
+static void xdg_output_description(void *d, struct zxdg_output_v1 *xo, const char *desc) { (void)d; (void)xo; (void)desc; }
+static const struct zxdg_output_v1_listener xdg_output_listener = {
+    .logical_position = xdg_output_logical_position,
+    .logical_size = xdg_output_logical_size,
+    .done = xdg_output_done,
+    .name = xdg_output_name,
+    .description = xdg_output_description,
+};
+
+static void attach_xdg_output(kitsu_wl_ctx_t *ui, output_node_t *node) {
+    if (!ui || !ui->xdg_output_mgr || !node || !node->wl_out || node->xdg_out) return;
+    node->xdg_out = zxdg_output_manager_v1_get_xdg_output(ui->xdg_output_mgr, node->wl_out);
+    if (node->xdg_out) {
+        zxdg_output_v1_add_listener(node->xdg_out, &xdg_output_listener, node);
+    }
+}
+
 static void destroy_output_node(output_node_t *node) {
     if (!node) return;
+    if (node->xdg_out) {
+        zxdg_output_v1_destroy(node->xdg_out);
+        node->xdg_out = NULL;
+    }
     if (node->wl_out) {
         if (node->version >= 3) wl_output_release(node->wl_out);
         else wl_output_destroy(node->wl_out);
@@ -760,8 +812,16 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name, 
         node->wl_out = wl_registry_bind(reg, name, &wl_output_interface, v);
         if (!node->wl_out) { free(node); return; }
         wl_output_add_listener(node->wl_out, &output_listener, node);
+        attach_xdg_output(ui, node);
         node->next = ui->outputs;
         ui->outputs = node;
+    } else if (strcmp(iface, zxdg_output_manager_v1_interface.name) == 0 && !ui->xdg_output_mgr) {
+        uint32_t v = version < 3 ? version : 3;
+        ui->xdg_output_mgr = wl_registry_bind(reg, name, &zxdg_output_manager_v1_interface, v);
+        ui->xdg_output_mgr_ver = v;
+        for (output_node_t *o = ui->outputs; o != NULL; o = o->next) {
+            attach_xdg_output(ui, o);
+        }
     } else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0 && !ui->layer_shell) {
         uint32_t v = version < 4 ? version : 4;
         ui->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, v);
@@ -847,25 +907,39 @@ static bool recreate_shm_for_size(kitsu_wl_ctx_t *ui, int w, int h) {
     return true;
 }
 
-static void update_input_region(kitsu_wl_ctx_t *ui, kitsu_wl_rect_t sp, bool bub_vis, kitsu_wl_rect_t bub) {
+static void update_input_region(
+    kitsu_wl_ctx_t *ui,
+    kitsu_wl_rect_t sp,
+    bool bub_vis,
+    kitsu_wl_rect_t bub,
+    bool lyr_vis,
+    kitsu_wl_rect_t lyr
+) {
     bool changed = !ui->input_region_initialized ||
                    ui->last_bubble_visible != bub_vis ||
+                   ui->last_lyrics_visible != lyr_vis ||
                    memcmp(&ui->last_sprite_rect, &sp, sizeof(sp)) != 0 ||
-                   (bub_vis && memcmp(&ui->last_bubble_rect, &bub, sizeof(bub)) != 0);
+                   (bub_vis && memcmp(&ui->last_bubble_rect, &bub, sizeof(bub)) != 0) ||
+                   (lyr_vis && memcmp(&ui->last_lyrics_rect, &lyr, sizeof(lyr)) != 0);
     if (!changed) return;
     struct wl_region *reg = wl_compositor_create_region(ui->compositor);
     if (!reg) return;
     if (sp.w > 0 && sp.h > 0) wl_region_add(reg, sp.x, sp.y, sp.w, sp.h);
     if (bub_vis && bub.w > 0 && bub.h > 0) wl_region_add(reg, bub.x, bub.y, bub.w, bub.h);
+    if (lyr_vis && lyr.w > 0 && lyr.h > 0) wl_region_add(reg, lyr.x, lyr.y, lyr.w, lyr.h);
     wl_surface_set_input_region(ui->surface, reg);
     wl_region_destroy(reg);
     ui->last_sprite_rect = sp;
     ui->last_bubble_rect = bub;
     ui->last_bubble_visible = bub_vis;
+    ui->last_lyrics_rect = lyr;
+    ui->last_lyrics_visible = lyr_vis;
     ui->input_region_initialized = true;
     if (ui->debug_input) {
-        fprintf(stderr, "[kitsu-wl-input] region sprite=(%d,%d %dx%d) bubble_vis=%d bubble=(%d,%d %dx%d)\n",
-                sp.x, sp.y, sp.w, sp.h, bub_vis ? 1 : 0, bub.x, bub.y, bub.w, bub.h);
+        fprintf(stderr, "[kitsu-wl-input] region sprite=(%d,%d %dx%d) bubble_vis=%d bubble=(%d,%d %dx%d) lyrics_vis=%d lyrics=(%d,%d %dx%d)\n",
+                sp.x, sp.y, sp.w, sp.h,
+                bub_vis ? 1 : 0, bub.x, bub.y, bub.w, bub.h,
+                lyr_vis ? 1 : 0, lyr.x, lyr.y, lyr.w, lyr.h);
     }
 }
 
@@ -912,8 +986,11 @@ uint64_t kitsu_wl_init(int32_t init_w, int32_t init_h, int32_t timer_ms) {
     ui->registry = wl_display_get_registry(ui->display);
     wl_registry_add_listener(ui->registry, &registry_listener, ui);
     wl_display_roundtrip(ui->display);
-    /* Second roundtrip ensures wl_output mode/scale/transform are populated before sizing */
+    /* Second roundtrip ensures wl_output mode/scale/transform and xdg_output logical_size are populated */
     if (ui->outputs) {
+        for (output_node_t *o = ui->outputs; o != NULL; o = o->next) {
+            attach_xdg_output(ui, o);
+        }
         wl_display_roundtrip(ui->display);
     }
 
@@ -1056,7 +1133,8 @@ int32_t kitsu_wl_present(
     const uint32_t *pixels, size_t pixel_count,
     int32_t w, int32_t h,
     int32_t sp_x, int32_t sp_y, int32_t sp_w, int32_t sp_h,
-    int32_t bub_visible, int32_t bub_x, int32_t bub_y, int32_t bub_w, int32_t bub_h
+    int32_t bub_visible, int32_t bub_x, int32_t bub_y, int32_t bub_w, int32_t bub_h,
+    int32_t lyr_visible, int32_t lyr_x, int32_t lyr_y, int32_t lyr_w, int32_t lyr_h
 ) {
     kitsu_wl_ctx_t *ui = (kitsu_wl_ctx_t *)(uintptr_t)handle;
     if (!ui || !ui->configured || ui->closed || !pixels) return 0;
@@ -1078,7 +1156,12 @@ int32_t kitsu_wl_present(
 
     kitsu_wl_rect_t sp = { sp_x, sp_y, sp_w, sp_h };
     kitsu_wl_rect_t bub = { bub_x, bub_y, bub_w, bub_h };
-    update_input_region(ui, sp, bub_visible != 0 && bub.w > 0, bub);
+    kitsu_wl_rect_t lyr = { lyr_x, lyr_y, lyr_w, lyr_h };
+    update_input_region(
+        ui, sp,
+        bub_visible != 0 && bub.w > 0 && bub.h > 0, bub,
+        lyr_visible != 0 && lyr.w > 0 && lyr.h > 0, lyr
+    );
 
     ui->shm_cur.buffer_busy[idx] = true;
     wl_surface_attach(ui->surface, ui->shm_cur.buffers[idx], 0, 0);
@@ -1242,6 +1325,7 @@ void kitsu_wl_destroy(uint64_t handle) {
     if (ui->cosmic_info) zcosmic_toplevel_info_v1_destroy(ui->cosmic_info);
     if (ui->ext_list) ext_foreign_toplevel_list_v1_destroy(ui->ext_list);
     if (ui->wlr_toplevel_mgr) zwlr_foreign_toplevel_manager_v1_destroy(ui->wlr_toplevel_mgr);
+    if (ui->xdg_output_mgr) zxdg_output_manager_v1_destroy(ui->xdg_output_mgr);
     if (ui->layer_shell) zwlr_layer_shell_v1_destroy(ui->layer_shell);
     if (ui->shm) wl_shm_destroy(ui->shm);
     if (ui->compositor) wl_compositor_destroy(ui->compositor);

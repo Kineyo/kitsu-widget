@@ -238,7 +238,7 @@ jobs:
           if-no-files-found: warn
 
   # ---------------------------------------------------------------------------
-  # 3. Cross-Platform Blood Tarballs (Linux aarch64 / macOS / Windows where supported)
+  # 3. Cross-Platform Blood Tarball (Linux aarch64; macOS lacks Wayland/GTK3 FFI)
   # ---------------------------------------------------------------------------
   build-cross-platform:
     name: Cross-Platform Blood Tarballs (${{ matrix.target }})
@@ -251,9 +251,6 @@ jobs:
           - target: linux-arm64
             os: ubuntu-24.04-arm
             llama_match: ubuntu-arm64
-          - target: macos-arm64
-            os: macos-latest
-            llama_match: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -271,12 +268,22 @@ jobs:
 
       - name: Install Blood v0.0.29 (${{ matrix.target }})
         run: |
-          mkdir -p ~/.blood/bin
+          mkdir -p ~/.blood/bin /tmp/blood_ext
           BLOOD_URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VER_NUM}-${{ matrix.target }}.tar.gz"
           if curl -fsSL "$BLOOD_URL" -o /tmp/blood.tar.gz; then
-            tar -xzf /tmp/blood.tar.gz -C ~/.blood --strip-components=1 || tar -xzf /tmp/blood.tar.gz -C ~/.blood/bin
-            chmod +x ~/.blood/bin/blood 2>/dev/null || true
-            echo "BLOOD_READY=true" >> "$GITHUB_ENV"
+            tar -xzf /tmp/blood.tar.gz -C /tmp/blood_ext
+            FOUND_BLOOD=$(find /tmp/blood_ext -type f -name blood | head -n 1)
+            if [ -n "$FOUND_BLOOD" ]; then
+              BLOOD_DIR=$(dirname "$FOUND_BLOOD")
+              if [ "$(basename "$BLOOD_DIR")" = "bin" ]; then cp -a "$(dirname "$BLOOD_DIR")/." ~/.blood/; else cp -a "$BLOOD_DIR/." ~/.blood/bin/; fi
+              chmod +x ~/.blood/bin/blood
+              echo "BLOOD_READY=true" >> "$GITHUB_ENV"
+            else
+              echo "blood binary not found in archive for ${{ matrix.target }}; listing:"
+              find /tmp/blood_ext -maxdepth 3
+              echo "BLOOD_READY=false" >> "$GITHUB_ENV"
+            fi
+            rm -rf /tmp/blood_ext /tmp/blood.tar.gz
           else
             echo "Prebuilt Blood tarball not available for ${{ matrix.target }}; skipping native build."
             echo "BLOOD_READY=false" >> "$GITHUB_ENV"

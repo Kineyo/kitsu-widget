@@ -122,6 +122,8 @@ pub struct ComposeOutput {
     sprite_rect: Rect = Rect {}
     bubble_rect: Rect = Rect {}
     bubble_visible: bool = false
+    lyrics_rect: Rect = Rect {}
+    lyrics_visible: bool = false
 }
 
 pub struct FrameView {
@@ -623,6 +625,36 @@ pub fn draw_glyph(
     }
 }
 
+pub fn measure_bubble_height(
+    sh: i32,
+    kind: BubbleKind,
+    text: str,
+    max_lines: u64,
+    anchor_x: i32,
+) -> i32 {
+    if text.is_empty() {
+        return 0
+    }
+    let display_text = match kind {
+        .Lyrics => "| $text |",
+        .Dialogue => text.clone(),
+    }
+    let pad_x: i32 = 14
+    let pad_y: i32 = 10
+    let avail_w_raw = anchor_x - 16
+    let avail_w = if avail_w_raw < 64 { 64 } else { avail_w_raw }
+    let max_chars_raw = (avail_w - pad_x * 2) / 8
+    let max_chars_i = std.num.clamp(max_chars_raw, 4, 46)
+    let max_fit_raw = (sh - 8 - pad_y * 2) / 18
+    let max_fit = if max_fit_raw < 1 { 1u64 } else { max_fit_raw.to_u64() }
+    let eff_max_lines = std.num.min(std.num.min(max_lines, 6u64), max_fit)
+    let lines = kitsu_ui.font_es.wrap_lines(display_text, max_chars_i.to_u64(), eff_max_lines)
+    if lines.is_empty() {
+        return 0
+    }
+    std.num.min((lines.len() * 18u64).to_i32() + pad_y * 2, sh - 8)
+}
+
 pub fn render_speech_bubble(
     mut dst: Vec<u32>,
     sw: i32,
@@ -856,28 +888,52 @@ pub fn compose_frame(
             // Place bubbles/lyrics right beside Kitsu's visible silhouette (no dead gap, no overlap!)
             let anchor_x = std.num.max(80, rx - 2)
             let bub_cy = ry + (rh * 2) / 5
-            let bubble_rect = if !lyrics_text.is_empty() && !dialogue_text.is_empty() {
-                let lyr_cy = std.num.clamp(ry + 24, 24, std.num.max(24, surf_h - 90))
-                let dlg_cy = std.num.clamp(lyr_cy + 78, 70, std.num.max(70, surf_h - 46))
+            if !lyrics_text.is_empty() && !dialogue_text.is_empty() {
+                let stack_gap = 8
+                let lyr_h = measure_bubble_height(surf_h, .Lyrics, lyrics_text, 2u64, anchor_x)
+                let dlg_h = measure_bubble_height(surf_h, .Dialogue, dialogue_text, 4u64, anchor_x)
+                let total_h = lyr_h + stack_gap + dlg_h
+                let top_raw = bub_cy - total_h / 2
+                let max_top = std.num.max(4, surf_h - 4 - total_h)
+                let lyr_top = std.num.clamp(top_raw, 4, max_top)
+                let lyr_cy = lyr_top + lyr_h / 2
+                let dlg_top = lyr_top + lyr_h + stack_gap
+                let dlg_cy = dlg_top + dlg_h / 2
                 let r_lyr = render_speech_bubble(mut dst, surf_w, surf_h, state, .Lyrics, lyrics_text, 2u64, anchor_x, lyr_cy)
                 let r_dlg = render_speech_bubble(mut dst, surf_w, surf_h, state, .Dialogue, dialogue_text, 4u64, anchor_x, dlg_cy)
-                let min_x = std.num.min(r_lyr.x, r_dlg.x)
-                let min_y = std.num.min(r_lyr.y, r_dlg.y)
-                let max_x = std.num.max(r_lyr.x + r_lyr.w, r_dlg.x + r_dlg.w)
-                let max_y = std.num.max(r_lyr.y + r_lyr.h, r_dlg.y + r_dlg.h)
-                Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y }
+                ComposeOutput {
+                    sprite_rect: sprite_rect,
+                    bubble_rect: r_dlg,
+                    bubble_visible: r_dlg.w > 0 && r_dlg.h > 0,
+                    lyrics_rect: r_lyr,
+                    lyrics_visible: r_lyr.w > 0 && r_lyr.h > 0,
+                }
             } else if !lyrics_text.is_empty() {
-                render_speech_bubble(mut dst, surf_w, surf_h, state, .Lyrics, lyrics_text, 3u64, anchor_x, bub_cy)
+                let r_lyr = render_speech_bubble(mut dst, surf_w, surf_h, state, .Lyrics, lyrics_text, 3u64, anchor_x, bub_cy)
+                ComposeOutput {
+                    sprite_rect: sprite_rect,
+                    bubble_rect: Rect {},
+                    bubble_visible: false,
+                    lyrics_rect: r_lyr,
+                    lyrics_visible: r_lyr.w > 0 && r_lyr.h > 0,
+                }
             } else if !dialogue_text.is_empty() {
-                render_speech_bubble(mut dst, surf_w, surf_h, state, .Dialogue, dialogue_text, 5u64, anchor_x, bub_cy)
+                let r_dlg = render_speech_bubble(mut dst, surf_w, surf_h, state, .Dialogue, dialogue_text, 5u64, anchor_x, bub_cy)
+                ComposeOutput {
+                    sprite_rect: sprite_rect,
+                    bubble_rect: r_dlg,
+                    bubble_visible: r_dlg.w > 0 && r_dlg.h > 0,
+                    lyrics_rect: Rect {},
+                    lyrics_visible: false,
+                }
             } else {
-                Rect {}
-            }
-
-            ComposeOutput {
-                sprite_rect: sprite_rect,
-                bubble_rect: bubble_rect,
-                bubble_visible: bubble_rect.w > 0 && bubble_rect.h > 0,
+                ComposeOutput {
+                    sprite_rect: sprite_rect,
+                    bubble_rect: Rect {},
+                    bubble_visible: false,
+                    lyrics_rect: Rect {},
+                    lyrics_visible: false,
+                }
             }
         },
     }
@@ -928,7 +984,13 @@ test "renderer2d premul blend and speech bubbles produce non-zero pixels" {
     )
     assert out.sprite_rect.w > 0 && out.sprite_rect.h > 0
     assert out.bubble_visible
+    assert out.lyrics_visible
     assert out.bubble_rect.w > 0 && out.bubble_rect.h > 0
+    assert out.lyrics_rect.w > 0 && out.lyrics_rect.h > 0
+    // Dual bubbles MUST NOT overlap vertically and MUST keep a gap!
+    assert (out.lyrics_rect.y + out.lyrics_rect.h) <= out.bubble_rect.y
+    let vgap = out.bubble_rect.y - (out.lyrics_rect.y + out.lyrics_rect.h)
+    assert vgap >= 6 && vgap <= 12
     let non_zero: u64 = 0
     for i in 0..buf.len() {
         if buf[i] != 0u32 {
@@ -969,4 +1031,22 @@ test "renderer2d screen-relative sizing and tight trimmed bubble adjacency" {
     let gap = out.sprite_rect.x - (out.bubble_rect.x + out.bubble_rect.w)
     // Gap should be tight (between 0 and 16 px) — no dead transparent gap, no overlap!
     assert gap >= 0 && gap <= 16
+
+    // Long multi-line dual bubbles on COSMIC 1821x1024 logical screen must never overlap each other or sprite!
+    let (sw2, sh2) = assistant_surface_dims(1821, 1024)
+    let buf2: Vec<u32> = Vec.filled((sw2 * sh2).to_u64(), 0u32)
+    let sp2: Vec<u32> = Vec.filled(206u64 * 328u64, premul(255u8, 255u8, 255u8, 255u8))
+    let out2 = compose_frame(
+        mut buf2, sw2, sh2, .Assistant, .Music,
+        sp2.view_of(), 206, 328,
+        0u64, false, 0.0, h1024,
+        "11° afuera, deberias abrigarte con una chaqueta gruesa antes de salir esta noche!",
+        "Un verso muy largo sincronizado en vivo desde MPRIS2",
+    )
+    assert out2.bubble_visible && out2.lyrics_visible
+    assert (out2.lyrics_rect.y + out2.lyrics_rect.h) <= out2.bubble_rect.y
+    assert (out2.bubble_rect.x + out2.bubble_rect.w) <= out2.sprite_rect.x
+    assert (out2.lyrics_rect.x + out2.lyrics_rect.w) <= out2.sprite_rect.x
+    assert out2.bubble_rect.y + out2.bubble_rect.h <= sh2
+    assert out2.lyrics_rect.y >= 0
 }

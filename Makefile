@@ -12,6 +12,7 @@ UI_PROTO_DIR    := pkg/kitsu_ui/ffi/proto
 
 PROTO_XMLS      := \
 	xdg-shell \
+	xdg-output-unstable-v1 \
 	wlr-layer-shell-unstable-v1 \
 	ext-foreign-toplevel-list-v1 \
 	cosmic-toplevel-info-unstable-v1 \

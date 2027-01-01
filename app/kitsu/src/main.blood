@@ -239,7 +239,8 @@ priv fn run_wayland_overlay(
     let lyrics_text = ""
     let last_track_key = ""
     let last_mpris_ms: u64 = 0
-    let last_telem_ms: u64 = 0
+    let last_telem_ms: u64 = start_ms
+    let initial_telem_done = false
     let dirty = true
     let pixels: Vec<u32> = Vec.filled((host.width * host.height).to_u64(), 0u32)
 
@@ -377,8 +378,14 @@ priv fn run_wayland_overlay(
                     }
                 }
 
-                // Periodic reactive telemetry commentary every 180s
-                if t_now >= last_telem_ms + 180_000u64 {
+                // Periodic reactive telemetry commentary (first fetch deferred 2s so startup renders instantly)
+                let telem_due = if !initial_telem_done {
+                    t_now >= start_ms + 2_000u64
+                } else {
+                    t_now >= last_telem_ms + 180_000u64
+                }
+                if telem_due {
+                    initial_telem_done = true
                     last_telem_ms = t_now
                     telemetry.update_all()
                     brain.set_local_hour(telemetry.snapshot.local_hour)
@@ -512,9 +519,15 @@ priv fn run_gtk_suite(
     let start_ms = now_ms()
     let pending: Vec<kitsu_core.BrainAction> = brain.on_init(start_ms)
     let last_mpris_ms: u64 = 0
-    let last_telem_ms: u64 = 0
+    let last_telem_ms: u64 = start_ms
+    let initial_telem_done = false
     let last_track_key = ""
     let next_job_id: u64 = 1
+
+    // Render initial character frame immediately so frame 1 is visible and char_screen_rect() is exact
+    let (init_px, init_sw, init_sh) = select_frame_pixels(assets, cfg.display_mode, brain.state(), 0u64, false)
+    suite.present_character(brain.state(), init_px.view_of(), init_sw, init_sh, 0u64, false, 0.0)
+    let _ = suite.pump_once()
 
     std.sys.Stdio.eprintln(
         "[kitsu] Suite GTK3 activa: mode=${cfg.display_mode.name()} theme=${cfg.theme} layer_shell=${suite.layer_shell} states=${assets.loaded_state_count()}"
@@ -838,8 +851,14 @@ priv fn run_gtk_suite(
             }
         }
 
-        // Periodic telemetry & reactive AI bubble every 180s
-        if cfg.skills.data_bubbles && t_now >= last_telem_ms + 180_000u64 {
+        // Periodic telemetry & reactive AI bubble (first fetch deferred 2s so startup renders instantly)
+        let telem_due = if !initial_telem_done {
+            t_now >= start_ms + 2_000u64
+        } else {
+            t_now >= last_telem_ms + 180_000u64
+        }
+        if cfg.skills.data_bubbles && telem_due {
+            initial_telem_done = true
             last_telem_ms = t_now
             telemetry.update_all()
             brain.set_local_hour(telemetry.snapshot.local_hour)
